@@ -135,7 +135,8 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 
 - One job per device at a time, `local` included.
 - When a device is free, it takes the first waiting job that isn't held, isn't pinned elsewhere, and whose `needs` it meets. Devices that are on are asked in list order.
-- A job no device that's on can meet fails right away with `error: "encoder"`. One only offline devices meet waits for them, and fails after `grace`.
+- A job no device in the list can meet, on or off, fails right away with `error: "encoder"`. One only devices that are off meet waits until one is turned on, one only offline devices meet waits for them and fails after `grace`.
+- Until a device's capabilities are known, jobs wait for it.
 - `queue_pause` stops handing out jobs, it doesn't touch running ones.
 - A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop`.
 
