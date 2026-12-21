@@ -167,3 +167,27 @@ pub const pair_psk_label = "tachytome psk";
 
 /// Longest device name, in bytes.
 pub const name_max_bytes = 63;
+
+/// Environment variable that overrides `default_port`.
+pub const port_env = "TACHYTOME_PORT";
+
+/// Digits of a pairing code.
+pub const pair_code_digits = 6;
+
+/// How long a pairing window stays open.
+pub const pair_window_s: i64 = 2 * 60;
+
+/// The host gives up connecting to a device after this long.
+pub const pair_connect_timeout_s: i64 = 10;
+
+/// Either side gives up on a pairing exchange after this long.
+pub const pair_timeout_s: i64 = 10;
+
+/// A listener that could not open its port tries again after this long.
+pub const listen_retry_ms: i64 = 5 * 1000;
+
+/// After an accept that failed for a reason other than the peer, the listener waits this long.
+pub const accept_retry_ms: i64 = 1000;
+
+/// Longest `address` of a `pair` request, a host name and a port.
+pub const address_max_bytes = 255 + ":65535".len;

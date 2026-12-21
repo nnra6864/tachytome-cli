@@ -8,6 +8,7 @@ const Devices = @import("Devices.zig");
 const fields = @import("fields.zig");
 const Idle = @import("Idle.zig");
 const log = @import("log.zig");
+const Pairing = @import("Pairing.zig");
 const Queue = @import("Queue.zig");
 const request = @import("request.zig");
 
@@ -21,6 +22,8 @@ devices: Devices = .{},
 idle: Idle,
 queue_dirty: bool = false,
 devices_dirty: bool = false,
+/// Set by the daemon, pairing requests are only logged without it.
+pairing: ?*Pairing = null,
 
 /// An empty hub. `exit_when_idle` is what the command line said.
 pub fn init(gpa: Allocator, exit_when_idle: bool) Hub {
@@ -67,8 +70,16 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             hub.idle.stay();
             break :blk false;
         },
-        .pair, .pair_code, .unpair => blk: {
-            log.info("{t} is not built yet", .{std.meta.activeTag(req.body)});
+        .pair => |pair| blk: {
+            if (hub.pairingFor(req)) |p| p.pair(pair.address, pair.code);
+            break :blk false;
+        },
+        .pair_code => blk: {
+            if (hub.pairingFor(req)) |p| p.openWindow();
+            break :blk false;
+        },
+        .unpair => |name| blk: {
+            if (hub.pairingFor(req)) |p| p.unpair(name);
             break :blk false;
         },
     };
@@ -87,9 +98,18 @@ pub fn localJob(hub: *const Hub) ?[]const u8 {
     return hub.queue.jobs.items[index].id;
 }
 
-/// True while a client is alive or a job is left, which keeps an idle-exit daemon running.
+/// True while a client is alive, a job is left, a pairing window is open or a pairing runs, which keeps
+/// an idle-exit daemon running.
 pub fn isBusy(hub: *const Hub) bool {
-    return hub.clients.alive.items.len > 0 or !hub.queue.isEmpty();
+    const pairing_busy = if (hub.pairing) |p| p.isBusy() else false;
+    return hub.clients.alive.items.len > 0 or !hub.queue.isEmpty() or pairing_busy;
+}
+
+fn pairingFor(hub: *const Hub, req: *const request.Request) ?*Pairing {
+    return hub.pairing orelse {
+        log.info("{t} needs the running daemon", .{std.meta.activeTag(req.body)});
+        return null;
+    };
 }
 
 fn handleText(hub: *Hub, text: []const u8) !void {

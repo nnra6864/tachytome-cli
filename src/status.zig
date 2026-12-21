@@ -9,19 +9,19 @@ const Io = std.Io;
 /// Large enough for any status line.
 pub const buffer_size = 128;
 
-/// Formats the status JSON into `buf`.
-pub fn format(buf: []u8, pid: u32, beat: i64) ![]const u8 {
+/// Formats the status JSON into `buf`, `port` is the one the daemon listens on when it does.
+pub fn format(buf: []u8, pid: u32, port: u16, beat: i64) ![]const u8 {
     return std.fmt.bufPrint(
         buf,
         "{{\"version\":{d},\"pid\":{d},\"port\":{d},\"beat\":{d}}}\n",
-        .{ constants.status_version, pid, constants.default_port, beat },
+        .{ constants.status_version, pid, port, beat },
     );
 }
 
 /// Writes the status file through a temp file and a rename, so a reader never sees half of it.
-pub fn write(io: Io, dir: Io.Dir, pid: u32, beat: i64) !void {
+pub fn write(io: Io, dir: Io.Dir, pid: u32, port: u16, beat: i64) !void {
     var buf: [buffer_size]u8 = undefined;
-    const json = try format(&buf, pid, beat);
+    const json = try format(&buf, pid, port, beat);
     try atomic_file.write(io, dir, constants.status_name, json);
 }
 
@@ -35,7 +35,7 @@ pub fn remove(io: Io, dir: Io.Dir) !void {
 
 test "format gives the documented fields" {
     var buf: [buffer_size]u8 = undefined;
-    const json = try format(&buf, 4242, 1_700_000_000);
+    const json = try format(&buf, 4242, constants.default_port, 1_700_000_000);
     try std.testing.expectEqualStrings("{\"version\":1,\"pid\":4242,\"port\":47231,\"beat\":1700000000}\n", json);
 }
 
@@ -43,11 +43,11 @@ test "write replaces the file and remove deletes it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
-    try write(io, tmp.dir, 1, 100);
-    try write(io, tmp.dir, 1, 102);
+    try write(io, tmp.dir, 1, 5000, 100);
+    try write(io, tmp.dir, 1, 5000, 102);
     var buf: [buffer_size]u8 = undefined;
     const content = try tmp.dir.readFile(io, constants.status_name, &buf);
-    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":1,\"port\":47231,\"beat\":102}\n", content);
+    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":1,\"port\":5000,\"beat\":102}\n", content);
     try remove(io, tmp.dir);
     try remove(io, tmp.dir);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.status_name, .{}));

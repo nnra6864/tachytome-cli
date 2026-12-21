@@ -10,6 +10,9 @@ const inbox = @import("inbox.zig");
 const job_file = @import("job_file.zig");
 const Local = @import("Local.zig");
 const log = @import("log.zig");
+const own_name = @import("own_name.zig");
+const Pairing = @import("Pairing.zig");
+const pairing_file = @import("pairing_file.zig");
 const Prober = @import("Prober.zig");
 const Queue = @import("Queue.zig");
 const recovery = @import("recovery.zig");
@@ -65,8 +68,16 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     defer prober.deinit();
     var local = Local.init(init.gpa);
     defer local.deinit();
+    removePairingFile(io, dir);
+    var name_buf: [constants.name_max_bytes]u8 = undefined;
+    const name = own_name.read(&name_buf, init.environ_map);
+    var pairing = try Pairing.init(io, dir, name, Pairing.portFrom(init.environ_map.get(constants.port_env)));
+    defer pairing.deinit();
+    hub.pairing = &pairing;
+    defer hub.pairing = null;
     const dirs: Dirs = .{ .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
-    mainLoop(io, init.gpa, dirs, &hub, &prober, &local);
+    mainLoop(io, init.gpa, dirs, &hub, &prober, &local, &pairing);
+    removePairingFile(io, dir);
     local.stop(io, &hub, jobs_dir);
     job_file.sweep(io, jobs_dir, &hub.queue);
     saveChanged(io, dir, &hub);
@@ -90,7 +101,7 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
     return file;
 }
 
-fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prober, local: *Local) void {
+fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prober, local: *Local, pairing: *Pairing) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
     var last_clients_ms: i64 = 0;
@@ -99,7 +110,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prob
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
         if (first or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
             const unix = Io.Clock.real.now(io).toSeconds();
-            status.write(io, dirs.daemon, pid, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
+            status.write(io, dirs.daemon, pid, pairing.port, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
             last_beat_ms = now_ms;
         }
         if (first or now_ms - last_clients_ms >= constants.clients_check_interval_ms) {
@@ -109,6 +120,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prob
         inbox.drain(io, dirs.in, gpa, hub);
         local.poll(io, hub, dirs.jobs);
         prober.poll(io, now_ms, hub);
+        pairing.poll(dirs.daemon, now_ms);
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         saveChanged(io, dirs.daemon, hub);
         if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
@@ -175,6 +187,11 @@ fn saveFile(io: Io, dir: Io.Dir, gpa: std.mem.Allocator, name: []const u8, rende
     };
     defer gpa.free(text);
     atomic_file.write(io, dir, name, text) catch |e| log.warn("could not write {s}: {t}", .{ name, e });
+}
+
+/// `pairing.json` is removed on start and stop, so a code from a daemon that is gone never shows.
+fn removePairingFile(io: Io, dir: Io.Dir) void {
+    pairing_file.remove(io, dir) catch |e| log.warn("could not remove {s}: {t}", .{ constants.pairing_name, e });
 }
 
 fn askToStay(io: Io, in_dir: Io.Dir) void {

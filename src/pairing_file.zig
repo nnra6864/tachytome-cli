@@ -67,8 +67,17 @@ pub fn format(buf: []u8, window: ?Window, last: ?Last) ![]const u8 {
 /// Writes the file through a temp file and a rename, so a reader never sees half of it.
 pub fn write(io: Io, dir: Io.Dir, window: ?Window, last: ?Last) !void {
     var buf: [buffer_size]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
     const json = try format(&buf, window, last);
     try atomic_file.write(io, dir, constants.pairing_name, json);
+}
+
+/// Removes the file, a missing file is fine.
+pub fn remove(io: Io, dir: Io.Dir) !void {
+    dir.deleteFile(io, constants.pairing_name) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    };
 }
 
 fn errorText(kind: Error) []const u8 {
