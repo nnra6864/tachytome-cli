@@ -37,7 +37,7 @@ Done when: the handshake passes the Noise test vectors, frames round trip, a tam
 ## 5. Pairing
 - [ ] CPace over Ristretto255, MAC confirm, PSK exchange, keys stored in `daemon/keys/`.
 - [ ] `pair_code` and `pair` requests, `unpair`.
-- [ ] [?] Where the device shows its code: `tachytome pair` in a terminal, Tachytome's device list, or both.
+- [ ] `tachytome pair` prints the code and waits, for testing and headless devices. Tachytome's device list shows it too, built in Tachytome.
 
 Done when: CPace passes the draft's Ristretto255 vectors, two daemons pair over loopback, a wrong code closes the window, keys survive a restart.
 
@@ -54,4 +54,4 @@ Done when: a loopback test sees a device go `idle`, `offline` after it's killed,
 Done when: a loopback test renders a generated clip through two daemons, survives a dropped connection mid upload, mid render and mid download, and a `lost` job is cancelled on reconnect.
 
 ## 8. Releases
-- [ ] [?] Release binaries for every target in DESIGN's Platforms, built where and how.
+- [ ] A Forgejo workflow on git.nnstdios.com builds every target in DESIGN's Platforms on a tag push and attaches them to the release, like Tachytome's `.forgejo/workflows/`.
