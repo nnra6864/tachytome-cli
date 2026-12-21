@@ -91,8 +91,7 @@ fn dialVersion(
     version: u16,
 ) !Channel {
     if (scratch.len < scratch_length) return error.BufferTooSmall;
-    try writeHello(writer, version);
-    if (try readHello(reader) != version) return error.VersionMismatch;
+    try dialHelloVersion(reader, writer, version);
     var hs = Noise.init(io, .initiator, prologue, psk);
     defer hs.deinit();
     try writeHandshake(&hs, writer, scratch);
@@ -110,15 +109,34 @@ fn acceptVersion(
     version: u16,
 ) !Channel {
     if (scratch.len < scratch_length) return error.BufferTooSmall;
-    const peer_version = try readHello(reader);
-    // Answer before comparing, so a dialer with another version learns ours.
-    try writeHello(writer, version);
-    if (peer_version != version) return error.VersionMismatch;
+    try acceptHelloVersion(reader, writer, version);
     var hs = Noise.init(io, .responder, prologue, psk);
     defer hs.deinit();
     try readHandshake(&hs, reader, scratch);
     try writeHandshake(&hs, writer, scratch);
     return .{ .reader = reader, .writer = writer, .scratch = scratch, .transport = try hs.split() };
+}
+
+/// The dialer's version exchange that starts every connection, before a session or a pairing.
+pub fn dialHello(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
+    return dialHelloVersion(reader, writer, constants.protocol_version);
+}
+
+/// The listener's version exchange, it answers with its own version before comparing.
+pub fn acceptHello(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
+    return acceptHelloVersion(reader, writer, constants.protocol_version);
+}
+
+fn dialHelloVersion(reader: *std.Io.Reader, writer: *std.Io.Writer, version: u16) !void {
+    try writeHello(writer, version);
+    if (try readHello(reader) != version) return error.VersionMismatch;
+}
+
+fn acceptHelloVersion(reader: *std.Io.Reader, writer: *std.Io.Writer, version: u16) !void {
+    const peer_version = try readHello(reader);
+    // Answer before comparing, so a dialer with another version learns ours.
+    try writeHello(writer, version);
+    if (peer_version != version) return error.VersionMismatch;
 }
 
 fn writeHello(writer: *std.Io.Writer, version: u16) !void {

@@ -51,6 +51,7 @@ test {
     std.testing.refAllDecls(@import("log.zig"));
     std.testing.refAllDecls(@import("Noise.zig"));
     std.testing.refAllDecls(@import("os_process.zig"));
+    std.testing.refAllDecls(@import("pairing.zig"));
     std.testing.refAllDecls(@import("probe.zig"));
     std.testing.refAllDecls(@import("Prober.zig"));
     std.testing.refAllDecls(@import("Progress.zig"));

@@ -134,3 +134,21 @@ pub const wire_magic = "tachytome";
 
 /// Largest plaintext of one frame: a 1 MiB file chunk plus its small header.
 pub const frame_max_bytes: usize = 1024 * 1024 + 64;
+
+/// The `u8` after the hello of a connection that runs a session.
+pub const session_kind: u8 = 0;
+
+/// The `u8` after the hello of a connection that pairs.
+pub const pair_kind: u8 = 1;
+
+/// CPace's channel identifier for pairing.
+pub const pair_ci = "tachytome pair";
+
+/// Length of the random CPace session id the host sends when pairing.
+pub const pair_sid_length = 16;
+
+/// Hashed in front of the CPace ISK into the key that seals the PSK.
+pub const pair_psk_label = "tachytome psk";
+
+/// Longest device name, in bytes.
+pub const name_max_bytes = 63;
