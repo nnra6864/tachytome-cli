@@ -115,8 +115,8 @@ pub fn formatLine(buf: []u8, unix_seconds: i64, level: Level, comptime fmt: []co
 
 test "formatLine writes the date, level and message" {
     var buf: [128]u8 = undefined;
-    const line = formatLine(&buf, 1_700_000_000, .warn, "port {d}", .{@as(u16, 47231)});
-    try std.testing.expectEqualStrings("2023-11-14 22:13:20 warn port 47231\n", line);
+    const line = formatLine(&buf, 1_700_000_000, .warn, "port {d}", .{@as(u16, 23800)});
+    try std.testing.expectEqualStrings("2023-11-14 22:13:20 warn port 23800\n", line);
 }
 
 test "formatLine cuts a line that is too long and keeps the newline" {

@@ -160,7 +160,7 @@ pub fn parsePort(text: []const u8) ?u16 {
 }
 
 test "ports are 1 to 65535" {
-    try std.testing.expectEqual(47231, parsePort("47231").?);
+    try std.testing.expectEqual(23800, parsePort("23800").?);
     try std.testing.expectEqual(65535, parsePort("65535").?);
     for ([_][]const u8{ "0", "65536", "", "-1", "+5", "12a", " 80" }) |bad| {
         try std.testing.expectEqual(null, parsePort(bad));

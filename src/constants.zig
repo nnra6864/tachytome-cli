@@ -4,7 +4,7 @@
 pub const status_version: u32 = 1;
 
 /// Default TCP port of the daemon.
-pub const default_port: u16 = 47231;
+pub const default_port: u16 = 23800;
 
 /// Seconds between rewrites of `daemon.json`.
 pub const beat_interval_s: i64 = 2;

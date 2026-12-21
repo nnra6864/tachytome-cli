@@ -45,7 +45,7 @@ pub fn remove(io: Io, dir: Io.Dir) !void {
 test "format gives the documented fields" {
     var buf: [buffer_size]u8 = undefined;
     const json = try format(&buf, 4242, constants.default_port, 1_700_000_000);
-    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":4242,\"port\":47231,\"beat\":1700000000}\n", json);
+    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":4242,\"port\":23800,\"beat\":1700000000}\n", json);
 }
 
 test "write replaces the file and remove deletes it" {

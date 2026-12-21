@@ -106,8 +106,8 @@ test "an open window" {
 test "a failed host attempt names the error" {
     var buf: [buffer_size]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "{\"version\":1,\"code\":null,\"until\":null,\"last\":{\"at\":1700000050,\"name\":\"phone\",\"address\":\"192.168.1.20:47231\",\"ok\":false,\"error\":\"wrong_code\"}}\n",
-        try format(&buf, null, .{ .at = 1_700_000_050, .name = "phone", .address = "192.168.1.20:47231", .ok = false, .error_kind = .wrong_code }),
+        "{\"version\":1,\"code\":null,\"until\":null,\"last\":{\"at\":1700000050,\"name\":\"phone\",\"address\":\"192.168.1.20:23800\",\"ok\":false,\"error\":\"wrong_code\"}}\n",
+        try format(&buf, null, .{ .at = 1_700_000_050, .name = "phone", .address = "192.168.1.20:23800", .ok = false, .error_kind = .wrong_code }),
     );
 }
 

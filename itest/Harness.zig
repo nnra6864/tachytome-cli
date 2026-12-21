@@ -49,7 +49,7 @@ pub fn start() !Harness {
     return begin(null, .daemon_hello);
 }
 
-/// Like `start`, listening on `port` instead of 47231, without the hello.
+/// Like `start`, listening on `port` instead of 23800, without the hello.
 pub fn startOnPort(port: u16) !Harness {
     return begin(port, .daemon);
 }

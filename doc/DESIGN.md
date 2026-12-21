@@ -27,7 +27,8 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 
 - Lua cannot open sockets, so Lua and the local daemon talk through files (below). No process is spawned per check.
 - Daemons talk over one TCP connection per pair, encrypted and authenticated with keys from pairing.
-- Discovery is not planned: the user enters an address. Default port `47231`, `host:port` overrides it.
+- Discovery is not planned: the user enters an address. Default port `23800`, `host:port` overrides it.
+  23800-23999 is unassigned at IANA and below every ephemeral range, the tests use 23997-23999.
 
 ## Running
 
@@ -185,7 +186,7 @@ Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Chec
 A wrong code closes the pairing window, so a code can be guessed once, not a million times. Checked against the CPace draft's Ristretto255 test vectors.
 
 A device's name is its hostname, letters, digits, `.`, `_` and `-` kept, anything else becomes `-`, at most 63 bytes, `device` if empty. `local` is refused.
-The daemon listens on `TACHYTOME_PORT`, else `47231`, while a pairing window is open or it has a key.
+The daemon listens on `TACHYTOME_PORT`, else `23800`, while a pairing window is open or it has a key.
 
 | Step           | Bytes                                                                                                              |
 |----------------|--------------------------------------------------------------------------------------------------------------------|

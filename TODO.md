@@ -54,7 +54,7 @@ Done when: the handshake passes the Noise test vectors, frames round trip, a tam
 ## 6. Pairing
 - [x] CPace over Ristretto255 with MAC confirm.
 - [x] The pairing exchange from DESIGN's Pairing, keys stored in `daemon/keys/`, `pairing.json`.
-- [x] The listener on `TACHYTOME_PORT` or `47231`.
+- [x] The listener on `TACHYTOME_PORT` or `23800`.
 - [x] `pair_code`, `pair` and `unpair` requests.
 - [x] `tachytome pair` prints the code and waits, for testing and headless devices. Tachytome's device list shows it too, built in Tachytome.
 

@@ -237,9 +237,9 @@ test "a daemon killed mid render comes back, kills the old ffmpeg and finishes t
     try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
 }
 
-const device_port: u16 = 47341;
-const host_port: u16 = 47342;
-const pair_command_port: u16 = 47343;
+const device_port: u16 = 23997;
+const host_port: u16 = 23998;
+const pair_command_port: u16 = 23999;
 
 fn pairedPair() !struct { host: Harness, device: Harness } {
     var device = try Harness.startOnPort(device_port);
