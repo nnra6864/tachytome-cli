@@ -122,3 +122,6 @@ pub const orphan_kill_wait_ms: i64 = 5000;
 
 /// How often a leftover ffmpeg is checked while waiting for it to go away.
 pub const orphan_check_ms: i64 = 50;
+
+/// How often a probe command checks whether the daemon is stopping.
+pub const probe_stop_check_ms: i64 = 100;

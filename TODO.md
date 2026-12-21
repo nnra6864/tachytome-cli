@@ -40,7 +40,7 @@ Done when: tests cover parsing `-version`, `-encoders` and `-bsfs` output from r
 - [x] `pause`, `resume` (signals, `NtSuspendProcess` on Windows), `cancel` kills and deletes `temp`, `replace` restarts.
 - [x] Exit code 0 and `temp` exists is `done`, anything else `failed`.
 - [x] Restarts as in DESIGN: a `rendering` job back to the front, its ffmpeg killed if still alive.
-- [ ] Stopping the daemon kills a hanging capability probe instead of waiting for its timeout.
+- [x] Stopping the daemon kills a hanging capability probe instead of waiting for its timeout.
 
 Done when: a test renders a generated clip with real ffmpeg (skipped without ffmpeg) through submit, pause, resume and done, cancel deletes `temp`, a killed daemon's job restarts on the next start.
 
