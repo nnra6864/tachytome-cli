@@ -13,6 +13,7 @@ const Listener = @import("Listener.zig");
 const log = @import("log.zig");
 const Pairer = @import("Pairer.zig");
 const pairing_file = @import("pairing_file.zig");
+const pairing_rules = @import("pairing.zig");
 const tcp = @import("tcp.zig");
 const Window = @import("Window.zig");
 
@@ -126,6 +127,20 @@ pub fn unpair(p: *Pairing, name: []const u8) void {
     };
     if (existed) log.info("unpaired {s}", .{name}) else log.info("unpair: no key for {s}", .{name});
     p.refreshKeys();
+}
+
+/// `rename`: moves the key of `name` to `to`. False when that isn't possible, true also when there is no key.
+pub fn rename(p: *Pairing, name: []const u8, to: []const u8) bool {
+    // A device in the list may be called anything, only a name a peer can have has a key.
+    if (!pairing_rules.validName(name)) return true;
+    const existed = keys.rename(p.io, p.keys_dir, name, to) catch |e| {
+        log.warn("cannot rename {s} to {s}: {t}", .{ name, to, e });
+        return false;
+    };
+    if (!existed) return true;
+    p.hosts.rename(name, to);
+    p.keys_changed = true;
+    return true;
 }
 
 /// Call after keys were deleted elsewhere.

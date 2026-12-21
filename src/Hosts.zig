@@ -40,6 +40,9 @@ const Host = struct {
     peer: *const keys.Found,
     session: *Session,
     leaving: std.atomic.Value(bool) = .init(false),
+    /// Its new name once it was renamed, guarded by `Hosts.mutex`. The session ends then, and the next one uses it.
+    renamed_buffer: [constants.name_max_bytes]u8 = undefined,
+    renamed_length: usize = 0,
     /// Only `tick` uses these three.
     sent_generation: u32 = 0,
     seen_changes: u64 = 0,
@@ -58,6 +61,11 @@ const Host = struct {
 
     fn name(host: *const Host) []const u8 {
         return host.peer.name();
+    }
+
+    /// Call with `Hosts.mutex` held.
+    fn renamed(host: *const Host) ?[]const u8 {
+        return if (host.renamed_length > 0) host.renamed_buffer[0..host.renamed_length] else null;
     }
 
     pub fn handle(host: *Host, session: *Session, message: Session.Message) !void {
@@ -207,8 +215,10 @@ pub fn serve(hosts: *Hosts, session: *Session, peer: *const keys.Found) void {
         return;
     })) hosts.io.sleep(.fromMilliseconds(replace_check_ms), .awake) catch return;
     defer hosts.remove(&host);
+    // Renamed or unpaired while it connected: the host dials again and finds out.
+    if (!hosts.hasKey(peer)) return;
     hosts.guests.setHere(peer.name(), true);
-    defer hosts.guests.setHere(peer.name(), false);
+    defer hosts.leave(&host);
     log.info("host {s} connected", .{peer.name()});
     const reason = session.run(&host);
     log.info("host {s} disconnected: {t}", .{ peer.name(), reason });
@@ -235,6 +245,37 @@ pub fn unpair(hosts: *Hosts, name: []const u8) void {
     }
 }
 
+/// The host `name` is called `to` now. Its connection ends, it comes back under the new name. Call it once the
+/// key is renamed.
+pub fn rename(hosts: *Hosts, name: []const u8, to: []const u8) void {
+    hosts.mutex.lockUncancelable(hosts.io);
+    defer hosts.mutex.unlock(hosts.io);
+    var is_connected = false;
+    for (hosts.list.items) |host| {
+        if (!std.mem.eql(u8, host.name(), name)) continue;
+        @memcpy(host.renamed_buffer[0..to.len], to);
+        host.renamed_length = to.len;
+        host.session.close();
+        is_connected = true;
+    }
+    // Otherwise `leave` does it, a message that arrives until then still means the old name.
+    if (!is_connected) hosts.guests.rename(name, to);
+}
+
+/// The session of `host` ended, its jobs wait for the next one.
+fn leave(hosts: *Hosts, host: *Host) void {
+    hosts.mutex.lockUncancelable(hosts.io);
+    defer hosts.mutex.unlock(hosts.io);
+    if (host.renamed()) |to| hosts.guests.rename(host.name(), to);
+    hosts.guests.setHere(host.renamed() orelse host.name(), false);
+}
+
+fn hasKey(hosts: *Hosts, peer: *const keys.Found) bool {
+    var psk = (keys.load(hosts.io, hosts.keys_dir, peer.name()) catch return false) orelse return false;
+    defer std.crypto.secureZero(u8, &psk);
+    return std.mem.eql(u8, &psk, &peer.psk);
+}
+
 /// True while a host is being told to forget the key, the port must stay open for that.
 pub fn anyLeaving(hosts: *Hosts) bool {
     hosts.mutex.lockUncancelable(hosts.io);
@@ -255,7 +296,7 @@ fn add(hosts: *Hosts, host: *Host) Allocator.Error!bool {
     hosts.mutex.lockUncancelable(hosts.io);
     defer hosts.mutex.unlock(hosts.io);
     for (hosts.list.items) |other| {
-        if (!std.mem.eql(u8, other.name(), host.name())) continue;
+        if (!std.mem.eql(u8, other.renamed() orelse other.name(), host.name())) continue;
         other.session.close();
         return false;
     }

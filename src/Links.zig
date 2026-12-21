@@ -78,6 +78,13 @@ pub fn unpair(l: *Links, devices: *const Devices, name: []const u8) void {
     }
 }
 
+/// The device `name` is called `to` now, its connection stays. Call it once the key is renamed.
+pub fn rename(l: *Links, name: []const u8, to: []const u8) Allocator.Error!void {
+    for (l.list.items) |link| {
+        if (!link.isLeaving() and std.mem.eql(u8, link.name, name)) try link.rename(to);
+    }
+}
+
 /// The connection to the device `name` that isn't leaving.
 pub fn findNamed(l: *const Links, name: []const u8) ?*Link {
     for (l.list.items) |link| {
@@ -359,6 +366,48 @@ test "a device that lost the key is unpaired, and the host keeps its key" {
     _ = try keys.remove(std.testing.io, pair.device.pairing.keys_dir, "host");
     try pair.stepUntil(.unpaired);
     try std.testing.expect(try pair.host.hasKey("device"));
+}
+
+test "renaming a device keeps its connection, its state and its job" {
+    const gpa = std.testing.allocator;
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    const host = &pair.host;
+    host.hub.queue = try Queue.parse(gpa,
+        \\{"version":1,"jobs":[
+        \\{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"rendering","running_on":"device"},
+        \\{"id":"b","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"waiting","device":"device"}]}
+    );
+    const link = host.links.list.items[0];
+    try host.hub.handleText("{\"type\":\"rename\",\"version\":1,\"client\":1,\"name\":\"device\",\"to\":\"phone\"}");
+    try std.testing.expect(host.hub.queue_dirty and host.hub.devices_dirty);
+    try std.testing.expect(!try host.hasKey("device") and try host.hasKey("phone"));
+    try std.testing.expectEqualStrings("phone", host.hub.devices.config.list[0].name);
+    try std.testing.expect(host.hub.queue.jobs.items[0].isOn("phone"));
+    try std.testing.expectEqualStrings("phone", host.hub.queue.jobs.items[1].device.?);
+
+    // Only the same connection can bring this.
+    pair.device.pairing.publish(false, .{ .ffmpeg = "9.0" });
+    try pair.stepUntil(.idle);
+    try std.testing.expectEqual(1, host.links.list.items.len);
+    try std.testing.expectEqual(link, host.links.findNamed("phone").?);
+    try std.testing.expect(link.isConnected() and pair.remote().paired);
+}
+
+test "a device that renames its host ends the connection, and the host comes back under the new name" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    try pair.device.hub.handleText("{\"type\":\"rename\",\"version\":1,\"client\":1,\"name\":\"host\",\"to\":\"desktop\"}");
+    try std.testing.expect(!try pair.device.hasKey("host") and try pair.device.hasKey("desktop"));
+    try pair.stepUntil(.offline);
+    try pair.stepUntil(.busy);
+    try std.testing.expect(try pair.host.hasKey("device"));
+    pair.device.pairing.unpair("desktop");
+    try pair.stepUntilNoKeys();
 }
 
 test "a new key replaces the connection" {

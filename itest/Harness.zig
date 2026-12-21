@@ -610,6 +610,30 @@ pub fn waitDevice(h: *Harness, state: []const u8, probed: bool) !void {
     }
 }
 
+/// Sends a `rename` of the device or host `name` to `to`.
+pub fn rename(h: *Harness, name: []const u8, to: []const u8) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"name\":\"{s}\",\"to\":\"{s}\"", .{ name, to });
+    defer h.gpa.free(fields);
+    try h.send("rename", fields);
+}
+
+/// Waits up to 30 s until the device at `index` in `devices.json` is called `name` and is in `state`.
+pub fn waitDeviceNamed(h: *Harness, index: usize, name: []const u8, state: []const u8) !void {
+    var waited: i64 = 0;
+    while (waited < timeout_ms) : (waited += poll_ms) {
+        const text = try h.readDaemonFile("devices.json");
+        defer h.gpa.free(text);
+        const parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+        defer parsed.deinit();
+        const devices = parsed.value.object.get("devices").?.array.items;
+        if (devices.len > index and std.mem.eql(u8, stringField(devices[index], "name") orelse "", name) and
+            std.mem.eql(u8, stringField(devices[index], "state") orelse "", state)) return;
+        try h.sleep(poll_ms);
+    }
+    h.dumpLog();
+    return error.Timeout;
+}
+
 /// Waits up to 10 s for `keys/` to be empty.
 pub fn waitNoKeys(h: *Harness) !void {
     var waited: i64 = 0;

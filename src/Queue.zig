@@ -166,6 +166,13 @@ pub fn requeueFront(q: *Queue, index: usize) void {
     q.jobs.insertAssumeCapacity(0, job);
 }
 
+/// The device `name` is called `to` now. True when a job was on it or pinned to it.
+pub fn renameDevice(q: *Queue, gpa: Allocator, name: []const u8, to: []const u8) Allocator.Error!bool {
+    var changed = false;
+    for (q.jobs.items) |*job| changed = try job.renameDevice(gpa, name, to) or changed;
+    return changed;
+}
+
 /// Index of the job `device` has, uploading to downloading.
 pub fn runningOn(q: *const Queue, device: []const u8) ?usize {
     for (q.jobs.items, 0..) |job, i| {

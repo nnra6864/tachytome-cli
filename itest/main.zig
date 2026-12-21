@@ -566,6 +566,65 @@ test "a job whose ffmpeg fails on a device is failed with that log" {
     try lab.device.waitNoGuest("f1");
 }
 
+test "two devices with the same hostname pair side by side once the first is renamed, which its render survives" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+    const h = &pair.host;
+    const hostname = try peerName(h);
+    defer h.gpa.free(hostname);
+    try h.listDevice(hostname, device_port);
+    try h.waitDevice("idle", true);
+    const input = try h.makeInputSecs("in.mkv", 20);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("n1", &slow, input, temp, null);
+    try h.waitProgress("n1");
+    const pid = try pair.device.guestPid("n1");
+
+    try h.rename(hostname, "phone-1");
+    try h.waitDeviceNamed(0, "phone-1", "busy");
+    try h.listDevice("phone-1", device_port);
+
+    var second = try Harness.startOnPort(pair_command_port);
+    defer second.deinit();
+    try second.send("pair_code", "");
+    const code = try second.pairingCode();
+    try h.pairWith(pair_command_port, &code);
+    try second.waitPairing(.paired);
+    const list = try std.fmt.allocPrint(h.gpa, "\"grace\":60,\"unreachable\":\"next\",\"list\":[{{\"name\":\"phone-1\",\"address\":\"127.0.0.1:{d}\",\"on\":true}},{{\"name\":\"{s}\",\"address\":\"127.0.0.1:{d}\",\"on\":true}}]", .{ device_port, hostname, pair_command_port });
+    defer h.gpa.free(list);
+    try h.send("devices", list);
+    try h.waitDeviceNamed(1, hostname, "idle");
+    try h.waitDeviceNamed(0, "phone-1", "busy");
+    try std.testing.expectEqual(pid, try pair.device.guestPid("n1"));
+
+    try h.waitFor("n1", .{ .state = "done" });
+    const on = try h.queueField("n1", "running_on");
+    defer h.gpa.free(on);
+    try std.testing.expectEqualStrings("\"phone-1\"", on);
+    try std.testing.expectEqual(200, try h.countFrames(temp));
+    try std.testing.expectEqual(0, try h.countInLog("disconnected from device"));
+}
+
+test "a device renames its host mid render, the host comes back and gets the output" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const input = try h.makeInputSecs("in.mkv", 20);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("m1", &slow, input, temp, null);
+    try h.waitProgress("m1");
+    try lab.device.rename(lab.name, "desktop");
+    try h.waitFor("m1", .{ .state = "done" });
+    try std.testing.expectEqual(200, try h.countFrames(temp));
+    try std.testing.expectEqual(1, try lab.device.countInLog("rendering, ffmpeg"));
+    try std.testing.expectEqual(1, try lab.device.countInLog("host desktop connected"));
+}
+
 test "tachytome pair starts a daemon, shows the code and exits 0 once a host pairs" {
     var shown = try Harness.startPairCommand(pair_command_port);
     defer shown.deinit();

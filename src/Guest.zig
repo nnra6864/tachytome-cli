@@ -104,6 +104,13 @@ pub fn destroy(guest: *Guest, gpa: Allocator) void {
     gpa.destroy(guest);
 }
 
+/// Changes the name of its host to a copy of `name`.
+pub fn setHost(guest: *Guest, gpa: Allocator, name: []const u8) Allocator.Error!void {
+    var arena = guest.arena.promote(gpa);
+    defer guest.arena = arena.state;
+    guest.host = try arena.allocator().dupe(u8, name);
+}
+
 /// Whether it takes up this machine: it arrives, renders or is about to.
 pub fn isActive(guest: *const Guest) bool {
     return guest.render != null or switch (guest.state) {

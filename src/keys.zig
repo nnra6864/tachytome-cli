@@ -14,7 +14,8 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const psk_length = pairing.psk_length;
 
 /// `BadName` is a name that could leave the folder, `BadKey` a file that is not a version 1 key file.
-pub const Error = error{ BadName, BadKey };
+/// `NameTaken` is a rename to a name that has another key.
+pub const Error = error{ BadName, BadKey, NameTaken };
 
 /// Names a key without giving it away, see `id`.
 pub const Id = [constants.key_id_length]u8;
@@ -90,6 +91,22 @@ pub fn remove(io: Io, keys_dir: Io.Dir, name: []const u8) !bool {
         error.FileNotFound => return false,
         else => return e,
     };
+    return true;
+}
+
+/// Moves the key of `name` to `to`, false if there is none. Never replaces another key, not even a broken one.
+pub fn rename(io: Io, keys_dir: Io.Dir, name: []const u8, to: []const u8) !bool {
+    var psk = try load(io, keys_dir, name) orelse return false;
+    defer secureZero(u8, &psk);
+    if (try load(io, keys_dir, to)) |found| {
+        var other = found;
+        defer secureZero(u8, &other);
+        // Where case doesn't matter in file names, `Phone` finds the key of `phone`.
+        if (!std.mem.eql(u8, &psk, &other)) return error.NameTaken;
+    }
+    var from_buf: [file_name_max]u8 = undefined;
+    var to_buf: [file_name_max]u8 = undefined;
+    try keys_dir.rename(try fileName(&from_buf, name), keys_dir, try fileName(&to_buf, to), io);
     return true;
 }
 
@@ -230,6 +247,24 @@ test "remove says whether the key existed" {
     try std.testing.expect(try remove(io, dir, "phone"));
     try std.testing.expect(!try remove(io, dir, "phone"));
     try std.testing.expectEqual(@as(?[psk_length]u8, null), try load(io, dir, "phone"));
+}
+
+test "rename moves the key, and refuses a name that has another or a broken one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    try std.testing.expect(!try rename(io, dir, "localhost", "phone"));
+    try save(io, dir, "localhost", test_psk);
+    try save(io, dir, "nas", @splat(9));
+    try dir.writeFile(io, .{ .sub_path = "broken.json", .data = "x" });
+    try std.testing.expectError(error.NameTaken, rename(io, dir, "localhost", "nas"));
+    try std.testing.expectError(error.BadKey, rename(io, dir, "localhost", "broken"));
+    try std.testing.expectError(error.BadName, rename(io, dir, "localhost", "../x"));
+    try std.testing.expect(try rename(io, dir, "localhost", "phone"));
+    try std.testing.expect(try load(io, dir, "localhost") == null);
+    try std.testing.expectEqualSlices(u8, &test_psk, &(try load(io, dir, "phone")).?);
 }
 
 test "find gives the key with that id and its name" {

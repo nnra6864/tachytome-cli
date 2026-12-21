@@ -10,6 +10,7 @@ const Guests = @import("Guests.zig");
 const Idle = @import("Idle.zig");
 const Links = @import("Links.zig");
 const log = @import("log.zig");
+const pairing_rules = @import("pairing.zig");
 const Pairing = @import("Pairing.zig");
 const Queue = @import("Queue.zig");
 const request = @import("request.zig");
@@ -95,8 +96,23 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             if (hub.pairingFor(req)) |p| p.unpair(name);
             break :blk false;
         },
+        .rename => |r| try hub.rename(r.name, r.to),
     };
     hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// Returns true when the queue changed. A refused rename changes nothing anywhere.
+fn rename(hub: *Hub, name: []const u8, to: []const u8) Allocator.Error!bool {
+    if (std.mem.eql(u8, name, to)) return false;
+    if (std.mem.eql(u8, name, constants.local_device_name) or !pairing_rules.validName(to) or hub.devices.has(to)) {
+        log.info("rename: {s} can't be called {s}", .{ name, to });
+        return false;
+    }
+    if (hub.pairing) |p| if (!p.rename(name, to)) return false;
+    log.info("{s} is called {s} now", .{ name, to });
+    if (hub.links) |links| try links.rename(name, to);
+    if (try hub.devices.rename(hub.gpa, name, to)) hub.devices_dirty = true;
+    return hub.queue.renameDevice(hub.gpa, name, to);
 }
 
 /// Drops the claims of clients that are gone, run after `Clients.refresh`.
@@ -135,7 +151,8 @@ fn pairingFor(hub: *const Hub, req: *const request.Request) ?*Pairing {
     };
 }
 
-fn handleText(hub: *Hub, text: []const u8) !void {
+/// Parses and applies one request, for tests.
+pub fn handleText(hub: *Hub, text: []const u8) !void {
     var diag: fields.Diagnostic = .{};
     var req = try request.parse(hub.gpa, text, &diag);
     defer req.deinit();
@@ -194,6 +211,24 @@ test "devices are stored and marked dirty once" {
     hub.devices_dirty = false;
     try hub.handleText(text);
     try std.testing.expect(!hub.devices_dirty);
+}
+
+test "a device takes a new name, but not local's, a bad one or another device's" {
+    var hub = init(std.testing.allocator, false);
+    defer hub.deinit();
+    try hub.handleText("{\"type\":\"devices\",\"version\":1,\"client\":7,\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"localhost\",\"address\":\"a\",\"on\":true},{\"name\":\"nas\",\"address\":\"b\",\"on\":true},{\"name\":\"local\",\"address\":\"\",\"on\":true}]}");
+    hub.devices.remotes[0].last_seen = 5;
+    hub.devices_dirty = false;
+    const refused = [_][2][]const u8{ .{ "localhost", "local" }, .{ "localhost", "my phone" }, .{ "localhost", "nas" }, .{ "local", "pc" }, .{ "nas", "nas" }, .{ "nobody", "phone" } };
+    for (refused) |names| {
+        try std.testing.expect(!try hub.rename(names[0], names[1]));
+        try std.testing.expect(!hub.devices_dirty);
+    }
+    try hub.handleText("{\"type\":\"rename\",\"version\":1,\"client\":7,\"name\":\"localhost\",\"to\":\"phone\"}");
+    try std.testing.expect(hub.devices_dirty);
+    try std.testing.expectEqualStrings("phone", hub.devices.config.list[0].name);
+    try std.testing.expectEqualStrings("nas", hub.devices.config.list[1].name);
+    try std.testing.expectEqual(5, hub.devices.remotes[0].last_seen.?);
 }
 
 test "stay turns the idle exit off" {

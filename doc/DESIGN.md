@@ -94,6 +94,7 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `pair`                        | `address`, `code`                                     | Pairs with the device at `address`.                                         |
 | `pair_code`                   |                                                       | Opens pairing on this machine for 2 minutes, see Pairing.                   |
 | `unpair`                      | `name`                                                | Forgets the device's key on both ends if reachable.                         |
+| `rename`                      | `name`, `to`                                          | Calls a device, or a host paired with this one, `to`, see Keys.             |
 | `stay`                        |                                                       | Stop exiting when idle.                                                     |
 
 ### Job
@@ -148,7 +149,7 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 - `warning` is `unreachable` when the device is on and the last try to connect failed.
 
 - `unpaired` is a device with no key here, or one that no longer has ours. `paired` only says whether a key is stored here.
-- A device's key is looked up by its `name` in the list, so that has to be the name it paired under.
+- A device's key is looked up by its `name` in the list, so that has to be the name it paired under, or got by `rename`.
 - `ffmpeg`, `encoders` and `features` stay while a device is offline or off, until the daemon restarts.
 - `last_seen` alone doesn't rewrite the file, it is as fresh as the entry's last other change.
 
@@ -264,6 +265,11 @@ A wrong tag closes the connection: the host reports `wrong_code`, the device clo
 ### Keys
 
 `daemon/keys/<name>.json`, `{"version": 1, "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed. Pairing again replaces it.
+
+The name is only this machine's name for the peer, `rename` changes it here and the peer never learns. The key, the entry in `devices.json`, and the jobs on the device or pinned to it all take the new name.
+- `to` has to be a name a device can have, see Pairing. One that is in the list or has a key already is refused, and nothing changes.
+- It worked once `devices.json` shows `to`. Tachytome sends `rename` before a `devices` with the new name, otherwise that one is a new device without a key.
+- A renamed device stays connected. A renamed host is disconnected and dials again, its jobs go on.
 
 ### pairing.json
 

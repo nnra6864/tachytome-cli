@@ -108,6 +108,28 @@ pub fn indexOf(d: *const Devices, name: []const u8, address: []const u8) ?usize 
     return null;
 }
 
+/// Whether the list has a device called `name`.
+pub fn has(d: *const Devices, name: []const u8) bool {
+    for (d.config.list) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return true;
+    }
+    return false;
+}
+
+/// Calls the device `name` `to`, it keeps what is known about it. False when it isn't in the list.
+pub fn rename(d: *Devices, gpa: Allocator, name: []const u8, to: []const u8) Allocator.Error!bool {
+    if (!d.has(name)) return false;
+    var arena = d.memory.promote(gpa);
+    defer d.memory = arena.state;
+    const copy = try arena.allocator().dupe(u8, to);
+    const list = try arena.allocator().dupe(Entry, d.config.list);
+    for (list) |*entry| {
+        if (std.mem.eql(u8, entry.name, name)) entry.name = copy;
+    }
+    d.config.list = list;
+    return true;
+}
+
 /// Stores what a connection learned and takes over its `caps`. Returns true when the device is in the list.
 pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, address: []const u8, update: Update) bool {
     const index = d.indexOf(name, address) orelse {

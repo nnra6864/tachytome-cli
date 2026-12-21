@@ -177,6 +177,21 @@ pub fn dropAll(g: *Guests, host: []const u8) void {
     }
 }
 
+/// The host `name` is called `to` now, its jobs stay its own.
+pub fn rename(g: *Guests, name: []const u8, to: []const u8) void {
+    g.lock();
+    defer g.unlock();
+    for (g.list.items) |guest| {
+        if (!std.mem.eql(u8, guest.host, name)) continue;
+        guest.setHost(g.gpa, to) catch |e| {
+            log.err("job {s}: {t}", .{ guest.offer.id, e });
+            continue;
+        };
+        // An upload has no `job.json` yet.
+        if (guest.state != .uploading and !guest.dropping) g.save(guest);
+    }
+}
+
 /// Whether the host has the job `id` here.
 pub fn has(g: *Guests, host: []const u8, id: []const u8) bool {
     g.lock();
@@ -621,6 +636,22 @@ test "a restart keeps a job with its whole input, not half of one or one that lo
     try std.testing.expect(std.mem.find(u8, saved, "https://x/v") != null);
     try w.restart();
     try std.testing.expect(!w.guests.has("a", "url"));
+}
+
+test "a renamed host keeps its jobs, also after a restart" {
+    var w: TestWork = undefined;
+    try w.init();
+    defer w.deinit();
+    try std.testing.expectEqual(null, w.guests.offer("a", testOffer("1")));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqual(2, w.guests.write("a", .{ .id = "1", .offset = 0, .data = "in" }).?);
+    w.guests.endInput("a", endOf("1", "in", &buffer));
+    w.guests.rename("b", "c");
+    try std.testing.expect(w.guests.has("a", "1"));
+    w.guests.rename("a", "desktop");
+    try std.testing.expect(!w.guests.has("a", "1") and w.guests.has("desktop", "1"));
+    try w.restart();
+    try std.testing.expect(w.guests.has("desktop", "1"));
 }
 
 test "a finished job nobody fetches is deleted after 7 days" {

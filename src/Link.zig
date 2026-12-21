@@ -36,6 +36,7 @@ pub const Shared = struct {
 };
 
 shared: *Shared,
+/// Only `rename` changes it, under `mutex`. The task reads it with `copyName`, the main loop as it is.
 name: []u8,
 address: []u8,
 psk: [keys.psk_length]u8,
@@ -99,6 +100,17 @@ pub fn destroy(link: *Link) void {
     gpa.free(link.name);
     gpa.free(link.address);
     gpa.destroy(link);
+}
+
+/// Calls the device `to`, the connection and its job go on. Its key must have been renamed already.
+pub fn rename(link: *Link, to: []const u8) Allocator.Error!void {
+    const copy = try link.shared.gpa.dupe(u8, to);
+    link.lock();
+    defer link.unlock();
+    link.shared.gpa.free(link.name);
+    link.name = copy;
+    // `jobs/<id>.json` has the name too.
+    if (link.errand) |*errand| errand.changed = true;
 }
 
 /// Tells the device to forget the key if it can be reached, then the link is `isDone`.
@@ -232,7 +244,8 @@ fn connect(link: *Link) anyerror {
     deadline.run(io, .fromSeconds(constants.dial_timeout_s), open, .{ link, &reader.interface, &writer.interface, &session }) catch |e| return e;
     link.opened = true;
     link.last_reason = null;
-    log.info("connected to device {s}", .{link.name});
+    var name_buffer: NameBuffer = undefined;
+    log.info("connected to device {s}", .{link.copyName(&name_buffer)});
     link.attach(&session.?);
     defer link.detach();
     return session.?.run(link);
@@ -261,6 +274,16 @@ fn detach(link: *Link) void {
 fn forgetHeld(link: *Link) void {
     for (link.held.items) |held| link.shared.gpa.free(held.id);
     link.held.clearRetainingCapacity();
+}
+
+const NameBuffer = [constants.name_max_bytes]u8;
+
+/// Only a name a key can have gets a link, so it fits.
+fn copyName(link: *Link, buffer: *NameBuffer) []const u8 {
+    link.lock();
+    defer link.unlock();
+    @memcpy(buffer[0..link.name.len], link.name);
+    return buffer[0..link.name.len];
 }
 
 fn lock(link: *Link) void {
@@ -295,7 +318,9 @@ pub fn handle(link: *Link, session: *Session, message: Session.Message) !void {
             link.update.rtt_ms = rtt_ms;
         },
         .unpair => {
-            if (try keys.removeIfSame(io, shared.keys_dir, link.name, link.psk)) log.info("device {s} unpaired", .{link.name});
+            var name_buffer: NameBuffer = undefined;
+            const name = link.copyName(&name_buffer);
+            if (try keys.removeIfSame(io, shared.keys_dir, name, link.psk)) log.info("device {s} unpaired", .{name});
             shared.keys_changed.store(true, .release);
             return error.Unpaired;
         },
@@ -455,11 +480,13 @@ fn nextMessage(link: *Link) !?struct { kind: wire.Kind, text: []u8 } {
 
 fn lost(link: *Link, reason: anyerror) void {
     // Redials go on for as long as the device is away, so each reason is logged once.
+    var name_buffer: NameBuffer = undefined;
+    const name = link.copyName(&name_buffer);
     const said = if (link.last_reason) |last| last == reason else false;
     if (link.opened) {
-        log.info("disconnected from device {s}: {t}", .{ link.name, reason });
+        log.info("disconnected from device {s}: {t}", .{ name, reason });
     } else if (!said) {
-        log.info("cannot reach device {s}: {t}", .{ link.name, reason });
+        log.info("cannot reach device {s}: {t}", .{ name, reason });
         link.last_reason = reason;
     }
     const io = link.shared.io;

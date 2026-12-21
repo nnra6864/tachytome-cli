@@ -31,6 +31,7 @@ pub const Type = enum {
     pair,
     pair_code,
     unpair,
+    rename,
     stay,
 };
 
@@ -58,6 +59,12 @@ pub const Pair = struct {
     code: []const u8,
 };
 
+/// A new name for a paired device or host, or one in the list.
+pub const Rename = struct {
+    name: []const u8,
+    to: []const u8,
+};
+
 /// What a request asks, the payload is the fields beyond `type`, `version` and `client`.
 pub const Body = union(Type) {
     hello: []const u8,
@@ -79,6 +86,7 @@ pub const Body = union(Type) {
     pair: Pair,
     pair_code,
     unpair: []const u8,
+    rename: Rename,
     stay,
 };
 
@@ -153,6 +161,10 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         } },
         .pair_code => .pair_code,
         .unpair => .{ .unpair = try fields.string(obj, "name", diag) },
+        .rename => .{ .rename = .{
+            .name = try fields.string(obj, "name", diag),
+            .to = try fields.string(obj, "to", diag),
+        } },
         .stay => .stay,
     };
 }
@@ -273,6 +285,14 @@ test "pair and unpair" {
     var unpair = try expectParsed("{\"type\":\"unpair\",\"version\":1,\"client\":3,\"name\":\"phone\"}");
     defer unpair.deinit();
     try std.testing.expectEqualStrings("phone", unpair.body.unpair);
+}
+
+test "rename carries the old and the new name" {
+    var req = try expectParsed("{\"type\":\"rename\",\"version\":1,\"client\":3,\"name\":\"localhost\",\"to\":\"phone\"}");
+    defer req.deinit();
+    try std.testing.expectEqualStrings("localhost", req.body.rename.name);
+    try std.testing.expectEqualStrings("phone", req.body.rename.to);
+    try expectFailure(error.MissingField, "to", "{\"type\":\"rename\",\"version\":1,\"client\":3,\"name\":\"a\"}");
 }
 
 test "every request type has a case in the parser" {

@@ -129,6 +129,18 @@ pub fn setRunningOn(job: *Job, gpa: Allocator, name: []const u8) Allocator.Error
     job.running_on = try arena.allocator().dupe(u8, name);
 }
 
+/// The device `name` is called `to` now. True when the job was on it or pinned to it. For a job made by `clone`.
+pub fn renameDevice(job: *Job, gpa: Allocator, name: []const u8, to: []const u8) Allocator.Error!bool {
+    const is_pinned = if (job.device) |device| std.mem.eql(u8, device, name) else false;
+    if (!is_pinned and !job.isOn(name)) return false;
+    var arena = job.memory.promote(gpa);
+    defer job.memory = arena.state;
+    const copy = try arena.allocator().dupe(u8, to);
+    if (job.isOn(name)) job.running_on = copy;
+    if (is_pinned) job.device = copy;
+    return true;
+}
+
 /// Whether `out_of_reach_ms` goes on for at least `grace_s`, starts it when it isn't running.
 pub fn isOutOfReachFor(job: *Job, grace_s: u32, now_ms: i64) bool {
     const since = job.out_of_reach_ms orelse since: {
