@@ -1,0 +1,345 @@
+//! The host's connections: one `Link` per device in the list that is on and paired. Must not move once
+//! `sync` or `unpair` started one.
+
+const std = @import("std");
+const constants = @import("constants.zig");
+const Devices = @import("Devices.zig");
+const keys = @import("keys.zig");
+const Link = @import("Link.zig");
+const log = @import("log.zig");
+const pairing = @import("pairing.zig");
+
+const Links = @This();
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const secureZero = std.crypto.secureZero;
+
+shared: Link.Shared,
+list: std.ArrayList(*Link) = .empty,
+
+/// `keys_dir` and `own_name` must outlive the links.
+pub fn init(gpa: Allocator, io: Io, keys_dir: Io.Dir, own_name: []const u8) Links {
+    return .{ .shared = .{ .gpa = gpa, .io = io, .keys_dir = keys_dir, .own_name = own_name } };
+}
+
+/// Closes every connection.
+pub fn deinit(l: *Links) void {
+    for (l.list.items) |link| link.destroy();
+    l.list.deinit(l.shared.gpa);
+    l.* = undefined;
+}
+
+/// Call when the list or the keys changed: drops the links that are no longer wanted, starts the missing
+/// ones and updates who is paired. Returns true when `devices` changed.
+pub fn sync(l: *Links, devices: *Devices) bool {
+    var changed = false;
+    var i: usize = 0;
+    while (i < l.list.items.len) {
+        const link = l.list.items[i];
+        if (link.isLeaving() or l.isWanted(link, devices)) {
+            i += 1;
+            continue;
+        }
+        _ = l.list.swapRemove(i);
+        changed = devices.setOffline(link.name, link.address) or changed;
+        link.destroy();
+    }
+    for (devices.config.list, devices.remotes) |entry, *remote| {
+        if (std.mem.eql(u8, entry.name, constants.local_device_name)) continue;
+        var psk = l.loadKey(entry.name);
+        defer if (psk) |*key| secureZero(u8, key);
+        changed = changed or remote.paired != (psk != null);
+        remote.paired = psk != null;
+        if (!entry.on or psk == null) {
+            changed = devices.setOffline(entry.name, entry.address) or changed;
+        } else if (l.find(entry.name, entry.address) == null) {
+            l.start(entry, psk.?, false);
+        }
+    }
+    return changed;
+}
+
+/// Tells the device called `name` to forget the key, call it while the key is still stored. A device in the
+/// list that isn't connected is dialed once for it.
+pub fn unpair(l: *Links, devices: *const Devices, name: []const u8) void {
+    var psk = l.loadKey(name) orelse return;
+    defer secureZero(u8, &psk);
+    var connected = false;
+    for (l.list.items) |link| {
+        if (!std.mem.eql(u8, link.name, name)) continue;
+        link.leave();
+        connected = true;
+    }
+    if (connected) return;
+    for (devices.config.list) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return l.start(entry, psk, true);
+    }
+}
+
+/// Call every tick: moves what the links learned into `devices` and forgets the ones that left.
+/// Returns true when `devices` changed.
+pub fn poll(l: *Links, devices: *Devices) bool {
+    var changed = false;
+    var i: usize = 0;
+    while (i < l.list.items.len) {
+        const link = l.list.items[i];
+        const leaving = link.isLeaving();
+        if (!leaving) {
+            if (link.take()) |update| changed = devices.apply(l.shared.gpa, link.name, link.address, update) or changed;
+        }
+        if (leaving and link.isDone()) {
+            _ = l.list.swapRemove(i);
+            link.destroy();
+            continue;
+        }
+        i += 1;
+    }
+    return changed;
+}
+
+/// True once after a device unpaired and its key was deleted here.
+pub fn takeKeysChanged(l: *Links) bool {
+    return l.shared.keys_changed.swap(false, .acquire);
+}
+
+fn start(l: *Links, entry: Devices.Entry, psk: [keys.psk_length]u8, leaving: bool) void {
+    l.list.ensureUnusedCapacity(l.shared.gpa, 1) catch |e| return warnStart(entry.name, e);
+    const link = Link.create(&l.shared, entry.name, entry.address, psk, leaving) catch |e| return warnStart(entry.name, e);
+    l.list.appendAssumeCapacity(link);
+}
+
+fn warnStart(name: []const u8, e: anyerror) void {
+    log.warn("cannot connect to device {s}: {t}", .{ name, e });
+}
+
+fn find(l: *const Links, name: []const u8, address: []const u8) ?*Link {
+    for (l.list.items) |link| {
+        if (!link.isLeaving() and std.mem.eql(u8, link.name, name) and std.mem.eql(u8, link.address, address)) return link;
+    }
+    return null;
+}
+
+/// Whether the list still has this device on, and its key is the one the link uses.
+fn isWanted(l: *const Links, link: *const Link, devices: *const Devices) bool {
+    const index = devices.indexOf(link.name, link.address) orelse return false;
+    if (!devices.config.list[index].on) return false;
+    var psk = l.loadKey(link.name) orelse return false;
+    defer secureZero(u8, &psk);
+    return std.mem.eql(u8, &psk, &link.psk);
+}
+
+fn loadKey(l: *const Links, name: []const u8) ?[keys.psk_length]u8 {
+    // The user may call a device anything, only a name a device can have has a key.
+    if (!pairing.validName(name)) return null;
+    return keys.load(l.shared.io, l.shared.keys_dir, name) catch |e| {
+        log.warn("cannot read the key of {s}: {t}", .{ name, e });
+        return null;
+    };
+}
+
+const Hub = @import("Hub.zig");
+const Pairing = @import("Pairing.zig");
+
+/// A daemon's networking without the daemon: both roles, driven by `step`.
+const TestSide = struct {
+    tmp: std.testing.TmpDir,
+    pairing: Pairing,
+    links: Links,
+    hub: Hub,
+
+    fn init(side: *TestSide, name: []const u8, port: u16) !void {
+        const gpa = std.testing.allocator;
+        side.tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer side.tmp.cleanup();
+        side.pairing = try Pairing.init(gpa, std.testing.io, side.tmp.dir, name, port);
+        side.links = .init(gpa, std.testing.io, side.pairing.keys_dir, side.pairing.ownName());
+        side.hub = .init(gpa, false);
+        side.hub.pairing = &side.pairing;
+        side.hub.links = &side.links;
+    }
+
+    fn deinit(side: *TestSide) void {
+        side.hub.deinit();
+        side.links.deinit();
+        side.pairing.deinit();
+        side.tmp.cleanup();
+    }
+
+    fn step(side: *TestSide) void {
+        const devices = &side.hub.devices;
+        if (side.links.takeKeysChanged()) side.pairing.refreshKeys();
+        const now_ms = Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        if (side.pairing.poll(side.tmp.dir, now_ms)) _ = side.links.sync(devices);
+        _ = side.links.poll(devices);
+    }
+
+    fn storeKey(side: *TestSide, name: []const u8, psk: [keys.psk_length]u8) !void {
+        try keys.save(std.testing.io, side.pairing.keys_dir, name, psk);
+        side.pairing.refreshKeys();
+    }
+
+    fn hasKey(side: *TestSide, name: []const u8) !bool {
+        return try keys.load(std.testing.io, side.pairing.keys_dir, name) != null;
+    }
+};
+
+const TestPair = struct {
+    host: TestSide,
+    device: TestSide,
+
+    const psk: [keys.psk_length]u8 = @splat(5);
+
+    /// Both hold the same key and the host lists the device.
+    fn init(pair: *TestPair) !void {
+        try pair.device.init("device", 0);
+        errdefer pair.device.deinit();
+        try pair.device.storeKey("host", psk);
+        pair.device.step();
+        pair.device.pairing.publish(true, .{ .ffmpeg = "8.0", .encoders = &.{"libx264"} });
+        try pair.host.init("host", 0);
+        errdefer pair.host.deinit();
+        try pair.host.storeKey("device", psk);
+        var buffer: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&buffer, "127.0.0.1:{d}", .{pair.device.pairing.listener.?.port()});
+        _ = try pair.host.hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "device", .address = address, .on = true }} });
+    }
+
+    fn deinit(pair: *TestPair) void {
+        pair.host.deinit();
+        pair.device.deinit();
+    }
+
+    fn remote(pair: *TestPair) *Devices.Remote {
+        return &pair.host.hub.devices.remotes[0];
+    }
+
+    fn stepUntil(pair: *TestPair, state: Devices.RemoteState) !void {
+        for (0..2000) |_| {
+            pair.device.step();
+            pair.host.step();
+            if (pair.remote().state == state) return;
+            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        std.debug.print("still {t}, wanted {t}\n", .{ pair.remote().state, state });
+        return error.TestTimeout;
+    }
+
+    fn stepUntilNoKeys(pair: *TestPair) !void {
+        for (0..2000) |_| {
+            pair.device.step();
+            pair.host.step();
+            if (!try pair.host.hasKey("device") and !try pair.device.hasKey("host")) return;
+            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.TestTimeout;
+    }
+};
+
+test "a device's status reaches the host, and changes follow" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    try std.testing.expect(pair.remote().paired);
+    try std.testing.expectEqualStrings("8.0", pair.remote().caps.ffmpeg.?);
+    try std.testing.expect(pair.remote().last_seen != null);
+    pair.device.pairing.publish(false, .{ .ffmpeg = "9.0" });
+    try pair.stepUntil(.idle);
+    try std.testing.expectEqualStrings("9.0", pair.remote().caps.ffmpeg.?);
+    try std.testing.expect(pair.remote().rtt_ms != null);
+}
+
+test "turning a device off closes its connection" {
+    const gpa = std.testing.allocator;
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    var entry = pair.host.hub.devices.config.list[0];
+    entry.on = false;
+    _ = try pair.host.hub.devices.set(gpa, .{ .list = &.{entry} });
+    try std.testing.expect(pair.host.links.sync(&pair.host.hub.devices));
+    try std.testing.expectEqual(0, pair.host.links.list.items.len);
+    try std.testing.expectEqual(.offline, pair.remote().state);
+    try std.testing.expect(pair.remote().paired);
+}
+
+test "unpairing on the host deletes the device's key too" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    pair.host.links.unpair(&pair.host.hub.devices, "device");
+    pair.host.pairing.unpair("device");
+    try pair.stepUntilNoKeys();
+    pair.host.step();
+    try std.testing.expect(!pair.remote().paired);
+}
+
+test "unpairing a device that is off dials it once to tell it" {
+    const gpa = std.testing.allocator;
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    var entry = pair.host.hub.devices.config.list[0];
+    entry.on = false;
+    _ = try pair.host.hub.devices.set(gpa, .{ .list = &.{entry} });
+    pair.host.links.unpair(&pair.host.hub.devices, "device");
+    pair.host.pairing.unpair("device");
+    try pair.stepUntilNoKeys();
+    for (0..2000) |_| {
+        if (pair.host.links.list.items.len == 0) break;
+        pair.host.step();
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestTimeout;
+}
+
+test "unpairing on the device deletes the host's key too, though the port closes with the last key" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    pair.device.pairing.unpair("host");
+    try pair.stepUntilNoKeys();
+    for (0..2000) |_| {
+        pair.device.step();
+        pair.host.step();
+        if (pair.device.pairing.listener == null and !pair.remote().paired) break;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestTimeout;
+    try std.testing.expectEqual(0, pair.host.links.list.items.len);
+}
+
+test "a device that lost the key is unpaired, and the host keeps its key" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    // Another key keeps the port open.
+    try pair.device.storeKey("someone", @splat(6));
+    _ = try keys.remove(std.testing.io, pair.device.pairing.keys_dir, "host");
+    try pair.stepUntil(.unpaired);
+    try std.testing.expect(try pair.host.hasKey("device"));
+}
+
+test "a new key replaces the connection" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    const old = pair.host.links.list.items[0].psk;
+    try pair.device.storeKey("host", @splat(8));
+    try pair.host.storeKey("device", @splat(8));
+    pair.host.step();
+    try std.testing.expectEqual(1, pair.host.links.list.items.len);
+    try std.testing.expect(!std.mem.eql(u8, &old, &pair.host.links.list.items[0].psk));
+    try pair.stepUntil(.busy);
+}
+
+test "a name no device can have is unpaired, not an error" {
+    var side: TestSide = undefined;
+    try side.init("host", 0);
+    defer side.deinit();
+    _ = try side.hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "my phone/../x", .address = "a", .on = true }} });
+    try std.testing.expect(!side.links.sync(&side.hub.devices));
+    try std.testing.expect(!side.hub.devices.remotes[0].paired);
+}

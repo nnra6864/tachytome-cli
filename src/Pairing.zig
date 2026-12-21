@@ -1,10 +1,12 @@
 //! Pairing in the running daemon (see "Pairing" in doc/DESIGN.md): the window `pair_code` opens, the
 //! listener that runs while a window is open or a key exists, the host side that `pair` starts, `unpair`,
-//! and `pairing.json`. Requests call `openWindow`, `pair` and `unpair`, the main loop calls `poll`.
+//! and `pairing.json`. The listener also takes the sessions of paired hosts. Requests call `openWindow`, `pair` and `unpair`, the main loop calls `poll`.
 //! Must not move once a window or a pairing was started.
 
 const std = @import("std");
+const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
+const Hosts = @import("Hosts.zig");
 const keys = @import("keys.zig");
 const Listener = @import("Listener.zig");
 const log = @import("log.zig");
@@ -36,6 +38,9 @@ own_name_buffer: [constants.name_max_bytes]u8,
 own_name_length: u8,
 port: u16,
 has_keys: bool,
+/// Keys were stored or deleted since the last `poll`.
+keys_changed: bool = false,
+hosts: Hosts,
 window: Window = .{},
 listener: ?Listener = null,
 listen_retry_ms: ?i64 = null,
@@ -45,7 +50,7 @@ last: ?Last = null,
 dirty: bool = false,
 
 /// Opens the keys folder in `daemon_dir`. `own_name` is copied, `port` 0 picks a free one (for tests).
-pub fn init(io: Io, daemon_dir: Io.Dir, own_name: []const u8, port: u16) !Pairing {
+pub fn init(gpa: std.mem.Allocator, io: Io, daemon_dir: Io.Dir, own_name: []const u8, port: u16) !Pairing {
     var keys_dir = try keys.openDir(io, daemon_dir);
     errdefer keys_dir.close(io);
     var p: Pairing = .{
@@ -55,6 +60,7 @@ pub fn init(io: Io, daemon_dir: Io.Dir, own_name: []const u8, port: u16) !Pairin
         .own_name_length = @intCast(own_name.len),
         .port = port,
         .has_keys = try keys.any(io, keys_dir),
+        .hosts = .init(gpa, io, keys_dir),
     };
     @memcpy(p.own_name_buffer[0..own_name.len], own_name);
     return p;
@@ -63,6 +69,7 @@ pub fn init(io: Io, daemon_dir: Io.Dir, own_name: []const u8, port: u16) !Pairin
 /// Closes the port, cancels a running pairing and zeroes the code.
 pub fn deinit(p: *Pairing) void {
     if (p.listener) |*listener| listener.stop(p.io);
+    p.hosts.deinit();
     p.pairer.deinit(p.io);
     p.window.close(p.io);
     p.keys_dir.close(p.io);
@@ -108,22 +115,35 @@ pub fn pair(p: *Pairing, device_address: []const u8, code: []const u8) void {
     log.info("pairing with {s}", .{device_address});
 }
 
-/// `unpair`: forgets the key of `name`.
+/// `unpair`: forgets the key of `name`, and tells it to do the same if it is connected as a host.
 pub fn unpair(p: *Pairing, name: []const u8) void {
+    p.hosts.unpair(name);
     const existed = keys.remove(p.io, p.keys_dir, name) catch |e| {
         log.warn("cannot unpair {s}: {t}", .{ name, e });
         return;
     };
     if (existed) log.info("unpaired {s}", .{name}) else log.info("unpair: no key for {s}", .{name});
+    p.refreshKeys();
+}
+
+/// Call after keys were deleted elsewhere.
+pub fn refreshKeys(p: *Pairing) void {
+    p.keys_changed = true;
     p.has_keys = keys.any(p.io, p.keys_dir) catch |e| {
         log.warn("cannot list {s}: {t}", .{ constants.keys_dir_name, e });
         return;
     };
 }
 
+/// Tells the paired hosts what this device can do and whether it is busy, when that changed.
+pub fn publish(p: *Pairing, busy: bool, caps: Capabilities) void {
+    p.hosts.publish(busy, caps) catch |e| log.warn("cannot tell the hosts this device's status: {t}", .{e});
+}
+
 /// Call every tick: closes a window whose time is up, takes finished pairings of both sides, opens or
-/// closes the port, and rewrites `pairing.json` in `dir` when something changed.
-pub fn poll(p: *Pairing, dir: Io.Dir, now_ms: i64) void {
+/// closes the port, and rewrites `pairing.json` in `dir` when something changed. Returns true when keys
+/// were stored or deleted since the last call.
+pub fn poll(p: *Pairing, dir: Io.Dir, now_ms: i64) bool {
     if (p.window.expire(p.io, now_ms)) {
         p.dirty = true;
         log.info("pairing closed, time is up", .{});
@@ -134,6 +154,7 @@ pub fn poll(p: *Pairing, dir: Io.Dir, now_ms: i64) void {
         } else {
             log.info("paired with host {s}", .{outcome.name()});
             p.has_keys = true;
+            p.keys_changed = true;
         }
         p.record(outcome, null);
     }
@@ -144,11 +165,15 @@ pub fn poll(p: *Pairing, dir: Io.Dir, now_ms: i64) void {
         } else {
             log.info("paired with device {s} at {s}", .{ result.outcome.name(), device_address });
             p.has_keys = true;
+            p.keys_changed = true;
         }
         p.record(result.outcome, device_address);
     }
+    if (p.hosts.takeKeysChanged()) p.refreshKeys();
     p.updateListener(now_ms);
     if (p.dirty) p.save(dir);
+    defer p.keys_changed = false;
+    return p.keys_changed;
 }
 
 /// True while a window is open or a pairing runs, which keeps an idle-exit daemon running.
@@ -156,12 +181,13 @@ pub fn isBusy(p: *Pairing) bool {
     return p.window.isActive(p.io) or p.pairer.isRunning();
 }
 
-fn ownName(p: *const Pairing) []const u8 {
+/// The name this machine pairs under.
+pub fn ownName(p: *const Pairing) []const u8 {
     return p.own_name_buffer[0..p.own_name_length];
 }
 
 fn updateListener(p: *Pairing, now_ms: i64) void {
-    const wanted = p.has_keys or p.window.isActive(p.io);
+    const wanted = p.has_keys or p.window.isActive(p.io) or p.hosts.anyLeaving();
     if (p.listener) |*listener| {
         if (wanted) return;
         listener.stop(p.io);
@@ -180,7 +206,7 @@ fn updateListener(p: *Pairing, now_ms: i64) void {
 
 fn listen(p: *Pairing) !void {
     p.listener = @as(Listener, undefined);
-    p.listener.?.start(p.io, p.port, &p.window, p.keys_dir, p.ownName()) catch |e| {
+    p.listener.?.start(p.io, p.port, &p.window, &p.hosts, p.keys_dir, p.ownName()) catch |e| {
         p.listener = null;
         return e;
     };
@@ -221,7 +247,7 @@ const TestSide = struct {
     fn init(side: *TestSide, name: []const u8, port: u16) !void {
         side.tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer side.tmp.cleanup();
-        side.pairing = try Pairing.init(std.testing.io, side.tmp.dir, name, port);
+        side.pairing = try Pairing.init(std.testing.allocator, std.testing.io, side.tmp.dir, name, port);
     }
 
     fn deinit(side: *TestSide) void {
@@ -230,7 +256,7 @@ const TestSide = struct {
     }
 
     fn poll(side: *TestSide) void {
-        side.pairing.poll(side.tmp.dir, Io.Clock.awake.now(std.testing.io).toMilliseconds());
+        _ = side.pairing.poll(side.tmp.dir, Io.Clock.awake.now(std.testing.io).toMilliseconds());
     }
 
     fn file(side: *TestSide, buf: []u8) ![]u8 {

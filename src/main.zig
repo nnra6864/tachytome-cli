@@ -50,12 +50,15 @@ test {
     std.testing.refAllDecls(@import("device_status.zig"));
     std.testing.refAllDecls(@import("ffmpeg_output.zig"));
     std.testing.refAllDecls(@import("fields.zig"));
+    std.testing.refAllDecls(@import("Hosts.zig"));
     std.testing.refAllDecls(@import("Hub.zig"));
     std.testing.refAllDecls(@import("Idle.zig"));
     std.testing.refAllDecls(@import("inbox.zig"));
     std.testing.refAllDecls(@import("Job.zig"));
     std.testing.refAllDecls(@import("job_file.zig"));
     std.testing.refAllDecls(@import("keys.zig"));
+    std.testing.refAllDecls(@import("Link.zig"));
+    std.testing.refAllDecls(@import("Links.zig"));
     std.testing.refAllDecls(@import("Listener.zig"));
     std.testing.refAllDecls(@import("Local.zig"));
     std.testing.refAllDecls(@import("log.zig"));

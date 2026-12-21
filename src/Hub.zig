@@ -7,6 +7,7 @@ const constants = @import("constants.zig");
 const Devices = @import("Devices.zig");
 const fields = @import("fields.zig");
 const Idle = @import("Idle.zig");
+const Links = @import("Links.zig");
 const log = @import("log.zig");
 const Pairing = @import("Pairing.zig");
 const Queue = @import("Queue.zig");
@@ -22,8 +23,12 @@ devices: Devices = .{},
 idle: Idle,
 queue_dirty: bool = false,
 devices_dirty: bool = false,
+/// The device list is new, the main loop syncs the connections with it.
+list_changed: bool = false,
 /// Set by the daemon, pairing requests are only logged without it.
 pairing: ?*Pairing = null,
+/// Set by the daemon, without it an unpaired device isn't told.
+links: ?*Links = null,
 
 /// An empty hub. `exit_when_idle` is what the command line said.
 pub fn init(gpa: Allocator, exit_when_idle: bool) Hub {
@@ -63,7 +68,10 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .claim => |id| q.claim(client, id),
         .ack => |id| q.ack(gpa, client, id),
         .devices => |config| blk: {
-            hub.devices_dirty = try hub.devices.set(gpa, config) or hub.devices_dirty;
+            if (try hub.devices.set(gpa, config)) {
+                hub.devices_dirty = true;
+                hub.list_changed = true;
+            }
             break :blk false;
         },
         .stay => blk: {
@@ -79,6 +87,8 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             break :blk false;
         },
         .unpair => |name| blk: {
+            // The links need the key that `Pairing.unpair` deletes.
+            if (hub.links) |links| links.unpair(&hub.devices, name);
             if (hub.pairingFor(req)) |p| p.unpair(name);
             break :blk false;
         },
@@ -90,6 +100,11 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
 pub fn releaseGoneClaims(hub: *Hub) void {
     const changed = hub.queue.releaseClaims(hub.clients.alive.items);
     hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// The ffmpeg program `local` renders with.
+pub fn localProgram(hub: *const Hub) []const u8 {
+    return hub.clients.newestFfmpeg() orelse constants.default_ffmpeg;
 }
 
 /// Id of the job `local` renders, for `devices.json`.

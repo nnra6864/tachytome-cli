@@ -61,8 +61,8 @@ Done when: the handshake passes the Noise test vectors, frames round trip, a tam
 Done when: CPace passes the draft's Ristretto255 vectors, two daemons pair over loopback, a wrong code closes the window, keys survive a restart.
 
 ## 7. Device status
-- [ ] The host dials every device that's on, pings, redials with backoff, fills `devices.json`.
-- [ ] `unpair` also tells the device when it is reachable.
+- [x] The host dials every device that's on, pings, redials with backoff, fills `devices.json`.
+- [x] `unpair` also tells the device when it is reachable.
 
 Done when: a loopback test sees a device go `idle`, `offline` after it's killed, `idle` again after a restart.
 

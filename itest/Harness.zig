@@ -485,6 +485,54 @@ pub fn pairWith(h: *Harness, device_port: u16, code: []const u8) !void {
     try h.send("pair", fields);
 }
 
+/// Sends a device list of the one device `name`, listening on `device_port` of this machine.
+pub fn listDevice(h: *Harness, name: []const u8, device_port: u16) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"grace\":60,\"unreachable\":\"next\",\"list\":[{{\"name\":\"{s}\",\"address\":\"127.0.0.1:{d}\",\"on\":true}}]", .{ name, device_port });
+    defer h.gpa.free(fields);
+    try h.send("devices", fields);
+}
+
+/// Polls `devices.json` until its first device is in `state` and, with `probed`, has said which ffmpeg it has.
+/// Fails after 30 s.
+pub fn waitDevice(h: *Harness, state: []const u8, probed: bool) !void {
+    const started = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    while (true) {
+        const text = h.readDaemonFile("devices.json") catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => return e,
+        };
+        defer if (text) |t| h.gpa.free(t);
+        if (text) |t| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, t, .{});
+            defer parsed.deinit();
+            const devices = parsed.value.object.get("devices").?.array.items;
+            if (devices.len > 0 and std.mem.eql(u8, stringField(devices[0], "state") orelse "", state) and
+                (!probed or stringField(devices[0], "ffmpeg") != null)) return;
+        }
+        if (std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - started > timeout_ms) {
+            std.debug.print("timeout waiting for a device to be {s}\ndevices.json: {s}\n", .{ state, text orelse "(missing)" });
+            h.dumpLog();
+            return error.Timeout;
+        }
+        try h.sleep(poll_ms);
+    }
+}
+
+/// Waits up to 10 s for `keys/` to be empty.
+pub fn waitNoKeys(h: *Harness) !void {
+    var waited: i64 = 0;
+    while (true) : (waited += poll_ms) {
+        var names = try h.keyNames();
+        defer freeNames(h.gpa, &names);
+        if (names.items.len == 0) return;
+        if (waited > 10_000) {
+            h.dumpLog();
+            return error.KeysLeft;
+        }
+        try h.sleep(poll_ms);
+    }
+}
+
 /// The names of the files in `keys/`, the caller frees the list and each name.
 pub fn keyNames(h: *Harness) !std.ArrayList([]u8) {
     var names: std.ArrayList([]u8) = .empty;

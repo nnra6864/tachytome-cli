@@ -99,3 +99,6 @@ Zig is pre-1.0 and its std changes between releases, so training data is often s
 - **`std.fmt.parseInt(u16, "+5", 10)` is 5:** a leading `+` is accepted, check for digits first when the text must be a plain number.
 - **`SO_REUSEADDR` is `.reuse_address = true` in `IpAddress.listen` options:** off by default, so a daemon restarted within a minute of a connection fails with `AddressInUse` (TIME_WAIT). Keep it off on Windows, where it lets another process share the port.
 - **No `setsid` in `process.spawn`:** `.pgid = 0` gives the child its own process group, `.create_no_window = true` hides the Windows console; an unwaited child outlives the parent.
+- **Listing a folder moves the position of its handle:** two tasks iterating one `Io.Dir` steal entries from each other. Open a fresh handle with `dir.openDir(io, ".", .{ .iterate = true })` in code that runs on connection tasks (see `keys.find`).
+- **`io.concurrent` and `Select.concurrent` refuse generic functions** ("cannot create ArgsTuple for function with an 'anytype' parameter"). Put the function in a local struct that names the type with `@TypeOf(owner)` (see `Session.run`).
+- **std has no TCP_NODELAY:** `std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, ...)` works on POSIX and is a compile error on Windows.

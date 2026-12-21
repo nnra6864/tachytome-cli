@@ -1,4 +1,4 @@
-//! Keeps `local`'s capabilities up to date. The probe runs on its own thread so the main loop never waits
+//! Keeps this machine's capabilities up to date. The probe runs on its own thread so the main loop never waits
 //! for ffmpeg, and one probe runs at a time. `poll` starts one when the ffmpeg program changes or is replaced
 //! and hands the result to the hub when it is done.
 //!
@@ -31,7 +31,11 @@ pub const Location = struct {
     }
 };
 
+/// Which program a prober watches: the one `local` renders with, or the `ffmpeg` in `PATH` that hosts get.
+pub const Subject = enum { local, default };
+
 gpa: Allocator,
+subject: Subject = .local,
 path_env: ?[]const u8,
 program: ?[]u8 = null,
 location: ?Location = null,
@@ -61,14 +65,17 @@ pub fn deinit(p: *Prober) void {
 }
 
 /// Call every tick. Stores a finished probe in `hub.devices` and starts a new one when the program of the
-/// newest hello (`ffmpeg` without one) is a different file than the last probed, or changed on disk.
+/// newest hello (`ffmpeg` without one, or for the `default` subject) is a different file than the last probed, or changed on disk.
 /// The file is looked at on a new program and then at most every `constants.ffmpeg_recheck_ms`.
 pub fn poll(p: *Prober, io: Io, now_ms: i64, hub: *Hub) void {
     if (p.thread != null) {
         if (!p.done.load(.acquire)) return;
         p.finish(hub);
     }
-    const wanted = hub.clients.newestFfmpeg() orelse constants.default_ffmpeg;
+    const wanted = switch (p.subject) {
+        .local => hub.localProgram(),
+        .default => constants.default_ffmpeg,
+    };
     const changed = p.check(io, now_ms, wanted) catch |e| {
         log.warn("cannot check ffmpeg {s}: {t}", .{ wanted, e });
         return;
@@ -79,11 +86,20 @@ pub fn poll(p: *Prober, io: Io, now_ms: i64, hub: *Hub) void {
 fn finish(p: *Prober, hub: *Hub) void {
     p.thread.?.join();
     p.thread = null;
+    const is_default = std.mem.eql(u8, p.job_program, constants.default_ffmpeg);
     p.gpa.free(p.job_program);
     p.job_program = &.{};
     const caps = p.result;
     p.result = .{};
-    if (hub.devices.setLocal(p.gpa, caps)) hub.devices_dirty = true;
+    const changed = switch (p.subject) {
+        .local => hub.devices.setLocal(p.gpa, caps),
+        .default => hub.devices.setDefaultCaps(p.gpa, caps),
+    };
+    if (p.subject == .local and hub.devices.local_is_default != is_default) {
+        hub.devices.local_is_default = is_default;
+        hub.devices_dirty = true;
+    }
+    if (changed) hub.devices_dirty = true;
 }
 
 fn start(p: *Prober, io: Io, program: []const u8) void {
@@ -291,7 +307,7 @@ test "a program that is not there gives empty capabilities and is not probed in 
     try p.waitForProbe(io, &hub);
     try std.testing.expectEqual(@as(?[]const u8, null), hub.devices.local.ffmpeg);
     try std.testing.expectEqual(@as(usize, 0), hub.devices.local.encoders.len);
-    try std.testing.expect(!hub.devices_dirty);
+    try std.testing.expect(!hub.devices.local_is_default);
     p.poll(io, 1000, &hub);
     p.poll(io, 2000, &hub);
     try std.testing.expect(p.thread == null);
@@ -342,4 +358,30 @@ test "a replaced ffmpeg is probed again and the devices change" {
     try p.waitForProbe(io, &hub);
     try std.testing.expectEqualStrings("n8.0.1", hub.devices.local.ffmpeg.?);
     try std.testing.expect(hub.devices_dirty);
+}
+
+test "hosts get the ffmpeg in PATH while local renders with another one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script = try test_util.fakeFfmpeg(gpa, io, tmp.dir);
+    defer gpa.free(script);
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    try hub.clients.hello(gpa, 1, "/nonexistent/ffmpeg");
+    var local = Prober.init(gpa, null);
+    defer local.deinit();
+    local.poll(io, 0, &hub);
+    try local.waitForProbe(io, &hub);
+    // The fake answers under its full path, what matters is where the result goes.
+    var other = Prober.init(gpa, null);
+    defer other.deinit();
+    other.subject = .default;
+    other.start(io, script);
+    while (!other.done.load(.acquire)) try io.sleep(.fromMilliseconds(5), .awake);
+    other.finish(&hub);
+    try std.testing.expectEqual(null, hub.devices.local.ffmpeg);
+    try std.testing.expectEqualStrings("7.1.1", hub.devices.offered().ffmpeg.?);
 }

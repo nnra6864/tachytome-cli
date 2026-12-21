@@ -338,6 +338,56 @@ test "keys survive a restart and the port is open right after it" {
     try std.testing.expectEqualStrings(before, host_psk);
 }
 
+/// The name the other daemon paired under, from the only key file. The caller frees it.
+fn peerName(h: *Harness) ![]u8 {
+    var names = try h.keyNames();
+    defer Harness.freeNames(h.gpa, &names);
+    try std.testing.expectEqual(1, names.items.len);
+    return h.gpa.dupe(u8, std.mem.cutSuffix(u8, names.items[0], ".json").?);
+}
+
+test "a device goes idle, offline when it's killed, idle again after a restart, and unpairs on both ends" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+    const name = try peerName(&pair.host);
+    defer pair.host.gpa.free(name);
+    try pair.host.listDevice(name, device_port);
+    try pair.host.waitDevice("idle", true);
+
+    try pair.device.stop();
+    try pair.host.waitDevice("offline", true);
+    try pair.device.restart();
+    try pair.host.waitDevice("idle", true);
+
+    const unpair = try std.fmt.allocPrint(pair.host.gpa, "\"name\":\"{s}\"", .{name});
+    defer pair.host.gpa.free(unpair);
+    try pair.host.send("unpair", unpair);
+    try pair.host.waitDevice("unpaired", false);
+    try pair.host.waitNoKeys();
+    try pair.device.waitNoKeys();
+}
+
+test "a device busy with its own render says so" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+    const name = try peerName(&pair.host);
+    defer pair.host.gpa.free(name);
+    try pair.host.listDevice(name, device_port);
+    try pair.host.waitDevice("idle", true);
+
+    const input = try slowInput(&pair.device);
+    defer pair.device.gpa.free(input);
+    const temp = try pair.device.path("out.mkv");
+    defer pair.device.gpa.free(temp);
+    try pair.device.send("devices", "\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"local\",\"address\":\"\",\"on\":true}]");
+    try pair.device.submit("b1", &slow, input, temp, null);
+    try pair.host.waitDevice("busy", true);
+    try pair.device.waitFor("b1", .{ .state = "done" });
+    try pair.host.waitDevice("idle", true);
+}
+
 test "tachytome pair starts a daemon, shows the code and exits 0 once a host pairs" {
     var shown = try Harness.startPairCommand(pair_command_port);
     defer shown.deinit();

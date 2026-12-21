@@ -134,6 +134,11 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 
 `{"version": 1, "devices": [...]}`, each entry: `name`, `address`, `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds).
 
+- `unpaired` is a device with no key here, or one that no longer has ours. `paired` only says whether a key is stored here.
+- A device's key is looked up by its `name` in the list, so that has to be the name it paired under.
+- `ffmpeg`, `encoders` and `features` stay while a device is offline or off, until the daemon restarts.
+- `last_seen` alone doesn't rewrite the file, it is as fresh as the entry's last other change.
+
 ## Scheduling
 
 - One job per device at a time, `local` included.
@@ -174,7 +179,28 @@ A device reports these to its host on connect and when they change.
 ### Handshake
 
 `Noise_NNpsk0_25519_ChaChaPoly_SHA256`, with the 32 byte key from pairing as the PSK and the peer names in the prologue.
+
+| Step           | Bytes                                                                          |
+|----------------|--------------------------------------------------------------------------------|
+| host -> device | The version hello, then `u8` kind `0`, the key id (16 bytes), the host's name. |
+| device -> host | `u8`: `0` go on, then the device's name. `1` no key with that id, both close.  |
+| both           | The two Noise messages, `u32` LE length + bytes each. The prologue is below.   |
+
+The key id is `SHA-256("tachytome key id" ++ PSK)[0..16]`, so a changed hostname doesn't break a pairing. Names are `u8` length + bytes.
+The prologue is `"tachytome session"`, the key id, the host's name, the device's name, as sent. Each side gives up after 10 s.
+
 Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Checked against the Noise test vectors.
+
+### Messages
+
+| `u8` type | Name     | Body                                                                                     |
+|-----------|----------|------------------------------------------------------------------------------------------|
+| `0`       | `ping`   | 8 bytes the other side sends back.                                                       |
+| `1`       | `pong`   | The ping's 8 bytes, the host gets `rtt_ms` from it.                                      |
+| `2`       | `status` | Device to host, on connect and on change: `{busy, ffmpeg, encoders, features}`.          |
+| `3`       | `unpair` | Forget the key. The receiver deletes it and closes, the sender waits up to 5 s for that. |
+
+Unknown types are ignored.
 
 ### Pairing
 
@@ -219,7 +245,7 @@ A wrong tag closes the connection: the host reports `wrong_code`, the device clo
 | `failed`      | Anything else, the reason is in the log.  |
 
 `tachytome pair` sends `pair_code` to the running daemon, starting a plain `tachytome` in the background if none runs, prints the code, and waits for `last` to say paired (exit 0) or the window to close (exit 1).
-`unpair` deletes the key here, and on the device once sessions exist (step 7).
+`unpair` deletes the key here and tells the other side, whichever of the two is the host. A device in the list that isn't connected is dialed once for it, so Tachytome sends `unpair` before a `devices` without it.
 
 ### Liveness
 

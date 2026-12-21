@@ -8,6 +8,7 @@ const constants = @import("constants.zig");
 const Hub = @import("Hub.zig");
 const inbox = @import("inbox.zig");
 const job_file = @import("job_file.zig");
+const Links = @import("Links.zig");
 const Local = @import("Local.zig");
 const log = @import("log.zig");
 const own_name = @import("own_name.zig");
@@ -21,6 +22,15 @@ const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
 
 const Io = std.Io;
+
+/// What the main loop drives besides the hub.
+const Parts = struct {
+    prober: *Prober,
+    default_prober: *Prober,
+    local: *Local,
+    pairing: *Pairing,
+    links: *Links,
+};
 
 const Dirs = struct {
     daemon: Io.Dir,
@@ -64,19 +74,33 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     defer hub.deinit();
     loadQueue(io, dir, &hub);
     job_file.sweep(io, jobs_dir, &hub.queue);
-    var prober = Prober.init(init.gpa, init.environ_map.get("PATH") orelse init.environ_map.get("Path"));
+    const path_env = init.environ_map.get("PATH") orelse init.environ_map.get("Path");
+    var prober = Prober.init(init.gpa, path_env);
     defer prober.deinit();
+    var default_prober = Prober.init(init.gpa, path_env);
+    default_prober.subject = .default;
+    defer default_prober.deinit();
     var local = Local.init(init.gpa);
     defer local.deinit();
     removePairingFile(io, dir);
     var name_buf: [constants.name_max_bytes]u8 = undefined;
     const name = own_name.read(&name_buf, init.environ_map);
-    var pairing = try Pairing.init(io, dir, name, Pairing.portFrom(init.environ_map.get(constants.port_env)));
+    var pairing = try Pairing.init(init.gpa, io, dir, name, Pairing.portFrom(init.environ_map.get(constants.port_env)));
     defer pairing.deinit();
     hub.pairing = &pairing;
     defer hub.pairing = null;
+    var links = Links.init(init.gpa, io, pairing.keys_dir, pairing.ownName());
+    defer links.deinit();
+    hub.links = &links;
+    defer hub.links = null;
     const dirs: Dirs = .{ .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
-    mainLoop(io, init.gpa, dirs, &hub, &prober, &local, &pairing);
+    mainLoop(io, init.gpa, dirs, &hub, .{
+        .prober = &prober,
+        .default_prober = &default_prober,
+        .local = &local,
+        .pairing = &pairing,
+        .links = &links,
+    });
     removePairingFile(io, dir);
     local.stop(io, &hub, jobs_dir);
     job_file.sweep(io, jobs_dir, &hub.queue);
@@ -101,7 +125,7 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
     return file;
 }
 
-fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prober, local: *Local, pairing: *Pairing) void {
+fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
     var last_clients_ms: i64 = 0;
@@ -110,7 +134,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prob
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
         if (first or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
             const unix = Io.Clock.real.now(io).toSeconds();
-            status.write(io, dirs.daemon, pid, pairing.port, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
+            status.write(io, dirs.daemon, pid, parts.pairing.port, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
             last_beat_ms = now_ms;
         }
         if (first or now_ms - last_clients_ms >= constants.clients_check_interval_ms) {
@@ -118,9 +142,10 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prob
             last_clients_ms = now_ms;
         }
         inbox.drain(io, dirs.in, gpa, hub);
-        local.poll(io, hub, dirs.jobs);
-        prober.poll(io, now_ms, hub);
-        pairing.poll(dirs.daemon, now_ms);
+        parts.local.poll(io, hub, dirs.jobs);
+        parts.prober.poll(io, now_ms, hub);
+        pollDevices(io, dirs.daemon, now_ms, hub, parts);
+        if (first or hub.devices_dirty) parts.pairing.publish(hub.localJob() != null, hub.devices.offered());
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         saveChanged(io, dirs.daemon, hub);
         if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
@@ -131,6 +156,21 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prob
         first = false;
         io.sleep(.fromMilliseconds(constants.tick_ms), .awake) catch return;
     }
+}
+
+/// Pairing and the connections to devices, which follow the list and the keys.
+fn pollDevices(io: Io, dir: Io.Dir, now_ms: i64, hub: *Hub, parts: Parts) void {
+    const links = parts.links;
+    if (links.takeKeysChanged()) parts.pairing.refreshKeys();
+    const keys_changed = parts.pairing.poll(dir, now_ms);
+    if (keys_changed or hub.list_changed) {
+        hub.list_changed = false;
+        if (links.sync(&hub.devices)) hub.devices_dirty = true;
+    }
+    if (links.poll(&hub.devices)) hub.devices_dirty = true;
+    // Only hosts care about the ffmpeg in PATH, and mostly it is the one `local` uses.
+    const is_default = std.mem.eql(u8, hub.localProgram(), constants.default_ffmpeg);
+    if (parts.pairing.has_keys and !is_default) parts.default_prober.poll(io, now_ms, hub);
 }
 
 fn checkClients(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub, unix_ms: i64) void {
