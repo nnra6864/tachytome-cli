@@ -47,6 +47,7 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         },
         .submit => |s| try q.submit(gpa, &s.job, s.at),
         .replace => |job| try q.replace(gpa, &job),
+        .settings => |set| try q.setSettings(gpa, set.id, set.text),
         .cancel => |id| q.cancel(gpa, id),
         .move => |m| q.move(m.id, m.at),
         .hold => |id| q.setHeld(id, true),

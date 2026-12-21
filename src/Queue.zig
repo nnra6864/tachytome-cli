@@ -75,6 +75,13 @@ pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
     return true;
 }
 
+/// Swaps only the job's `settings`, in any state, so a running render keeps going.
+pub fn setSettings(q: *Queue, gpa: Allocator, id: []const u8, text: []const u8) Error!bool {
+    const index = q.find(id) orelse return missing("settings", id);
+    try q.jobs.items[index].setSettings(gpa, text);
+    return true;
+}
+
 /// Drops the job.
 pub fn cancel(q: *Queue, gpa: Allocator, id: []const u8) bool {
     const index = q.find(id) orelse return missing("cancel", id);
@@ -428,6 +435,17 @@ test "hold and unhold toggle and report no change when already so" {
     try std.testing.expect(q.setHeld("a", false));
     try std.testing.expect(!q.setHeld("a", false));
     try std.testing.expect(!q.setHeld("nope", true));
+}
+
+test "setSettings swaps the settings and leaves a running job running" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{"a"});
+    defer q.deinit(gpa);
+    q.jobs.items[0].state = .rendering;
+    try std.testing.expect(try q.setSettings(gpa, "a", "{\"output_file\":\"/o/b.mkv\"}"));
+    try std.testing.expectEqualStrings("{\"output_file\":\"/o/b.mkv\"}", q.jobs.items[0].settings.?);
+    try std.testing.expectEqual(.rendering, q.jobs.items[0].state);
+    try std.testing.expect(!try q.setSettings(gpa, "nope", "{}"));
 }
 
 test "retry sends a failed job to the end, waiting, without its error" {

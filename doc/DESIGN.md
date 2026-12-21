@@ -79,6 +79,7 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `hello`                       | `ffmpeg`                                              | A client started, `ffmpeg` is the program it builds commands for.           |
 | `submit`                      | a Job, `at` (index, end if missing)                   | Queues a job.                                                               |
 | `replace`                     | a Job                                                 | Swaps a job for an edited one with the same `id`, restarting it if it runs. |
+| `settings`                    | `id`, `settings`                                      | Swaps only a job's `settings`, in any state, a running job keeps going.     |
 | `cancel`                      | `id`                                                  | Stops the job wherever it is, deletes its temp output, drops it.            |
 | `move`                        | `id`, `at`                                            | Moves a waiting job.                                                        |
 | `hold`, `unhold`              | `id`                                                  | A held job is never started, Tachytome holds one while editing it.          |

@@ -15,6 +15,7 @@ pub const Type = enum {
     hello,
     submit,
     replace,
+    settings,
     cancel,
     move,
     hold,
@@ -45,6 +46,12 @@ pub const Move = struct {
     at: usize,
 };
 
+/// New `settings` for a job, as JSON text.
+pub const Settings = struct {
+    id: []const u8,
+    text: []const u8,
+};
+
 /// Pairing with the device at `address`.
 pub const Pair = struct {
     address: []const u8,
@@ -56,6 +63,7 @@ pub const Body = union(Type) {
     hello: []const u8,
     submit: Submit,
     replace: Job,
+    settings: Settings,
     cancel: []const u8,
     move: Move,
     hold: []const u8,
@@ -120,6 +128,10 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .at = try fields.optionalInt(usize, obj, "at", diag),
         } },
         .replace => .{ .replace = try Job.fromObject(arena, obj, diag) },
+        .settings => .{ .settings = .{
+            .id = try fields.string(obj, "id", diag),
+            .text = try std.json.Stringify.valueAlloc(arena, try fields.required(obj, "settings", diag), .{}),
+        } },
         .cancel => .{ .cancel = try fields.string(obj, "id", diag) },
         .move => .{ .move = .{
             .id = try fields.string(obj, "id", diag),
@@ -196,6 +208,14 @@ test "submit carries a job and an optional index" {
     var end = try expectParsed("{\"type\":\"submit\",\"version\":1,\"client\":7," ++ job_fields ++ "}");
     defer end.deinit();
     try std.testing.expectEqual(@as(?usize, null), end.body.submit.at);
+}
+
+test "settings carries an id and the settings as text" {
+    var req = try expectParsed("{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\",\"settings\":{\"output_file\":\"/o/b.mkv\",\"total_frames\":60}}");
+    defer req.deinit();
+    try std.testing.expectEqualStrings("j1", req.body.settings.id);
+    try std.testing.expectEqualStrings("{\"output_file\":\"/o/b.mkv\",\"total_frames\":60}", req.body.settings.text);
+    try expectFailure(error.MissingField, "settings", "{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\"}");
 }
 
 test "replace carries a job" {

@@ -115,6 +115,13 @@ pub fn setError(job: *Job, gpa: Allocator, text: []const u8) Allocator.Error!voi
     job.error_text = try arena.allocator().dupe(u8, text);
 }
 
+/// Sets `settings` to a copy of `text`, on a job made by `clone`.
+pub fn setSettings(job: *Job, gpa: Allocator, text: []const u8) Allocator.Error!void {
+    var arena = job.memory.promote(gpa);
+    defer job.memory = arena.state;
+    job.settings = try arena.allocator().dupe(u8, text);
+}
+
 /// Writes the job as an object in `queue.json`, without its headers.
 pub fn write(job: *const Job, jw: *Stringify) Stringify.Error!void {
     try jw.beginObject();
