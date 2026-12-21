@@ -24,4 +24,16 @@ pub fn build(b: *std.Build) void {
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+
+    const options = b.addOptions();
+    options.addOptionPath("daemon_path", exe.getEmittedBin());
+    const itest_module = b.createModule(.{
+        .root_source_file = b.path("itest/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    itest_module.addOptions("build_options", options);
+    const itest = b.addTest(.{ .root_module = itest_module });
+    const itest_step = b.step("itest", "Run end-to-end tests of the built daemon, needs ffmpeg on PATH");
+    itest_step.dependOn(&b.addRunArtifact(itest).step);
 }
