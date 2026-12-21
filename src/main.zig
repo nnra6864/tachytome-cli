@@ -34,6 +34,7 @@ test {
     std.testing.refAllDecls(@import("Capabilities.zig"));
     std.testing.refAllDecls(@import("cli.zig"));
     std.testing.refAllDecls(@import("Clients.zig"));
+    std.testing.refAllDecls(@import("command.zig"));
     std.testing.refAllDecls(@import("constants.zig"));
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("Devices.zig"));
@@ -43,13 +44,21 @@ test {
     std.testing.refAllDecls(@import("Idle.zig"));
     std.testing.refAllDecls(@import("inbox.zig"));
     std.testing.refAllDecls(@import("Job.zig"));
+    std.testing.refAllDecls(@import("job_file.zig"));
+    std.testing.refAllDecls(@import("Local.zig"));
     std.testing.refAllDecls(@import("log.zig"));
+    std.testing.refAllDecls(@import("os_process.zig"));
     std.testing.refAllDecls(@import("probe.zig"));
     std.testing.refAllDecls(@import("Prober.zig"));
+    std.testing.refAllDecls(@import("Progress.zig"));
     std.testing.refAllDecls(@import("Queue.zig"));
+    std.testing.refAllDecls(@import("recovery.zig"));
+    std.testing.refAllDecls(@import("Render.zig"));
     std.testing.refAllDecls(@import("request.zig"));
+    std.testing.refAllDecls(@import("schedule.zig"));
     std.testing.refAllDecls(@import("signals.zig"));
     std.testing.refAllDecls(@import("state_dir.zig"));
     std.testing.refAllDecls(@import("status.zig"));
+    std.testing.refAllDecls(@import("StderrTail.zig"));
     std.testing.refAllDecls(@import("test_util.zig"));
 }

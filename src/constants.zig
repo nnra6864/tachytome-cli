@@ -95,3 +95,30 @@ pub const hardware_test_timeout_s: i64 = 10;
 
 /// Output of a probe command is not trusted past this size.
 pub const probe_output_max_bytes: usize = 1024 * 1024;
+
+/// Folder of one live status file per job, `jobs/<id>.json`.
+pub const jobs_dir_name = "jobs";
+
+/// Status files in `jobs/` end with this.
+pub const job_file_ext = ".json";
+
+/// The last this many bytes of ffmpeg's stderr are kept for a failed job's `log`.
+pub const log_tail_max_bytes: usize = 64 * 1024;
+
+/// A `-progress` block past this size is dropped, ffmpeg's are a few hundred bytes.
+pub const progress_block_max_bytes: usize = 16 * 1024;
+
+/// `error` of a job that no device in the list can render.
+pub const encoder_error = "encoder";
+
+/// `error` of a job whose ffmpeg failed.
+pub const ffmpeg_error = "ffmpeg";
+
+/// `error` of a job whose ffmpeg could not be started.
+pub const spawn_error = "spawn";
+
+/// After killing a leftover ffmpeg on start, it is given this long to go away.
+pub const orphan_kill_wait_ms: i64 = 5000;
+
+/// How often a leftover ffmpeg is checked while waiting for it to go away.
+pub const orphan_check_ms: i64 = 50;

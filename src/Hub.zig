@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Clients = @import("Clients.zig");
+const constants = @import("constants.zig");
 const Devices = @import("Devices.zig");
 const fields = @import("fields.zig");
 const Idle = @import("Idle.zig");
@@ -52,6 +53,8 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .unhold => |id| q.setHeld(id, false),
         .queue_pause => q.setPaused(true),
         .queue_resume => q.setPaused(false),
+        .pause => |id| q.pauseJob(id),
+        .@"resume" => |id| q.resumeJob(id),
         .retry => |id| q.retry(id),
         .claim => |id| q.claim(client, id),
         .ack => |id| q.ack(gpa, client, id),
@@ -63,7 +66,7 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             hub.idle.stay();
             break :blk false;
         },
-        .pause, .@"resume", .pair, .pair_code, .unpair => blk: {
+        .pair, .pair_code, .unpair => blk: {
             log.info("{t} is not built yet", .{std.meta.activeTag(req.body)});
             break :blk false;
         },
@@ -75,6 +78,12 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
 pub fn releaseGoneClaims(hub: *Hub) void {
     const changed = hub.queue.releaseClaims(hub.clients.alive.items);
     hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// Id of the job `local` renders, for `devices.json`.
+pub fn localJob(hub: *const Hub) ?[]const u8 {
+    const index = hub.queue.runningOn(constants.local_device_name) orelse return null;
+    return hub.queue.jobs.items[index].id;
 }
 
 /// True while a client is alive or a job is left, which keeps an idle-exit daemon running.
@@ -107,6 +116,14 @@ test "requests change the queue and mark it dirty only when something changed" {
     try hub.handleText("{\"type\":\"hello\",\"version\":1,\"client\":7,\"ffmpeg\":\"ffmpeg\"}");
     try hub.handleText("{\"type\":\"pause\",\"version\":1,\"client\":7,\"id\":\"a\"}");
     try std.testing.expect(!hub.queue_dirty);
+    hub.queue.jobs.items[1].state = .rendering;
+    try hub.handleText("{\"type\":\"pause\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+    try std.testing.expect(hub.queue_dirty);
+    try std.testing.expectEqual(@import("Job.zig").State.paused, hub.queue.jobs.items[1].state);
+    hub.queue_dirty = false;
+    try hub.handleText("{\"type\":\"resume\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+    try std.testing.expect(hub.queue_dirty);
+    try std.testing.expectEqual(@import("Job.zig").State.rendering, hub.queue.jobs.items[1].state);
     try std.testing.expectEqualStrings("ffmpeg", hub.clients.ffmpegOf(7).?);
 }
 

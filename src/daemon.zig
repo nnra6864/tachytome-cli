@@ -7,9 +7,12 @@ const cli = @import("cli.zig");
 const constants = @import("constants.zig");
 const Hub = @import("Hub.zig");
 const inbox = @import("inbox.zig");
+const job_file = @import("job_file.zig");
+const Local = @import("Local.zig");
 const log = @import("log.zig");
 const Prober = @import("Prober.zig");
 const Queue = @import("Queue.zig");
+const recovery = @import("recovery.zig");
 const signals = @import("signals.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
@@ -20,6 +23,7 @@ const Dirs = struct {
     daemon: Io.Dir,
     in: Io.Dir,
     clients: Io.Dir,
+    jobs: Io.Dir,
 };
 
 /// Runs the daemon until a stop is requested. Returns the exit code, 0 also when another daemon already runs.
@@ -34,10 +38,13 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     defer dir.close(io);
     try dir.createDirPath(io, constants.in_dir_name);
     try dir.createDirPath(io, constants.clients_dir_name);
+    try dir.createDirPath(io, constants.jobs_dir_name);
     var in_dir = try dir.openDir(io, constants.in_dir_name, .{ .iterate = true });
     defer in_dir.close(io);
     var clients_dir = try dir.openDir(io, constants.clients_dir_name, .{ .iterate = true });
     defer clients_dir.close(io);
+    var jobs_dir = try dir.openDir(io, constants.jobs_dir_name, .{ .iterate = true });
+    defer jobs_dir.close(io);
 
     const lock_file = try acquireLock(io, dir) orelse {
         log.info("already running", .{});
@@ -53,9 +60,15 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     var hub = Hub.init(init.gpa, options.exit_when_idle);
     defer hub.deinit();
     loadQueue(io, dir, &hub);
+    job_file.sweep(io, jobs_dir, &hub.queue);
     var prober = Prober.init(init.gpa, init.environ_map.get("PATH") orelse init.environ_map.get("Path"));
     defer prober.deinit();
-    mainLoop(io, init.gpa, .{ .daemon = dir, .in = in_dir, .clients = clients_dir }, &hub, &prober);
+    var local = Local.init(init.gpa);
+    defer local.deinit();
+    const dirs: Dirs = .{ .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
+    mainLoop(io, init.gpa, dirs, &hub, &prober, &local);
+    local.stop(io, &hub, jobs_dir);
+    job_file.sweep(io, jobs_dir, &hub.queue);
     saveChanged(io, dir, &hub);
     status.remove(io, dir) catch |e| log.warn("could not remove {s}: {t}", .{ constants.status_name, e });
     log.info("stopped", .{});
@@ -77,7 +90,7 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
     return file;
 }
 
-fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prober) void {
+fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prober, local: *Local) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
     var last_clients_ms: i64 = 0;
@@ -94,7 +107,9 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prob
             last_clients_ms = now_ms;
         }
         inbox.drain(io, dirs.in, gpa, hub);
+        local.poll(io, hub, dirs.jobs);
         prober.poll(io, now_ms, hub);
+        if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         saveChanged(io, dirs.daemon, hub);
         if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
             log.info("idle for {d} s, exiting", .{@divTrunc(constants.idle_exit_ms, 1000)});
@@ -115,7 +130,8 @@ fn checkClients(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub, unix_ms:
 }
 
 /// Reads `queue.json` into `hub`. A missing file is an empty queue, an unreadable one is logged and ignored.
-/// Jobs that lost their URL headers in the restart are failed.
+/// Jobs left rendering here go back to the front, see `recovery.recover`, then jobs that lost their URL
+/// headers in the restart are failed.
 pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) void {
     const gpa = hub.gpa;
     const bytes = dir.readFileAlloc(io, constants.queue_name, gpa, .limited(constants.queue_max_bytes)) catch |e| {
@@ -128,6 +144,7 @@ pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) void {
         dir.rename(constants.queue_name, dir, constants.queue_bad_name, io) catch |re| log.warn("cannot keep it: {t}", .{re});
         return;
     };
+    const recovered = recovery.recover(&queue, recovery.System{ .io = io });
     const lost = queue.failLostHeaders(gpa) catch |e| {
         queue.deinit(gpa);
         log.err("cannot start the queue: {t}", .{e});
@@ -135,7 +152,7 @@ pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) void {
     };
     hub.queue.deinit(gpa);
     hub.queue = queue;
-    hub.queue_dirty = lost;
+    hub.queue_dirty = recovered or lost;
     log.info("{d} jobs read from {s}", .{ queue.jobs.items.len, constants.queue_name });
 }
 
@@ -147,7 +164,7 @@ pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     }
     if (hub.devices_dirty) {
         hub.devices_dirty = false;
-        saveFile(io, dir, hub.gpa, constants.devices_name, hub.devices.render(hub.gpa));
+        saveFile(io, dir, hub.gpa, constants.devices_name, hub.devices.render(hub.gpa, hub.localJob()));
     }
 }
 

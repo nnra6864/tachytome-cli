@@ -51,6 +51,8 @@ pub fn submit(q: *Queue, gpa: Allocator, job: *const Job, at: ?usize) Error!bool
     copy.state = .waiting;
     copy.held = false;
     copy.claimed = null;
+    copy.running_on = null;
+    copy.pid = null;
     try q.jobs.insert(gpa, @min(at orelse q.jobs.items.len, q.jobs.items.len), copy);
     return true;
 }
@@ -66,6 +68,8 @@ pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
     copy.state = .waiting;
     copy.held = q.jobs.items[index].held;
     copy.claimed = null;
+    copy.running_on = null;
+    copy.pid = null;
     q.jobs.items[index].deinit(gpa);
     q.jobs.items[index] = copy;
     return true;
@@ -117,8 +121,49 @@ pub fn retry(q: *Queue, id: []const u8) bool {
     job.state = .waiting;
     job.error_text = null;
     job.running_on = null;
+    job.pid = null;
     q.jobs.appendAssumeCapacity(job);
     return true;
+}
+
+/// Marks a rendering job paused, the device it runs on then pauses its ffmpeg.
+pub fn pauseJob(q: *Queue, id: []const u8) bool {
+    return q.switchRunning("pause", id, .rendering, .paused);
+}
+
+/// Marks a paused job rendering again, the device it runs on then resumes its ffmpeg.
+pub fn resumeJob(q: *Queue, id: []const u8) bool {
+    return q.switchRunning("resume", id, .paused, .rendering);
+}
+
+fn switchRunning(q: *Queue, what: []const u8, id: []const u8, from: Job.State, to: Job.State) bool {
+    const index = q.find(id) orelse return missing(what, id);
+    const job = &q.jobs.items[index];
+    if (job.state != from) {
+        log.warn("{s}: job {s} is not {t}", .{ what, id, from });
+        return false;
+    }
+    job.state = to;
+    return true;
+}
+
+/// Puts the job at `index` back in line at the front, waiting and running nowhere.
+pub fn requeueFront(q: *Queue, index: usize) void {
+    var job = q.jobs.orderedRemove(index);
+    job.state = .waiting;
+    job.running_on = null;
+    job.pid = null;
+    q.jobs.insertAssumeCapacity(0, job);
+}
+
+/// Index of the job that runs on `device`, rendering or paused.
+pub fn runningOn(q: *const Queue, device: []const u8) ?usize {
+    for (q.jobs.items, 0..) |job, i| {
+        if (job.state != .rendering and job.state != .paused) continue;
+        const name = job.running_on orelse continue;
+        if (std.mem.eql(u8, name, device)) return i;
+    }
+    return null;
 }
 
 /// Stops or starts handing out jobs.
@@ -178,6 +223,7 @@ pub fn failLostHeaders(q: *Queue, gpa: Allocator) Error!bool {
         try job.setError(gpa, headers_error);
         job.state = .failed;
         job.running_on = null;
+        job.pid = null;
         changed = true;
     }
     return changed;
@@ -563,4 +609,54 @@ test "failLostHeaders fails unfinished jobs that had headers and keeps the other
     try std.testing.expectEqual(Job.State.done, q.jobs.items[3].state);
     try std.testing.expectEqual(Job.State.waiting, q.jobs.items[4].state);
     try std.testing.expect(!try q.failLostHeaders(gpa));
+}
+
+test "pause and resume switch only a running job" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    try std.testing.expect(!q.pauseJob("a"));
+    try std.testing.expect(!q.resumeJob("a"));
+    q.jobs.items[0].state = .rendering;
+    try std.testing.expect(!q.resumeJob("a"));
+    try std.testing.expect(q.pauseJob("a"));
+    try std.testing.expectEqual(Job.State.paused, q.jobs.items[0].state);
+    try std.testing.expect(!q.pauseJob("a"));
+    try std.testing.expect(q.resumeJob("a"));
+    try std.testing.expectEqual(Job.State.rendering, q.jobs.items[0].state);
+    try std.testing.expect(!q.pauseJob("nope"));
+}
+
+test "requeueFront puts a job first, waiting and running nowhere" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b", "c" });
+    defer q.deinit(gpa);
+    q.jobs.items[2].state = .paused;
+    q.jobs.items[2].running_on = constants.local_device_name;
+    q.jobs.items[2].pid = 42;
+    try std.testing.expectEqual(@as(?usize, 2), q.runningOn(constants.local_device_name));
+    q.requeueFront(2);
+    try expectOrder(&q, &.{ "c", "a", "b" });
+    const job = q.jobs.items[0];
+    try std.testing.expectEqual(Job.State.waiting, job.state);
+    try std.testing.expectEqual(@as(?[]const u8, null), job.running_on);
+    try std.testing.expectEqual(@as(?u32, null), job.pid);
+    try std.testing.expectEqual(@as(?usize, null), q.runningOn(constants.local_device_name));
+}
+
+test "replace and submit never keep a pid or a device from the request" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{"a"});
+    defer q.deinit(gpa);
+    q.jobs.items[0].state = .rendering;
+    q.jobs.items[0].running_on = constants.local_device_name;
+    q.jobs.items[0].pid = 42;
+    var buf: [256]u8 = undefined;
+    var next = try test_util.job(gpa, test_util.jobText(&buf, "a"));
+    defer next.deinit(gpa);
+    next.pid = 7;
+    try std.testing.expect(try q.replace(gpa, &next));
+    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[0].state);
+    try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].pid);
+    try std.testing.expectEqual(@as(?[]const u8, null), q.jobs.items[0].running_on);
 }

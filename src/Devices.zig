@@ -77,9 +77,9 @@ pub fn set(d: *Devices, gpa: Allocator, next: Config) Allocator.Error!bool {
     return true;
 }
 
-/// The JSON of `devices.json`, caller frees. Nothing is paired or connected yet, so only `local` is `idle`
-/// and has capabilities.
-pub fn render(d: *const Devices, gpa: Allocator) ![]u8 {
+/// The JSON of `devices.json`, caller frees. Nothing is paired or connected yet, so only `local` has
+/// capabilities, and it is `busy` with `local_job` while it renders one.
+pub fn render(d: *const Devices, gpa: Allocator, local_job: ?[]const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     var jw: Stringify = .{ .writer = &aw.writer };
@@ -88,16 +88,17 @@ pub fn render(d: *const Devices, gpa: Allocator) ![]u8 {
     try jw.write(constants.devices_version);
     try jw.objectField("devices");
     try jw.beginArray();
-    for (d.config.list) |entry| try writeEntry(&jw, entry, d.local);
+    for (d.config.list) |entry| try writeEntry(&jw, entry, d.local, local_job);
     try jw.endArray();
     try jw.endObject();
     try aw.writer.writeByte('\n');
     return aw.toOwnedSlice();
 }
 
-fn writeEntry(jw: *Stringify, entry: Entry, local: Capabilities) !void {
+fn writeEntry(jw: *Stringify, entry: Entry, local: Capabilities, local_job: ?[]const u8) !void {
     const is_local = std.mem.eql(u8, entry.name, constants.local_device_name);
-    const state: []const u8 = if (!entry.on) "off" else if (is_local) "idle" else "offline";
+    const job = if (is_local) local_job else null;
+    const state: []const u8 = if (!entry.on) "off" else if (job != null) "busy" else if (is_local) "idle" else "offline";
     const caps: Capabilities = if (is_local) local else .{};
     try jw.beginObject();
     try jw.objectField("name");
@@ -109,7 +110,7 @@ fn writeEntry(jw: *Stringify, entry: Entry, local: Capabilities) !void {
     try jw.objectField("state");
     try jw.write(state);
     try jw.objectField("job");
-    try jw.write(null);
+    try jw.write(job);
     try jw.objectField("ffmpeg");
     try jw.write(caps.ffmpeg);
     try jw.objectField("encoders");
@@ -127,7 +128,7 @@ test "an empty list renders an empty file" {
     const gpa = std.testing.allocator;
     var d: Devices = .{};
     defer d.deinit(gpa);
-    const text = try d.render(gpa);
+    const text = try d.render(gpa, null);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("{\"version\":1,\"devices\":[]}\n", text);
 }
@@ -143,7 +144,7 @@ test "local is idle, the others offline, and a device that is off says off" {
         .{ .name = "local", .address = "", .on = false },
     };
     _ = try d.set(gpa, .{ .list = &list });
-    const text = try d.render(gpa);
+    const text = try d.render(gpa, null);
     defer gpa.free(text);
     const tail = ",\"job\":null,\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null}";
     const expected = "{\"version\":1,\"devices\":[" ++
@@ -193,7 +194,7 @@ test "local shows its capabilities and the other devices stay empty" {
     };
     _ = try d.set(gpa, .{ .list = &list });
     try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, two_encoders)));
-    const text = try d.render(gpa);
+    const text = try d.render(gpa, null);
     defer gpa.free(text);
     const expected = "{\"version\":1,\"devices\":[" ++
         "{\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"idle\",\"job\":null," ++
@@ -213,4 +214,19 @@ test "setLocal reports a change once and a failed probe empties it again" {
     try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, "Encoders:\n ------\n V....D libx264  x\n")));
     try std.testing.expect(d.setLocal(gpa, .{}));
     try std.testing.expectEqual(@as(?[]const u8, null), d.local.ffmpeg);
+}
+
+test "local is busy with the job it renders" {
+    const gpa = std.testing.allocator;
+    var d: Devices = .{};
+    defer d.deinit(gpa);
+    const list = [_]Entry{
+        .{ .name = "local", .address = "", .on = true },
+        .{ .name = "phone", .address = "a", .on = true },
+    };
+    _ = try d.set(gpa, .{ .list = &list });
+    const text = try d.render(gpa, "j1");
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"busy\",\"job\":\"j1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"state\":\"offline\",\"job\":null") != null);
 }

@@ -35,11 +35,11 @@ Done when: tests cover parsing every request type and bad input, every queue cha
 Done when: tests cover parsing `-version`, `-encoders` and `-bsfs` output from real ffmpeg 7, 8 and 9 samples.
 
 ## 4. Local renders
-- [ ] Scheduling on `local` as in DESIGN, `needs` checked against its capabilities.
-- [ ] Runs `args` with `{input}`, `{output}`, `{headers}` filled, `-progress pipe:1`, progress to `jobs/<id>.json`, stderr tail kept for `log`.
-- [ ] `pause`, `resume` (signals, `NtSuspendProcess` on Windows), `cancel` kills and deletes `temp`, `replace` restarts.
-- [ ] Exit code 0 and `temp` exists is `done`, anything else `failed`.
-- [ ] Restarts as in DESIGN: a `rendering` job back to the front, its ffmpeg killed if still alive.
+- [x] Scheduling on `local` as in DESIGN, `needs` checked against its capabilities.
+- [x] Runs `args` with `{input}`, `{output}`, `{headers}` filled, `-progress pipe:1`, progress to `jobs/<id>.json`, stderr tail kept for `log`.
+- [x] `pause`, `resume` (signals, `NtSuspendProcess` on Windows), `cancel` kills and deletes `temp`, `replace` restarts.
+- [x] Exit code 0 and `temp` exists is `done`, anything else `failed`.
+- [x] Restarts as in DESIGN: a `rendering` job back to the front, its ffmpeg killed if still alive.
 - [ ] Stopping the daemon kills a hanging capability probe instead of waiting for its timeout.
 
 Done when: a test renders a generated clip with real ffmpeg (skipped without ffmpeg) through submit, pause, resume and done, cancel deletes `temp`, a killed daemon's job restarts on the next start.
