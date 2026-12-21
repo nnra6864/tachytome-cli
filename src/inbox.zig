@@ -77,6 +77,14 @@ pub fn writeStay(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32) !void {
     try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
 }
 
+/// Asks a running daemon to open a pairing window.
+pub fn writePairCode(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32) !void {
+    var name_buf: [64]u8 = undefined;
+    var body_buf: [96]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"type\":\"pair_code\",\"version\":{d},\"client\":{d}}}\n", .{ constants.request_version, pid });
+    try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
+}
+
 fn nameLessThan(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
@@ -200,4 +208,21 @@ test "writeStay writes a request the daemon understands" {
     defer hub.deinit();
     drain(io, tmp.dir, gpa, &hub);
     try std.testing.expect(!hub.idle.enabled);
+}
+
+test "writePairCode writes a request that parses" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writePairCode(io, tmp.dir, 1_700_000_000_123, 4321);
+    var names = try collect(io, tmp.dir, gpa);
+    defer names.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), names.items.len);
+    const bytes = try tmp.dir.readFileAlloc(io, names.items[0], gpa, .limited(1024));
+    defer gpa.free(bytes);
+    var diag: fields.Diagnostic = .{};
+    var req = try request.parse(gpa, bytes, &diag);
+    defer req.deinit();
+    try std.testing.expectEqual(request.Type.pair_code, std.meta.activeTag(req.body));
 }

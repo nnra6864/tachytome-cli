@@ -4,8 +4,7 @@ const std = @import("std");
 const cli = @import("cli.zig");
 const daemon = @import("daemon.zig");
 const log = @import("log.zig");
-
-const pair_not_built = "pairing is not built yet\n";
+const pair_command = @import("pair_command.zig");
 
 /// Runs what the command line asks for, see `cli.parse`.
 pub fn main(init: std.process.Init) !u8 {
@@ -16,8 +15,11 @@ pub fn main(init: std.process.Init) !u8 {
             return cli.usage_exit_code;
         },
         .pair => {
-            try std.Io.File.stderr().writeStreamingAll(init.io, pair_not_built);
-            return 1;
+            log.init(init.io, true);
+            return pair_command.run(init) catch |e| {
+                log.err("cannot pair: {t}", .{e});
+                return 1;
+            };
         },
         .daemon => |options| {
             log.init(init.io, !options.exit_when_idle);
@@ -57,6 +59,7 @@ test {
     std.testing.refAllDecls(@import("own_name.zig"));
     std.testing.refAllDecls(@import("Pairer.zig"));
     std.testing.refAllDecls(@import("Pairing.zig"));
+    std.testing.refAllDecls(@import("pair_command.zig"));
     std.testing.refAllDecls(@import("pairing.zig"));
     std.testing.refAllDecls(@import("pairing_file.zig"));
     std.testing.refAllDecls(@import("probe.zig"));

@@ -9,6 +9,9 @@ pub const default_port: u16 = 47231;
 /// Seconds between rewrites of `daemon.json`.
 pub const beat_interval_s: i64 = 2;
 
+/// A daemon whose `beat` is older than this many seconds is not running.
+pub const beat_stale_s: i64 = 10;
+
 /// How often the main loop wakes up to check for work and for a stop request.
 pub const tick_ms: i64 = 250;
 
@@ -191,3 +194,9 @@ pub const accept_retry_ms: i64 = 1000;
 
 /// Longest `address` of a `pair` request, a host name and a port.
 pub const address_max_bytes = 255 + ":65535".len;
+
+/// How often `tachytome pair` looks at the daemon's files.
+pub const pair_poll_ms: i64 = 250;
+
+/// How long `tachytome pair` waits for the daemon it started, and then for the window it asked for.
+pub const pair_start_wait_ms: i64 = 5 * 1000;

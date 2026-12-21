@@ -25,6 +25,15 @@ pub fn write(io: Io, dir: Io.Dir, pid: u32, port: u16, beat: i64) !void {
     try atomic_file.write(io, dir, constants.status_name, json);
 }
 
+/// True when `text`, the content of `daemon.json`, has a `beat` that is not older than
+/// `constants.beat_stale_s` at `now_s`. Unreadable text is not running.
+pub fn isRunning(gpa: std.mem.Allocator, text: []const u8, now_s: i64) bool {
+    const Beat = struct { beat: i64 };
+    var parsed = std.json.parseFromSlice(Beat, gpa, text, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    return now_s - parsed.value.beat <= constants.beat_stale_s;
+}
+
 /// Removes the status file, a missing file is fine.
 pub fn remove(io: Io, dir: Io.Dir) !void {
     dir.deleteFile(io, constants.status_name) catch |e| switch (e) {
@@ -51,4 +60,17 @@ test "write replaces the file and remove deletes it" {
     try remove(io, tmp.dir);
     try remove(io, tmp.dir);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.status_name, .{}));
+}
+
+test "a fresh beat is running and an old one is not" {
+    const gpa = std.testing.allocator;
+    const text = "{\"version\":1,\"pid\":1,\"port\":5,\"beat\":1000}\n";
+    try std.testing.expect(isRunning(gpa, text, 1000));
+    try std.testing.expect(isRunning(gpa, text, 1000 + constants.beat_stale_s));
+    try std.testing.expect(!isRunning(gpa, text, 1000 + constants.beat_stale_s + 1));
+}
+
+test "unreadable status is not running" {
+    try std.testing.expect(!isRunning(std.testing.allocator, "", 1));
+    try std.testing.expect(!isRunning(std.testing.allocator, "{\"pid\":1}", 1));
 }
