@@ -237,10 +237,10 @@ On reconnect the device lists its jobs, and the host cancels any it gave to anot
 
 ## Platforms
 
-| Target                                 | Notes                                 |
-|----------------------------------------|---------------------------------------|
-| x86_64 and aarch64 Linux, musl, static | Also runs in Termux on Android.       |
-| x86_64 and aarch64 Windows             | Windows subsystem, no console window. |
-| x86_64 and aarch64 macOS               |                                       |
+| Target                                 | Notes                                                                                                                  |
+|----------------------------------------|------------------------------------------------------------------------------------------------------------------------|
+| x86_64 and aarch64 Linux, musl, static | Also runs in Termux on Android.                                                                                        |
+| x86_64 and aarch64 Windows             | Windows subsystem, no console window. `pair` and usage print to the parent's console, cmd.exe doesn't wait for them. |
+| x86_64 and aarch64 macOS               |                                                                                                                        |
 
 Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Windows.

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const cli = @import("cli.zig");
+const console = @import("console.zig");
 const daemon = @import("daemon.zig");
 const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
@@ -11,10 +12,12 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     switch (cli.parse(args[1..])) {
         .usage => {
+            console.attachParent();
             try std.Io.File.stderr().writeStreamingAll(init.io, cli.usage_text);
             return cli.usage_exit_code;
         },
         .pair => {
+            console.attachParent();
             log.init(init.io, true);
             return pair_command.run(init) catch |e| {
                 log.err("cannot pair: {t}", .{e});
@@ -37,6 +40,7 @@ test {
     std.testing.refAllDecls(@import("Channel.zig"));
     std.testing.refAllDecls(@import("cli.zig"));
     std.testing.refAllDecls(@import("Clients.zig"));
+    std.testing.refAllDecls(@import("console.zig"));
     std.testing.refAllDecls(@import("command.zig"));
     std.testing.refAllDecls(@import("constants.zig"));
     std.testing.refAllDecls(@import("CPace.zig"));
