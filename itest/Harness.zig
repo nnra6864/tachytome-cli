@@ -17,6 +17,7 @@ const clip_fps = 10;
 pub const Want = union(enum) {
     state: []const u8,
     claimed_by: u32,
+    running_pid,
     error_is: []const u8,
     gone,
 };
@@ -55,22 +56,92 @@ pub fn start() !Harness {
     defer gpa.free(clients_dir);
     try std_dir.createDirPath(io, clients_dir);
 
-    var env = try std.testing.environ.createMap(gpa);
-    defer env.deinit();
-    try env.put("XDG_STATE_HOME", state_home);
-    const child = try std.process.spawn(io, .{
-        .argv = &.{ build_options.daemon_path, "--exit-when-idle" },
-        .environ_map = &env,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    });
+    const child = try spawnDaemon(gpa, io, state_home);
 
     var h: Harness = .{ .gpa = gpa, .io = io, .tmp = tmp, .root = root, .daemon_dir = daemon_dir, .child = child, .client = client };
     errdefer h.kill();
     try h.touchClient();
     try h.send("hello", "\"ffmpeg\":\"ffmpeg\"");
     return h;
+}
+
+fn spawnDaemon(gpa: std.mem.Allocator, io: std.Io, state_home: []const u8) !std.process.Child {
+    var env = try std.testing.environ.createMap(gpa);
+    defer env.deinit();
+    try env.put("XDG_STATE_HOME", state_home);
+    return std.process.spawn(io, .{
+        .argv = &.{ build_options.daemon_path, "--exit-when-idle" },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+}
+
+/// SIGKILLs the daemon (its ffmpeg is left running), starts a new one on the same state dir and says hello.
+pub fn restart(h: *Harness) !void {
+    h.kill();
+    const state_home = try std.fmt.allocPrint(h.gpa, "{s}/state", .{h.root});
+    defer h.gpa.free(state_home);
+    h.child = try spawnDaemon(h.gpa, h.io, state_home);
+    h.stopped = false;
+    try h.send("hello", "\"ffmpeg\":\"ffmpeg\"");
+}
+
+/// Sleeps `ms` milliseconds.
+pub fn sleep(h: *Harness, ms: i64) !void {
+    try h.io.sleep(.fromMilliseconds(ms), .awake);
+}
+
+/// True while process `p` exists and is not a zombie, asked of `ps`.
+pub fn pidAlive(h: *Harness, p: i64) bool {
+    const arg = std.fmt.allocPrint(h.gpa, "{d}", .{p}) catch return false;
+    defer h.gpa.free(arg);
+    const result = std.process.run(h.gpa, h.io, .{ .argv = &.{ "ps", "-o", "stat=", "-p", arg }, .stdout_limit = .limited(256), .stderr_limit = .limited(256) }) catch return false;
+    defer h.gpa.free(result.stdout);
+    defer h.gpa.free(result.stderr);
+    const stat = std.mem.trim(u8, result.stdout, " \r\n");
+    return stat.len > 0 and stat[0] != 'Z';
+}
+
+/// Waits up to 5 s for process `p` to be gone.
+pub fn waitDead(h: *Harness, p: i64) !void {
+    var waited: i64 = 0;
+    while (h.pidAlive(p)) : (waited += poll_ms) {
+        if (waited > 5000) return error.StillAlive;
+        try h.sleep(poll_ms);
+    }
+}
+
+/// The JSON text of field `name` of job `id` in `queue.json`, "null" if the job or field is missing, the caller frees it.
+pub fn queueField(h: *Harness, id: []const u8, name: []const u8) ![]u8 {
+    const text = try h.readDaemonFile("queue.json");
+    defer h.gpa.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    defer parsed.deinit();
+    const job = findJob(parsed.value, id) orelse return h.gpa.dupe(u8, "null");
+    const value = job.object.get(name) orelse return h.gpa.dupe(u8, "null");
+    return std.json.Stringify.valueAlloc(h.gpa, value, .{});
+}
+
+/// The ffmpeg pid of job `id` from `queue.json`.
+pub fn jobPid(h: *Harness, id: []const u8) !i64 {
+    const text = try h.queueField(id, "pid");
+    defer h.gpa.free(text);
+    return std.fmt.parseInt(i64, text, 10);
+}
+
+/// How many jobs `queue.json` lists with `id`.
+pub fn countJobs(h: *Harness, id: []const u8) !usize {
+    const text = try h.readDaemonFile("queue.json");
+    defer h.gpa.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    defer parsed.deinit();
+    var n: usize = 0;
+    for (parsed.value.object.get("jobs").?.array.items) |job| {
+        if (std.mem.eql(u8, stringField(job, "id") orelse "", id)) n += 1;
+    }
+    return n;
 }
 
 /// Kills a daemon that is still running, then frees everything.
@@ -107,9 +178,14 @@ pub fn path(h: *Harness, name: []const u8) ![]u8 {
 
 /// Makes a tiny h264 clip called `name` with ffmpeg's lavfi, returns its absolute path.
 pub fn makeInput(h: *Harness, name: []const u8) ![]u8 {
+    return h.makeInputSecs(name, sec_per_clip);
+}
+
+/// Like `makeInput`, `secs` long at 10 fps.
+pub fn makeInputSecs(h: *Harness, name: []const u8, secs: u32) ![]u8 {
     const file = try h.path(name);
     errdefer h.gpa.free(file);
-    const source = try std.fmt.allocPrint(h.gpa, "testsrc=size=160x90:rate={d}:duration={d}", .{ clip_fps, sec_per_clip });
+    const source = try std.fmt.allocPrint(h.gpa, "testsrc=size=160x90:rate={d}:duration={d}", .{ clip_fps, secs });
     defer h.gpa.free(source);
     try h.run(&.{ "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", source, "-c:v", "libx264", "-preset", "ultrafast", file });
     return file;
@@ -156,8 +232,17 @@ pub fn send(h: *Harness, kind: []const u8, fields: []const u8) !void {
 
 /// Sends a `submit` of a job with the given `args` and `input` path, an `encoder` need if given.
 pub fn submit(h: *Harness, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8, encoder: ?[]const u8) !void {
+    try h.sendJob("submit", id, args, input, temp, encoder);
+}
+
+/// Sends a `replace` of job `id`, same fields as `submit`.
+pub fn replace(h: *Harness, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8) !void {
+    try h.sendJob("replace", id, args, input, temp, null);
+}
+
+fn sendJob(h: *Harness, kind: []const u8, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8, encoder: ?[]const u8) !void {
     const job = .{
-        .type = "submit",
+        .type = kind,
         .version = request_version,
         .client = h.client,
         .id = id,
@@ -225,6 +310,10 @@ fn check(h: *Harness, text: []const u8, id: []const u8, want: Want) !bool {
                 return error.JobFailed;
             }
             return false;
+        },
+        .running_pid => {
+            const value = job.object.get("pid") orelse return false;
+            return value == .integer;
         },
         .claimed_by => |pid_wanted| {
             const claimed = job.object.get("claimed") orelse return false;
