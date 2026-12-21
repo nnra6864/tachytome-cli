@@ -24,7 +24,7 @@ Read `doc/DESIGN.md` before touching anything, it is the contract with Tachytome
 Never open a whole std file or a doc over about 300 lines. Search with line numbers, then read 40 to 120 lines around the hit.
 
 ```sh
-rg -n "pub fn listen" "$(zig env | sed -n 's/.*"std_dir": "\(.*\)".*/\1/p')/Io/net.zig"
+rg -n "pub fn listen" "$(zig env | sed -n 's/.*\.std_dir = "\(.*\)".*/\1/p')/Io/net.zig"
 rg -n "pattern" doc/generated/zig/
 ```
 
