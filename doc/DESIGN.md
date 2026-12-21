@@ -71,7 +71,8 @@ A daemon whose `beat` is older than 10 s counts as not running, a client whose f
 
 ### Requests
 
-Every request has `type`, `version` (1) and `client` (the mpv's pid).
+Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua creates `clients/<pid>` before its `hello`.
+`at` is 0-based, 0 the front, past the end clamps to the end. `submit` refuses an id already queued, `move` moves only `waiting` jobs, `replace` keeps `held`, `retry` refuses a job that failed with `headers`.
 
 | `type`                        | Fields                                                | Does                                                                        |
 |-------------------------------|-------------------------------------------------------|-----------------------------------------------------------------------------|
@@ -94,28 +95,30 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid).
 
 ### Job
 
-| Field      | What                                                                                             |
-|------------|--------------------------------------------------------------------------------------------------|
-| `id`       | UUID.                                                                                            |
-| `owner`    | Pid of the client that queued it.                                                                |
-| `args`     | The ffmpeg command, `args[1]` the program, `{input}`, `{output}` and `{headers}` where those go. |
-| `input`    | `{path}`, or `{url, headers}`. Headers stay in memory, never in `queue.json` or a log.           |
-| `temp`     | Host path the output is written to, Tachytome renames it when finishing.                         |
-| `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, ...) `args` rely on.            |
-| `device`   | Pinned device name, or missing for any.                                                          |
-| `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                 |
+| Field      | What                                                                                                                                                       |
+|------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `id`       | UUID.                                                                                                                                                      |
+| `owner`    | Pid of the client that queued it.                                                                                                                          |
+| `args`     | The ffmpeg command, `args[1]` the program, `{input}`, `{output}` and `{headers}` where those go.                                                           |
+| `input`    | `{path}`, or `{url, headers}`, headers as `"Name: value"` strings, joined with CRLF into `{headers}`. They stay in memory, never in `queue.json` or a log. |
+| `temp`     | Host path the output is written to, Tachytome renames it when finishing.                                                                                   |
+| `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, ...) `args` rely on.                                                                      |
+| `device`   | Pinned device name, or missing for any.                                                                                                                    |
+| `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                                                                           |
 
 A job with URL headers can't survive a daemon restart, it comes back `failed` with `error: "headers"`, Tachytome queues it again.
 
 ### queue.json
 
-`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null), `device` it runs on, `error`.
+`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null), `running_on` (device name or null), `error`, `had_headers`.
+A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty.
 
 | `state`       | Means                                                                |
 |---------------|----------------------------------------------------------------------|
 | `waiting`     | In line.                                                             |
 | `uploading`   | Sending the input to a device.                                       |
-| `rendering`   | ffmpeg runs, `paused` too while paused.                              |
+| `rendering`   | ffmpeg runs.                                                         |
+| `paused`      | ffmpeg is paused                                                     |
 | `downloading` | Fetching the output from a device.                                   |
 | `done`        | `temp` holds the finished output, waiting for a client to finish it. |
 | `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file.   |
@@ -124,9 +127,9 @@ A job with URL headers can't survive a daemon restart, it comes back `failed` wi
 
 `state`, `device`, `bytes`/`total` while moving files, `progress` (the last block of ffmpeg's `-progress` output as text, so Tachytome's `read_progress` reads it unchanged), `error`, `log`.
 
-### devices.json entry
+### devices.json
 
-`name`, `address`, `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds).
+`{"version": 1, "devices": [...]}`, each entry: `name`, `address`, `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds).
 
 ## Scheduling
 

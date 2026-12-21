@@ -120,7 +120,8 @@ pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) void {
     };
     defer gpa.free(bytes);
     var queue = Queue.parse(gpa, bytes) catch |e| {
-        log.warn("cannot use {s}: {t}, starting empty", .{ constants.queue_name, e });
+        log.warn("cannot use {s}: {t}, kept as {s}, starting empty", .{ constants.queue_name, e, constants.queue_bad_name });
+        dir.rename(constants.queue_name, dir, constants.queue_bad_name, io) catch |re| log.warn("cannot keep it: {t}", .{re});
         return;
     };
     const lost = queue.failLostHeaders(gpa) catch |e| {
@@ -208,7 +209,7 @@ test "a restart fails jobs that lost their headers and saves that" {
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"error\":\"headers\"") != null);
 }
 
-test "a missing or broken queue.json starts empty" {
+test "a missing or broken queue.json starts empty, a broken one is kept aside" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -221,6 +222,9 @@ test "a missing or broken queue.json starts empty" {
     try tmp.dir.writeFile(io, .{ .sub_path = constants.queue_name, .data = "{\"version\":" });
     loadQueue(io, tmp.dir, &hub);
     try std.testing.expect(hub.queue.isEmpty());
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"version\":", try tmp.dir.readFile(io, constants.queue_bad_name, &buf));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_name, .{}));
 }
 
 test "files are written only when something changed" {

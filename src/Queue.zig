@@ -109,6 +109,10 @@ pub fn retry(q: *Queue, id: []const u8) bool {
         log.warn("retry: job {s} has not failed", .{id});
         return false;
     }
+    if (q.jobs.items[index].error_text) |text| if (std.mem.eql(u8, text, headers_error)) {
+        log.warn("retry: job {s} lost its headers, Tachytome queues it again", .{id});
+        return false;
+    };
     var job = q.jobs.orderedRemove(index);
     job.state = .waiting;
     job.error_text = null;
@@ -390,6 +394,16 @@ test "retry sends a failed job to the end, waiting, without its error" {
     try expectOrder(&q, &.{ "b", "c", "a" });
     try std.testing.expectEqual(Job.State.waiting, q.jobs.items[2].state);
     try std.testing.expectEqual(@as(?[]const u8, null), q.jobs.items[2].error_text);
+}
+
+test "retry refuses a job that lost its headers, it would run without them" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    q.jobs.items[0].state = .failed;
+    try q.jobs.items[0].setError(gpa, headers_error);
+    try std.testing.expect(!q.retry("a"));
+    try expectOrder(&q, &.{ "a", "b" });
 }
 
 test "retry ignores a job that has not failed and a missing id" {
