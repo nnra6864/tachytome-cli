@@ -73,24 +73,24 @@ A daemon whose `beat` is older than 10 s counts as not running, a client whose f
 
 Every request has `type`, `version` (1) and `client` (the mpv's pid).
 
-| `type`                        | Fields                                 | Does                                                                        |
-|-------------------------------|----------------------------------------|-----------------------------------------------------------------------------|
-| `hello`                       | `ffmpeg`                               | A client started, `ffmpeg` is the program it builds commands for.           |
-| `submit`                      | a Job, `at` (index, end if missing)    | Queues a job.                                                               |
-| `replace`                     | a Job                                  | Swaps a job for an edited one with the same `id`, restarting it if it runs. |
-| `cancel`                      | `id`                                   | Stops the job wherever it is, deletes its temp output, drops it.            |
-| `move`                        | `id`, `at`                             | Moves a waiting job.                                                        |
-| `hold`, `unhold`              | `id`                                   | A held job is never started, Tachytome holds one while editing it.          |
-| `pause`, `resume`             | `id`                                   | Pauses or resumes a running job's ffmpeg.                                   |
-| `queue_pause`, `queue_resume` |                                        | Stops or starts handing out new jobs, running ones go on.                   |
-| `retry`                       | `id`                                   | A `failed` job goes back to the end of the queue.                           |
-| `claim`                       | `id`                                   | This client finishes a `done` job, see Finishing.                           |
-| `ack`                         | `id`                                   | The client finished the job, the daemon drops it.                           |
+| `type`                        | Fields                                                | Does                                                                        |
+|-------------------------------|-------------------------------------------------------|-----------------------------------------------------------------------------|
+| `hello`                       | `ffmpeg`                                              | A client started, `ffmpeg` is the program it builds commands for.           |
+| `submit`                      | a Job, `at` (index, end if missing)                   | Queues a job.                                                               |
+| `replace`                     | a Job                                                 | Swaps a job for an edited one with the same `id`, restarting it if it runs. |
+| `cancel`                      | `id`                                                  | Stops the job wherever it is, deletes its temp output, drops it.            |
+| `move`                        | `id`, `at`                                            | Moves a waiting job.                                                        |
+| `hold`, `unhold`              | `id`                                                  | A held job is never started, Tachytome holds one while editing it.          |
+| `pause`, `resume`             | `id`                                                  | Pauses or resumes a running job's ffmpeg.                                   |
+| `queue_pause`, `queue_resume` |                                                       | Stops or starts handing out new jobs, running ones go on.                   |
+| `retry`                       | `id`                                                  | A `failed` job goes back to the end of the queue.                           |
+| `claim`                       | `id`                                                  | This client finishes a `done` job, see Finishing.                           |
+| `ack`                         | `id`                                                  | The client finished the job, the daemon drops it.                           |
 | `devices`                     | `list: [{name, address, on}]`, `grace`, `unreachable` | The device list from Tachytome's config, in order, `local` included.        |
-| `pair`                        | `address`, `code`                      | Pairs with the device at `address`.                                         |
-| `pair_code`                   |                                        | Opens pairing on this machine for 2 minutes, see Pairing.                   |
-| `unpair`                      | `name`                                 | Forgets the device's key on both ends if reachable.                         |
-| `stay`                        |                                        | Stop exiting when idle.                                                     |
+| `pair`                        | `address`, `code`                                     | Pairs with the device at `address`.                                         |
+| `pair_code`                   |                                                       | Opens pairing on this machine for 2 minutes, see Pairing.                   |
+| `unpair`                      | `name`                                                | Forgets the device's key on both ends if reachable.                         |
+| `stay`                        |                                                       | Stop exiting when idle.                                                     |
 
 ### Job
 
