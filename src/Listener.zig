@@ -4,6 +4,7 @@
 //! Must not move between `start` and `stop`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Channel = @import("Channel.zig");
 const constants = @import("constants.zig");
 const deadline = @import("deadline.zig");
@@ -26,12 +27,16 @@ window: *Window,
 keys_dir: Io.Dir,
 own_name: []const u8,
 
+/// Without it a restart within a minute of a pairing cannot bind, the old connections sit in TIME_WAIT.
+/// On Windows SO_REUSEADDR would let another process share the port, so it stays off there.
+const reuse_address = builtin.os.tag != .windows;
+
 /// Opens `port_number` (0 picks a free one) and starts accepting. Connections that pair claim `window`, store the
 /// key in `keys_dir` and pair under `own_name`, which must outlive the listener.
 pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, keys_dir: Io.Dir, own_name: []const u8) !void {
     const address: Io.net.IpAddress = .{ .ip4 = .unspecified(port_number) };
     listener.* = .{
-        .server = try address.listen(io, .{}),
+        .server = try address.listen(io, .{ .reuse_address = reuse_address }),
         .accept_task = undefined,
         .connections = .init,
         .window = window,
