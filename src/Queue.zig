@@ -1,0 +1,552 @@
+//! Every job in order, and what a request does to it. The methods only change memory, the caller saves.
+//! Each returns whether it changed something, a bad id is logged and changes nothing.
+
+const std = @import("std");
+const constants = @import("constants.zig");
+const fields = @import("fields.zig");
+const Job = @import("Job.zig");
+const log = @import("log.zig");
+const test_util = @import("test_util.zig");
+
+const Queue = @This();
+const Allocator = std.mem.Allocator;
+const Stringify = std.json.Stringify;
+const Value = std.json.Value;
+
+/// The error `Job.setError` and `Job.clone` give.
+pub const Error = Allocator.Error;
+
+/// Why `parse` could not use a file.
+pub const ParseError = fields.Error || error{ InvalidJson, UnsupportedVersion };
+
+/// Error text of a job that was queued with headers and lost them in a restart.
+pub const headers_error = "headers";
+
+jobs: std.ArrayList(Job) = .empty,
+paused: bool = false,
+
+/// Frees every job.
+pub fn deinit(q: *Queue, gpa: Allocator) void {
+    for (q.jobs.items) |*job| job.deinit(gpa);
+    q.jobs.deinit(gpa);
+    q.* = undefined;
+}
+
+/// Index of the job with `id`.
+pub fn find(q: *const Queue, id: []const u8) ?usize {
+    for (q.jobs.items, 0..) |job, i| {
+        if (std.mem.eql(u8, job.id, id)) return i;
+    }
+    return null;
+}
+
+/// Adds a copy of `job` at index `at`, at the end when `at` is null or past the end. A known id is refused.
+pub fn submit(q: *Queue, gpa: Allocator, job: *const Job, at: ?usize) Error!bool {
+    if (q.find(job.id) != null) {
+        log.warn("submit: job {s} is already queued", .{job.id});
+        return false;
+    }
+    var copy = try job.clone(gpa);
+    errdefer copy.deinit(gpa);
+    copy.state = .waiting;
+    copy.held = false;
+    copy.claimed = null;
+    try q.jobs.insert(gpa, @min(at orelse q.jobs.items.len, q.jobs.items.len), copy);
+    return true;
+}
+
+/// Swaps the job with the same id for a copy of `job`, in the same place, waiting again and not claimed.
+/// A held job stays held.
+pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
+    const index = q.find(job.id) orelse {
+        log.warn("replace: no job {s}", .{job.id});
+        return false;
+    };
+    var copy = try job.clone(gpa);
+    copy.state = .waiting;
+    copy.held = q.jobs.items[index].held;
+    copy.claimed = null;
+    q.jobs.items[index].deinit(gpa);
+    q.jobs.items[index] = copy;
+    return true;
+}
+
+/// Drops the job.
+pub fn cancel(q: *Queue, gpa: Allocator, id: []const u8) bool {
+    const index = q.find(id) orelse return missing("cancel", id);
+    var job = q.jobs.orderedRemove(index);
+    job.deinit(gpa);
+    return true;
+}
+
+/// Moves a waiting job to index `at`, the end when `at` is past it.
+pub fn move(q: *Queue, id: []const u8, at: usize) bool {
+    const index = q.find(id) orelse return missing("move", id);
+    if (q.jobs.items[index].state != .waiting) {
+        log.warn("move: job {s} is not waiting", .{id});
+        return false;
+    }
+    const target = @min(at, q.jobs.items.len - 1);
+    if (target == index) return false;
+    const job = q.jobs.orderedRemove(index);
+    q.jobs.insertAssumeCapacity(target, job);
+    return true;
+}
+
+/// Sets or clears `held`.
+pub fn setHeld(q: *Queue, id: []const u8, held: bool) bool {
+    const index = q.find(id) orelse return missing(if (held) "hold" else "unhold", id);
+    const job = &q.jobs.items[index];
+    if (job.held == held) return false;
+    job.held = held;
+    return true;
+}
+
+/// Puts a failed job back at the end, waiting.
+pub fn retry(q: *Queue, id: []const u8) bool {
+    const index = q.find(id) orelse return missing("retry", id);
+    if (q.jobs.items[index].state != .failed) {
+        log.warn("retry: job {s} has not failed", .{id});
+        return false;
+    }
+    var job = q.jobs.orderedRemove(index);
+    job.state = .waiting;
+    job.error_text = null;
+    job.running_on = null;
+    q.jobs.appendAssumeCapacity(job);
+    return true;
+}
+
+/// Stops or starts handing out jobs.
+pub fn setPaused(q: *Queue, paused: bool) bool {
+    if (q.paused == paused) return false;
+    q.paused = paused;
+    return true;
+}
+
+/// `client` takes a finished job to finish it, only a `done` job that nobody holds.
+pub fn claim(q: *Queue, client: u32, id: []const u8) bool {
+    const index = q.find(id) orelse return missing("claim", id);
+    const job = &q.jobs.items[index];
+    if (job.state != .done) {
+        log.warn("claim: job {s} is not done", .{id});
+        return false;
+    }
+    if (job.claimed != null) {
+        log.info("claim: job {s} is already claimed", .{id});
+        return false;
+    }
+    job.claimed = client;
+    return true;
+}
+
+/// Drops a job that `client` has claimed.
+pub fn ack(q: *Queue, gpa: Allocator, client: u32, id: []const u8) bool {
+    const index = q.find(id) orelse return missing("ack", id);
+    if (q.jobs.items[index].claimed != client) {
+        log.warn("ack: job {s} is not claimed by {d}", .{ id, client });
+        return false;
+    }
+    var job = q.jobs.orderedRemove(index);
+    job.deinit(gpa);
+    return true;
+}
+
+/// Unclaims every job whose claimer is not in `alive`.
+pub fn releaseClaims(q: *Queue, alive: []const u32) bool {
+    var changed = false;
+    for (q.jobs.items) |*job| {
+        const claimer = job.claimed orelse continue;
+        if (std.mem.indexOfScalar(u32, alive, claimer) != null) continue;
+        log.info("job {s}: client {d} is gone, claim released", .{ job.id, claimer });
+        job.claimed = null;
+        changed = true;
+    }
+    return changed;
+}
+
+/// Fails every unfinished job that was queued with URL headers, which a restart lost.
+pub fn failLostHeaders(q: *Queue, gpa: Allocator) Error!bool {
+    var changed = false;
+    for (q.jobs.items) |*job| {
+        if (job.state == .done or job.state == .failed) continue;
+        if (job.input != .url or !job.input.url.had_headers) continue;
+        try job.setError(gpa, headers_error);
+        job.state = .failed;
+        job.running_on = null;
+        changed = true;
+    }
+    return changed;
+}
+
+/// True when no job is left.
+pub fn isEmpty(q: *const Queue) bool {
+    return q.jobs.items.len == 0;
+}
+
+/// The JSON of `queue.json`, caller frees.
+pub fn render(q: *const Queue, gpa: Allocator) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    var jw: Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("version");
+    try jw.write(constants.queue_version);
+    try jw.objectField("paused");
+    try jw.write(q.paused);
+    try jw.objectField("jobs");
+    try jw.beginArray();
+    for (q.jobs.items) |*job| try job.write(&jw);
+    try jw.endArray();
+    try jw.endObject();
+    try aw.writer.writeByte('\n');
+    return aw.toOwnedSlice();
+}
+
+/// Reads `queue.json` text. A job in it that cannot be read is logged and left out.
+pub fn parse(gpa: Allocator, bytes: []const u8) ParseError!Queue {
+    var parsed = std.json.parseFromSlice(Value, gpa, bytes, fields.parse_options) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidJson;
+    const root = parsed.value.object;
+    var diag: fields.Diagnostic = .{};
+    const version = try fields.int(u32, root, "version", &diag);
+    if (version != constants.queue_version) return error.UnsupportedVersion;
+    var q: Queue = .{ .paused = try fields.optionalBoolean(root, "paused", &diag) orelse false };
+    errdefer q.deinit(gpa);
+    for (try fields.array(root, "jobs", &diag), 0..) |item, i| {
+        if (item != .object) {
+            log.warn("{s}: job {d} is not an object, left out", .{ constants.queue_name, i });
+            continue;
+        }
+        const job = Job.fromSaved(parsed.arena.allocator(), item.object, &diag) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.warn("{s}: job {d} left out, {t} in {s}", .{ constants.queue_name, i, e, diag.field });
+                continue;
+            },
+        };
+        if (q.find(job.id) != null) {
+            log.warn("{s}: job {s} is there twice, second left out", .{ constants.queue_name, job.id });
+            continue;
+        }
+        var copy = try job.clone(gpa);
+        errdefer copy.deinit(gpa);
+        try q.jobs.append(gpa, copy);
+    }
+    return q;
+}
+
+fn missing(what: []const u8, id: []const u8) bool {
+    log.warn("{s}: no job {s}", .{ what, id });
+    return false;
+}
+
+fn testQueue(gpa: Allocator, ids: []const []const u8) !Queue {
+    var q: Queue = .{};
+    errdefer q.deinit(gpa);
+    for (ids) |id| {
+        var buf: [256]u8 = undefined;
+        var job = try test_util.job(gpa, test_util.jobText(&buf, id));
+        defer job.deinit(gpa);
+        _ = try q.submit(gpa, &job, null);
+    }
+    return q;
+}
+
+fn expectOrder(q: *const Queue, ids: []const []const u8) !void {
+    try std.testing.expectEqual(ids.len, q.jobs.items.len);
+    for (ids, q.jobs.items) |id, job| try std.testing.expectEqualStrings(id, job.id);
+}
+
+test "submit adds at the end, at an index, and clamps an index past the end" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    var buf: [256]u8 = undefined;
+    var c = try test_util.job(gpa, test_util.jobText(&buf, "c"));
+    defer c.deinit(gpa);
+    try std.testing.expect(try q.submit(gpa, &c, 0));
+    try expectOrder(&q, &.{ "c", "a", "b" });
+    var d = try test_util.job(gpa, test_util.jobText(&buf, "d"));
+    defer d.deinit(gpa);
+    try std.testing.expect(try q.submit(gpa, &d, 99));
+    try expectOrder(&q, &.{ "c", "a", "b", "d" });
+}
+
+test "submit refuses an id that is already queued" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{"a"});
+    defer q.deinit(gpa);
+    var buf: [256]u8 = undefined;
+    var again = try test_util.job(gpa, test_util.jobText(&buf, "a"));
+    defer again.deinit(gpa);
+    try std.testing.expect(!try q.submit(gpa, &again, null));
+    try expectOrder(&q, &.{"a"});
+}
+
+test "submit starts a job waiting whatever the request said" {
+    const gpa = std.testing.allocator;
+    var q: Queue = .{};
+    defer q.deinit(gpa);
+    var buf: [256]u8 = undefined;
+    var job = try test_util.job(gpa, test_util.jobText(&buf, "a"));
+    defer job.deinit(gpa);
+    job.state = .done;
+    job.held = true;
+    job.claimed = 5;
+    _ = try q.submit(gpa, &job, null);
+    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[0].state);
+    try std.testing.expect(!q.jobs.items[0].held);
+    try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].claimed);
+}
+
+test "replace keeps the position and puts the job back to waiting" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b", "c" });
+    defer q.deinit(gpa);
+    q.jobs.items[1].state = .done;
+    q.jobs.items[1].claimed = 4;
+    q.jobs.items[1].held = true;
+    var next = try test_util.job(gpa,
+        \\{"id":"b","owner":2,"args":["new"],"input":{"path":"/v/new.mkv"},"temp":"/t/new","settings":{"x":1}}
+    );
+    defer next.deinit(gpa);
+    try std.testing.expect(try q.replace(gpa, &next));
+    try expectOrder(&q, &.{ "a", "b", "c" });
+    const job = q.jobs.items[1];
+    try std.testing.expectEqual(Job.State.waiting, job.state);
+    try std.testing.expectEqual(@as(?u32, null), job.claimed);
+    try std.testing.expect(job.held);
+    try std.testing.expectEqualStrings("new", job.args[0]);
+    try std.testing.expectEqual(@as(u32, 2), job.owner);
+}
+
+test "replace of a missing id changes nothing" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{"a"});
+    defer q.deinit(gpa);
+    var buf: [256]u8 = undefined;
+    var other = try test_util.job(gpa, test_util.jobText(&buf, "zz"));
+    defer other.deinit(gpa);
+    try std.testing.expect(!try q.replace(gpa, &other));
+    try expectOrder(&q, &.{"a"});
+}
+
+test "cancel removes the job and a missing id changes nothing" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    try std.testing.expect(q.cancel(gpa, "a"));
+    try expectOrder(&q, &.{"b"});
+    try std.testing.expect(!q.cancel(gpa, "a"));
+}
+
+test "move goes to an index, clamps past the end, and ignores the same place" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b", "c", "d" });
+    defer q.deinit(gpa);
+    try std.testing.expect(q.move("d", 0));
+    try expectOrder(&q, &.{ "d", "a", "b", "c" });
+    try std.testing.expect(q.move("d", 1000));
+    try expectOrder(&q, &.{ "a", "b", "c", "d" });
+    try std.testing.expect(!q.move("d", 1000));
+    try std.testing.expect(!q.move("b", 1));
+    try std.testing.expect(!q.move("nope", 0));
+    try expectOrder(&q, &.{ "a", "b", "c", "d" });
+}
+
+test "move only moves a waiting job" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    q.jobs.items[1].state = .rendering;
+    try std.testing.expect(!q.move("b", 0));
+    try expectOrder(&q, &.{ "a", "b" });
+}
+
+test "hold and unhold toggle and report no change when already so" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{"a"});
+    defer q.deinit(gpa);
+    try std.testing.expect(q.setHeld("a", true));
+    try std.testing.expect(q.jobs.items[0].held);
+    try std.testing.expect(!q.setHeld("a", true));
+    try std.testing.expect(q.setHeld("a", false));
+    try std.testing.expect(!q.setHeld("a", false));
+    try std.testing.expect(!q.setHeld("nope", true));
+}
+
+test "retry sends a failed job to the end, waiting, without its error" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b", "c" });
+    defer q.deinit(gpa);
+    q.jobs.items[0].state = .failed;
+    try q.jobs.items[0].setError(gpa, "boom");
+    try std.testing.expect(q.retry("a"));
+    try expectOrder(&q, &.{ "b", "c", "a" });
+    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[2].state);
+    try std.testing.expectEqual(@as(?[]const u8, null), q.jobs.items[2].error_text);
+}
+
+test "retry ignores a job that has not failed and a missing id" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    try std.testing.expect(!q.retry("a"));
+    try std.testing.expect(!q.retry("nope"));
+    try expectOrder(&q, &.{ "a", "b" });
+}
+
+test "queue pause and resume report only real changes" {
+    var q: Queue = .{};
+    try std.testing.expect(!q.setPaused(false));
+    try std.testing.expect(q.setPaused(true));
+    try std.testing.expect(!q.setPaused(true));
+    try std.testing.expect(q.paused);
+    try std.testing.expect(q.setPaused(false));
+}
+
+test "claim takes only a done job nobody has claimed" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    try std.testing.expect(!q.claim(10, "a"));
+    try std.testing.expect(!q.claim(10, "nope"));
+    q.jobs.items[0].state = .done;
+    try std.testing.expect(q.claim(10, "a"));
+    try std.testing.expectEqual(@as(?u32, 10), q.jobs.items[0].claimed);
+    try std.testing.expect(!q.claim(11, "a"));
+    try std.testing.expect(!q.claim(10, "a"));
+    try std.testing.expectEqual(@as(?u32, 10), q.jobs.items[0].claimed);
+}
+
+test "ack drops a job only for the client that claimed it" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    q.jobs.items[0].state = .done;
+    try std.testing.expect(!q.ack(gpa, 10, "a"));
+    _ = q.claim(10, "a");
+    try std.testing.expect(!q.ack(gpa, 11, "a"));
+    try std.testing.expect(!q.ack(gpa, 10, "b"));
+    try std.testing.expect(!q.ack(gpa, 10, "nope"));
+    try expectOrder(&q, &.{ "a", "b" });
+    try std.testing.expect(q.ack(gpa, 10, "a"));
+    try expectOrder(&q, &.{"b"});
+}
+
+test "releaseClaims frees the claims of clients that are not alive" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b", "c" });
+    defer q.deinit(gpa);
+    for (q.jobs.items) |*job| job.state = .done;
+    _ = q.claim(10, "a");
+    _ = q.claim(11, "b");
+    try std.testing.expect(q.releaseClaims(&.{11}));
+    try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].claimed);
+    try std.testing.expectEqual(@as(?u32, 11), q.jobs.items[1].claimed);
+    try std.testing.expect(!q.releaseClaims(&.{11}));
+    try std.testing.expect(q.releaseClaims(&.{}));
+    try std.testing.expectEqual(@as(?u32, null), q.jobs.items[1].claimed);
+}
+
+test "queue.json round trips every field and a nested settings object" {
+    const gpa = std.testing.allocator;
+    var q: Queue = .{ .paused = true };
+    defer q.deinit(gpa);
+    var a = try test_util.job(gpa,
+        \\{"id":"a","owner":3,"args":["ffmpeg","-i","{input}","{output}"],"input":{"path":"/v/a.mkv"},"temp":"/t/a","needs":{"encoder":"libx264","features":[]},"device":"phone","settings":{"o":{"p":[1,2.5,{"q":"\u00e9\n"}],"r":null},"s":false}}
+    );
+    defer a.deinit(gpa);
+    var b = try test_util.job(gpa,
+        \\{"id":"b","owner":3,"args":["ffmpeg"],"input":{"url":"https://x/v","headers":["Cookie: secret"]},"temp":"/t/b"}
+    );
+    defer b.deinit(gpa);
+    _ = try q.submit(gpa, &a, null);
+    _ = try q.submit(gpa, &b, null);
+    q.jobs.items[0].state = .done;
+    q.jobs.items[0].claimed = 9;
+    q.jobs.items[1].held = true;
+    const first = try q.render(gpa);
+    defer gpa.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "secret") == null);
+    var back = try parse(gpa, first);
+    defer back.deinit(gpa);
+    const second = try back.render(gpa);
+    defer gpa.free(second);
+    try std.testing.expectEqualStrings(first, second);
+    try std.testing.expect(back.paused);
+    try std.testing.expectEqualStrings(q.jobs.items[0].settings.?, back.jobs.items[0].settings.?);
+    try std.testing.expectEqual(Job.State.done, back.jobs.items[0].state);
+    try std.testing.expectEqual(@as(?u32, 9), back.jobs.items[0].claimed);
+    try std.testing.expect(back.jobs.items[1].held);
+    try std.testing.expect(back.jobs.items[1].input.url.had_headers);
+    try std.testing.expectEqual(@as(usize, 0), back.jobs.items[1].input.url.headers.len);
+}
+
+test "an empty queue renders and reads back" {
+    const gpa = std.testing.allocator;
+    var q: Queue = .{};
+    defer q.deinit(gpa);
+    const text = try q.render(gpa);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("{\"version\":1,\"paused\":false,\"jobs\":[]}\n", text);
+    var back = try parse(gpa, text);
+    defer back.deinit(gpa);
+    try std.testing.expect(back.isEmpty());
+}
+
+test "parse refuses bad files and leaves out bad jobs" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.InvalidJson, parse(gpa, "{"));
+    try std.testing.expectError(error.InvalidJson, parse(gpa, "[]"));
+    try std.testing.expectError(error.UnsupportedVersion, parse(gpa, "{\"version\":2,\"jobs\":[]}"));
+    try std.testing.expectError(error.MissingField, parse(gpa, "{\"jobs\":[]}"));
+    try std.testing.expectError(error.MissingField, parse(gpa, "{\"version\":1}"));
+    var q = try parse(gpa,
+        \\{"version":1,"paused":false,"jobs":[1,{"id":"x"},
+        \\{"id":"ok","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"waiting"},
+        \\{"id":"ok","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"waiting"},
+        \\{"id":"bad","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"flying"}]}
+    );
+    defer q.deinit(gpa);
+    try expectOrder(&q, &.{"ok"});
+}
+
+test "every state in the design is read back" {
+    const gpa = std.testing.allocator;
+    const names = [_][]const u8{ "waiting", "uploading", "rendering", "paused", "downloading", "done", "failed" };
+    for (names) |name| {
+        const text = try std.fmt.allocPrint(gpa, "{{\"version\":1,\"jobs\":[{{\"id\":\"a\",\"owner\":1,\"args\":[],\"input\":{{\"path\":\"p\"}},\"temp\":\"t\",\"state\":\"{s}\"}}]}}", .{name});
+        defer gpa.free(text);
+        var q = try parse(gpa, text);
+        defer q.deinit(gpa);
+        try std.testing.expectEqualStrings(name, @tagName(q.jobs.items[0].state));
+    }
+}
+
+test "failLostHeaders fails unfinished jobs that had headers and keeps the others" {
+    const gpa = std.testing.allocator;
+    var q = try parse(gpa,
+        \\{"version":1,"jobs":[
+        \\{"id":"a","owner":1,"args":[],"input":{"url":"u","had_headers":true},"temp":"t","state":"waiting"},
+        \\{"id":"b","owner":1,"args":[],"input":{"url":"u","had_headers":false},"temp":"t","state":"waiting"},
+        \\{"id":"c","owner":1,"args":[],"input":{"url":"u","had_headers":true},"temp":"t","state":"rendering","running_on":"local"},
+        \\{"id":"d","owner":1,"args":[],"input":{"url":"u","had_headers":true},"temp":"t","state":"done"},
+        \\{"id":"e","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"waiting"}]}
+    );
+    defer q.deinit(gpa);
+    try std.testing.expect(try q.failLostHeaders(gpa));
+    try std.testing.expectEqual(Job.State.failed, q.jobs.items[0].state);
+    try std.testing.expectEqualStrings("headers", q.jobs.items[0].error_text.?);
+    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[1].state);
+    try std.testing.expectEqual(Job.State.failed, q.jobs.items[2].state);
+    try std.testing.expectEqual(@as(?[]const u8, null), q.jobs.items[2].running_on);
+    try std.testing.expectEqual(Job.State.done, q.jobs.items[3].state);
+    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[4].state);
+    try std.testing.expect(!try q.failLostHeaders(gpa));
+}

@@ -136,6 +136,7 @@ test "the log rotates once it passes the cap while running" {
     @memset(full, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = constants.log_name, .data = full });
     init(io);
+    defer io_handle = null;
     try attachFile(tmp.dir);
     defer deinit();
     info("over the cap", .{});

@@ -16,14 +16,14 @@ Done when: `zig build test` passes, a second instance exits, `beat` moves, and i
 `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-windows`, `aarch64-macos`.
 
 ## 2. Requests and clients
-- [ ] `--exit-when-idle` and `pair` parsed, `pair` only prints "not yet" for now. Other arguments print usage and exit 2.
-- [ ] Reads `daemon/in/` every 250 ms in file name order, parses every request type in DESIGN, deletes each file, logs and skips bad ones. Temp names are never read.
-- [ ] Clients: `hello` and `clients/<pid>` files, a client is gone after 15 s.
-- [ ] `queue.json` kept and written atomically on change, read back on start: `submit`, `replace`, `cancel`, `move`, `hold`, `unhold`, `retry`, `queue_pause`, `queue_resume`, `claim`, `ack` change it, nothing runs yet.
-- [ ] Claims released when their client goes away.
-- [ ] URL headers live only in memory, a restart turns such jobs `failed` with `error: "headers"`.
-- [ ] `devices` stored in `devices.json`, every device `offline` but `local`, `idle`.
-- [ ] `--exit-when-idle` exits after 60 s with no client and no job, `stay` turns it off, a plain `tachytome` sends `stay` when the lock is taken.
+- [x] `--exit-when-idle` and `pair` parsed, `pair` only prints "not yet" for now. Other arguments print usage and exit 2.
+- [x] Reads `daemon/in/` every 250 ms in file name order, parses every request type in DESIGN, deletes each file, logs and skips bad ones. Temp names are never read.
+- [x] Clients: `hello` and `clients/<pid>` files, a client is gone after 15 s.
+- [x] `queue.json` kept and written atomically on change, read back on start: `submit`, `replace`, `cancel`, `move`, `hold`, `unhold`, `retry`, `queue_pause`, `queue_resume`, `claim`, `ack` change it, nothing runs yet.
+- [x] Claims released when their client goes away.
+- [x] URL headers live only in memory, a restart turns such jobs `failed` with `error: "headers"`.
+- [x] `devices` stored in `devices.json`, every device `offline` but `local`, `idle`.
+- [x] `--exit-when-idle` exits after 60 s with no client and no job, `stay` turns it off, a plain `tachytome` sends `stay` when the lock is taken.
 
 Done when: tests cover parsing every request type and bad input, every queue change, file name order, `queue.json` round trips without headers, claim release, idle exit and `stay`.
 

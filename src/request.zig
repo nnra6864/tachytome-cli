@@ -1,0 +1,289 @@
+//! Requests from Tachytome, one JSON file each in `daemon/in/`.
+
+const std = @import("std");
+const constants = @import("constants.zig");
+const Devices = @import("Devices.zig");
+const fields = @import("fields.zig");
+const Job = @import("Job.zig");
+
+const Allocator = std.mem.Allocator;
+const ObjectMap = std.json.ObjectMap;
+const Value = std.json.Value;
+
+/// Every request type, named as in the file.
+pub const Type = enum {
+    hello,
+    submit,
+    replace,
+    cancel,
+    move,
+    hold,
+    unhold,
+    pause,
+    @"resume",
+    queue_pause,
+    queue_resume,
+    retry,
+    claim,
+    ack,
+    devices,
+    pair,
+    pair_code,
+    unpair,
+    stay,
+};
+
+/// A job to queue and where. Index 0 is the front, `at` is the end when missing.
+pub const Submit = struct {
+    job: Job,
+    at: ?usize,
+};
+
+/// Moves a job to an index, 0 is the front.
+pub const Move = struct {
+    id: []const u8,
+    at: usize,
+};
+
+/// Pairing with the device at `address`.
+pub const Pair = struct {
+    address: []const u8,
+    code: []const u8,
+};
+
+/// What a request asks, the payload is the fields beyond `type`, `version` and `client`.
+pub const Body = union(Type) {
+    hello: []const u8,
+    submit: Submit,
+    replace: Job,
+    cancel: []const u8,
+    move: Move,
+    hold: []const u8,
+    unhold: []const u8,
+    pause: []const u8,
+    @"resume": []const u8,
+    queue_pause,
+    queue_resume,
+    retry: []const u8,
+    claim: []const u8,
+    ack: []const u8,
+    devices: Devices.Config,
+    pair: Pair,
+    pair_code,
+    unpair: []const u8,
+    stay,
+};
+
+/// Why a request file was refused. For `UnknownType` the diagnostic holds the type, otherwise the field.
+pub const ParseError = fields.Error || error{ InvalidJson, UnsupportedVersion, UnknownType };
+
+/// A parsed request. Every string in it lives until `deinit`.
+pub const Request = struct {
+    client: u32,
+    body: Body,
+    parsed: std.json.Parsed(Value),
+
+    /// Frees the request and everything in its body.
+    pub fn deinit(req: *Request) void {
+        req.parsed.deinit();
+        req.* = undefined;
+    }
+};
+
+/// Parses the text of one request file.
+pub fn parse(gpa: Allocator, bytes: []const u8, diag: *fields.Diagnostic) ParseError!Request {
+    var parsed = std.json.parseFromSlice(Value, gpa, bytes, fields.parse_options) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidJson;
+    const obj = parsed.value.object;
+    if (try fields.int(u32, obj, "version", diag) != constants.request_version) {
+        diag.field = "version";
+        return error.UnsupportedVersion;
+    }
+    const type_text = try fields.string(obj, "type", diag);
+    const kind = std.meta.stringToEnum(Type, type_text) orelse {
+        diag.setCopy(type_text);
+        return error.UnknownType;
+    };
+    const client = try fields.int(u32, obj, "client", diag);
+    return .{ .client = client, .body = try parseBody(parsed.arena.allocator(), kind, obj, diag), .parsed = parsed };
+}
+
+fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Body {
+    return switch (kind) {
+        .hello => .{ .hello = try fields.string(obj, "ffmpeg", diag) },
+        .submit => .{ .submit = .{
+            .job = try Job.fromObject(arena, obj, diag),
+            .at = try fields.optionalInt(usize, obj, "at", diag),
+        } },
+        .replace => .{ .replace = try Job.fromObject(arena, obj, diag) },
+        .cancel => .{ .cancel = try fields.string(obj, "id", diag) },
+        .move => .{ .move = .{
+            .id = try fields.string(obj, "id", diag),
+            .at = try fields.int(usize, obj, "at", diag),
+        } },
+        .hold => .{ .hold = try fields.string(obj, "id", diag) },
+        .unhold => .{ .unhold = try fields.string(obj, "id", diag) },
+        .pause => .{ .pause = try fields.string(obj, "id", diag) },
+        .@"resume" => .{ .@"resume" = try fields.string(obj, "id", diag) },
+        .queue_pause => .queue_pause,
+        .queue_resume => .queue_resume,
+        .retry => .{ .retry = try fields.string(obj, "id", diag) },
+        .claim => .{ .claim = try fields.string(obj, "id", diag) },
+        .ack => .{ .ack = try fields.string(obj, "id", diag) },
+        .devices => .{ .devices = try parseDevices(arena, obj, diag) },
+        .pair => .{ .pair = .{
+            .address = try fields.string(obj, "address", diag),
+            .code = try fields.string(obj, "code", diag),
+        } },
+        .pair_code => .pair_code,
+        .unpair => .{ .unpair = try fields.string(obj, "name", diag) },
+        .stay => .stay,
+    };
+}
+
+fn parseDevices(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Devices.Config {
+    const items = try fields.array(obj, "list", diag);
+    const list = try arena.alloc(Devices.Entry, items.len);
+    for (items, list) |item, *slot| {
+        if (item != .object) return fields.fail(diag, "list", error.WrongType);
+        slot.* = .{
+            .name = try fields.string(item.object, "name", diag),
+            .address = try fields.string(item.object, "address", diag),
+            .on = try fields.boolean(item.object, "on", diag),
+        };
+    }
+    const unreachable_text = try fields.string(obj, "unreachable", diag);
+    return .{
+        .list = list,
+        .grace_s = try fields.int(u32, obj, "grace", diag),
+        .on_unreachable = std.meta.stringToEnum(Devices.OnUnreachable, unreachable_text) orelse
+            return fields.fail(diag, "unreachable", error.WrongType),
+    };
+}
+
+fn expectParsed(text: []const u8) !Request {
+    var diag: fields.Diagnostic = .{};
+    return parse(std.testing.allocator, text, &diag);
+}
+
+fn expectFailure(expected: ParseError, field: []const u8, text: []const u8) !void {
+    var diag: fields.Diagnostic = .{};
+    try std.testing.expectError(expected, parse(std.testing.allocator, text, &diag));
+    try std.testing.expectEqualStrings(field, diag.field);
+}
+
+const job_fields =
+    \\"id":"j1","owner":7,"args":["ffmpeg","-i","{input}","{output}"],"input":{"path":"/v/a.mkv"},"temp":"/t/a","settings":{"k":[1,2]}
+;
+
+test "hello carries the ffmpeg program" {
+    var req = try expectParsed("{\"type\":\"hello\",\"version\":1,\"client\":42,\"ffmpeg\":\"/usr/bin/ffmpeg\"}");
+    defer req.deinit();
+    try std.testing.expectEqual(@as(u32, 42), req.client);
+    try std.testing.expectEqualStrings("/usr/bin/ffmpeg", req.body.hello);
+}
+
+test "submit carries a job and an optional index" {
+    var req = try expectParsed("{\"type\":\"submit\",\"version\":1,\"client\":7,\"at\":2," ++ job_fields ++ "}");
+    defer req.deinit();
+    try std.testing.expectEqual(@as(?usize, 2), req.body.submit.at);
+    try std.testing.expectEqualStrings("j1", req.body.submit.job.id);
+    try std.testing.expectEqualStrings("{\"k\":[1,2]}", req.body.submit.job.settings.?);
+    var end = try expectParsed("{\"type\":\"submit\",\"version\":1,\"client\":7," ++ job_fields ++ "}");
+    defer end.deinit();
+    try std.testing.expectEqual(@as(?usize, null), end.body.submit.at);
+}
+
+test "replace carries a job" {
+    var req = try expectParsed("{\"type\":\"replace\",\"version\":1,\"client\":7," ++ job_fields ++ "}");
+    defer req.deinit();
+    try std.testing.expectEqualStrings("j1", req.body.replace.id);
+}
+
+test "requests that name a job by id" {
+    const names = [_]Type{ .cancel, .hold, .unhold, .pause, .@"resume", .retry, .claim, .ack };
+    inline for (names) |kind| {
+        var req = try expectParsed("{\"type\":\"" ++ @tagName(kind) ++ "\",\"version\":1,\"client\":3,\"id\":\"abc\"}");
+        defer req.deinit();
+        try std.testing.expectEqualStrings("abc", @field(req.body, @tagName(kind)));
+        try std.testing.expectEqual(@as(u32, 3), req.client);
+    }
+}
+
+test "move carries an id and an index" {
+    var req = try expectParsed("{\"type\":\"move\",\"version\":1,\"client\":3,\"id\":\"abc\",\"at\":4}");
+    defer req.deinit();
+    try std.testing.expectEqualStrings("abc", req.body.move.id);
+    try std.testing.expectEqual(@as(usize, 4), req.body.move.at);
+}
+
+test "requests with no fields" {
+    const names = [_]Type{ .queue_pause, .queue_resume, .pair_code, .stay };
+    inline for (names) |kind| {
+        var req = try expectParsed("{\"type\":\"" ++ @tagName(kind) ++ "\",\"version\":1,\"client\":3}");
+        defer req.deinit();
+        try std.testing.expectEqual(kind, std.meta.activeTag(req.body));
+    }
+}
+
+test "devices carries the list, grace and unreachable" {
+    var req = try expectParsed(
+        \\{"type":"devices","version":1,"client":3,"grace":45,"unreachable":"stop","list":[
+        \\{"name":"local","address":"","on":true},{"name":"phone","address":"10.0.0.2:5000","on":false}]}
+    );
+    defer req.deinit();
+    const config = req.body.devices;
+    try std.testing.expectEqual(@as(usize, 2), config.list.len);
+    try std.testing.expectEqualStrings("phone", config.list[1].name);
+    try std.testing.expectEqualStrings("10.0.0.2:5000", config.list[1].address);
+    try std.testing.expect(!config.list[1].on);
+    try std.testing.expectEqual(@as(u32, 45), config.grace_s);
+    try std.testing.expectEqual(Devices.OnUnreachable.stop, config.on_unreachable);
+}
+
+test "pair and unpair" {
+    var pair = try expectParsed("{\"type\":\"pair\",\"version\":1,\"client\":3,\"address\":\"a:1\",\"code\":\"123456\"}");
+    defer pair.deinit();
+    try std.testing.expectEqualStrings("a:1", pair.body.pair.address);
+    try std.testing.expectEqualStrings("123456", pair.body.pair.code);
+    var unpair = try expectParsed("{\"type\":\"unpair\",\"version\":1,\"client\":3,\"name\":\"phone\"}");
+    defer unpair.deinit();
+    try std.testing.expectEqualStrings("phone", unpair.body.unpair);
+}
+
+test "every request type has a case in the parser" {
+    inline for (@typeInfo(Type).@"enum".field_names) |name| {
+        var diag: fields.Diagnostic = .{};
+        const result = parse(std.testing.allocator, "{\"type\":\"" ++ name ++ "\",\"version\":1,\"client\":1}", &diag);
+        if (result) |ok| {
+            var req = ok;
+            req.deinit();
+        } else |e| try std.testing.expect(e == error.MissingField);
+    }
+}
+
+test "bad requests are refused with a reason" {
+    try expectFailure(error.InvalidJson, "", "{\"type\":");
+    try expectFailure(error.InvalidJson, "", "");
+    try expectFailure(error.InvalidJson, "", "[1]");
+    try expectFailure(error.MissingField, "version", "{\"type\":\"stay\",\"client\":1}");
+    try expectFailure(error.UnsupportedVersion, "version", "{\"type\":\"stay\",\"version\":2,\"client\":1}");
+    try expectFailure(error.WrongType, "version", "{\"type\":\"stay\",\"version\":\"1\",\"client\":1}");
+    try expectFailure(error.MissingField, "type", "{\"version\":1,\"client\":1}");
+    try expectFailure(error.UnknownType, "teleport", "{\"type\":\"teleport\",\"version\":1,\"client\":1}");
+    try expectFailure(error.MissingField, "client", "{\"type\":\"stay\",\"version\":1}");
+    try expectFailure(error.WrongType, "client", "{\"type\":\"stay\",\"version\":1,\"client\":-4}");
+    try expectFailure(error.MissingField, "id", "{\"type\":\"cancel\",\"version\":1,\"client\":1}");
+    try expectFailure(error.WrongType, "id", "{\"type\":\"cancel\",\"version\":1,\"client\":1,\"id\":5}");
+    try expectFailure(error.MissingField, "at", "{\"type\":\"move\",\"version\":1,\"client\":1,\"id\":\"a\"}");
+    try expectFailure(error.WrongType, "at", "{\"type\":\"move\",\"version\":1,\"client\":1,\"id\":\"a\",\"at\":-1}");
+    try expectFailure(error.MissingField, "ffmpeg", "{\"type\":\"hello\",\"version\":1,\"client\":1}");
+    try expectFailure(error.MissingField, "temp", "{\"type\":\"replace\",\"version\":1,\"client\":1,\"id\":\"j\",\"owner\":1,\"args\":[],\"input\":{\"path\":\"p\"}}");
+    try expectFailure(error.WrongType, "unreachable", "{\"type\":\"devices\",\"version\":1,\"client\":1,\"list\":[],\"grace\":1,\"unreachable\":\"maybe\"}");
+    try expectFailure(error.MissingField, "on", "{\"type\":\"devices\",\"version\":1,\"client\":1,\"list\":[{\"name\":\"a\",\"address\":\"b\"}],\"grace\":1,\"unreachable\":\"next\"}");
+    try expectFailure(error.MissingField, "code", "{\"type\":\"pair\",\"version\":1,\"client\":1,\"address\":\"a\"}");
+}

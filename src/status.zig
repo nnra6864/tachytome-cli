@@ -1,6 +1,7 @@
 //! `daemon/daemon.json`, the file Tachytome reads to see whether the daemon runs.
 
 const std = @import("std");
+const atomic_file = @import("atomic_file.zig");
 const constants = @import("constants.zig");
 
 const Io = std.Io;
@@ -21,13 +22,7 @@ pub fn format(buf: []u8, pid: u32, beat: i64) ![]const u8 {
 pub fn write(io: Io, dir: Io.Dir, pid: u32, beat: i64) !void {
     var buf: [buffer_size]u8 = undefined;
     const json = try format(&buf, pid, beat);
-    var atomic = try dir.createFileAtomic(io, constants.status_name, .{ .replace = true });
-    defer atomic.deinit(io);
-    var writer_buf: [buffer_size]u8 = undefined;
-    var file_writer = atomic.file.writer(io, &writer_buf);
-    file_writer.interface.writeAll(json) catch return file_writer.err orelse error.WriteFailed;
-    file_writer.interface.flush() catch return file_writer.err orelse error.WriteFailed;
-    try atomic.replace(io);
+    try atomic_file.write(io, dir, constants.status_name, json);
 }
 
 /// Removes the status file, a missing file is fine.

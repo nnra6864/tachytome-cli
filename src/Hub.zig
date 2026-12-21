@@ -1,0 +1,171 @@
+//! What the daemon knows: the queue, the clients, the devices and the idle clock. Requests change it,
+//! the main loop saves the files whose `*_dirty` flag is set.
+
+const std = @import("std");
+const Clients = @import("Clients.zig");
+const Devices = @import("Devices.zig");
+const fields = @import("fields.zig");
+const Idle = @import("Idle.zig");
+const log = @import("log.zig");
+const Queue = @import("Queue.zig");
+const request = @import("request.zig");
+
+const Hub = @This();
+const Allocator = std.mem.Allocator;
+
+gpa: Allocator,
+queue: Queue = .{},
+clients: Clients = .{},
+devices: Devices = .{},
+idle: Idle,
+queue_dirty: bool = false,
+devices_dirty: bool = false,
+
+/// An empty hub. `exit_when_idle` is what the command line said.
+pub fn init(gpa: Allocator, exit_when_idle: bool) Hub {
+    return .{ .gpa = gpa, .idle = .{ .enabled = exit_when_idle } };
+}
+
+/// Frees everything.
+pub fn deinit(hub: *Hub) void {
+    hub.queue.deinit(hub.gpa);
+    hub.clients.deinit(hub.gpa);
+    hub.devices.deinit(hub.gpa);
+    hub.* = undefined;
+}
+
+/// Applies one request. A request that names nothing that exists is logged and changes nothing.
+pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
+    const gpa = hub.gpa;
+    const q = &hub.queue;
+    const client = req.client;
+    const changed = switch (req.body) {
+        .hello => |ffmpeg| blk: {
+            try hub.clients.hello(gpa, client, ffmpeg);
+            break :blk false;
+        },
+        .submit => |s| try q.submit(gpa, &s.job, s.at),
+        .replace => |job| try q.replace(gpa, &job),
+        .cancel => |id| q.cancel(gpa, id),
+        .move => |m| q.move(m.id, m.at),
+        .hold => |id| q.setHeld(id, true),
+        .unhold => |id| q.setHeld(id, false),
+        .queue_pause => q.setPaused(true),
+        .queue_resume => q.setPaused(false),
+        .retry => |id| q.retry(id),
+        .claim => |id| q.claim(client, id),
+        .ack => |id| q.ack(gpa, client, id),
+        .devices => |config| blk: {
+            hub.devices_dirty = try hub.devices.set(gpa, config) or hub.devices_dirty;
+            break :blk false;
+        },
+        .stay => blk: {
+            hub.idle.stay();
+            break :blk false;
+        },
+        .pause, .@"resume", .pair, .pair_code, .unpair => blk: {
+            log.info("{t} is not built yet", .{std.meta.activeTag(req.body)});
+            break :blk false;
+        },
+    };
+    hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// Drops the claims of clients that are gone, run after `Clients.refresh`.
+pub fn releaseGoneClaims(hub: *Hub) void {
+    const changed = hub.queue.releaseClaims(hub.clients.alive.items);
+    hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// True while a client is alive or a job is left, which keeps an idle-exit daemon running.
+pub fn isBusy(hub: *const Hub) bool {
+    return hub.clients.alive.items.len > 0 or !hub.queue.isEmpty();
+}
+
+fn handleText(hub: *Hub, text: []const u8) !void {
+    var diag: fields.Diagnostic = .{};
+    var req = try request.parse(hub.gpa, text, &diag);
+    defer req.deinit();
+    try hub.handle(&req);
+}
+
+const submit_a = "{\"type\":\"submit\",\"version\":1,\"client\":7,\"id\":\"a\",\"owner\":7,\"args\":[\"ffmpeg\"],\"input\":{\"path\":\"/v/a\"},\"temp\":\"/t/a\"}";
+const submit_b = "{\"type\":\"submit\",\"version\":1,\"client\":7,\"id\":\"b\",\"owner\":7,\"args\":[\"ffmpeg\"],\"input\":{\"path\":\"/v/b\"},\"temp\":\"/t/b\"}";
+
+test "requests change the queue and mark it dirty only when something changed" {
+    var hub = init(std.testing.allocator, false);
+    defer hub.deinit();
+    try hub.handleText(submit_a);
+    try hub.handleText(submit_b);
+    try std.testing.expect(hub.queue_dirty);
+    hub.queue_dirty = false;
+    try hub.handleText("{\"type\":\"move\",\"version\":1,\"client\":7,\"id\":\"b\",\"at\":0}");
+    try std.testing.expect(hub.queue_dirty);
+    try std.testing.expectEqualStrings("b", hub.queue.jobs.items[0].id);
+    hub.queue_dirty = false;
+    try hub.handleText("{\"type\":\"cancel\",\"version\":1,\"client\":7,\"id\":\"nope\"}");
+    try hub.handleText("{\"type\":\"hello\",\"version\":1,\"client\":7,\"ffmpeg\":\"ffmpeg\"}");
+    try hub.handleText("{\"type\":\"pause\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+    try std.testing.expect(!hub.queue_dirty);
+    try std.testing.expectEqualStrings("ffmpeg", hub.clients.ffmpegOf(7).?);
+}
+
+test "claim and ack use the client of the request" {
+    var hub = init(std.testing.allocator, false);
+    defer hub.deinit();
+    try hub.handleText(submit_a);
+    hub.queue.jobs.items[0].state = .done;
+    try hub.handleText("{\"type\":\"claim\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+    try std.testing.expectEqual(@as(?u32, 7), hub.queue.jobs.items[0].claimed);
+    try hub.handleText("{\"type\":\"ack\",\"version\":1,\"client\":8,\"id\":\"a\"}");
+    try std.testing.expectEqual(@as(usize, 1), hub.queue.jobs.items.len);
+    try hub.handleText("{\"type\":\"ack\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+    try std.testing.expectEqual(@as(usize, 0), hub.queue.jobs.items.len);
+}
+
+test "devices are stored and marked dirty once" {
+    var hub = init(std.testing.allocator, false);
+    defer hub.deinit();
+    const text = "{\"type\":\"devices\",\"version\":1,\"client\":7,\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"local\",\"address\":\"\",\"on\":true}]}";
+    try hub.handleText(text);
+    try std.testing.expect(hub.devices_dirty);
+    try std.testing.expectEqual(@as(usize, 1), hub.devices.config.list.len);
+    hub.devices_dirty = false;
+    try hub.handleText(text);
+    try std.testing.expect(!hub.devices_dirty);
+}
+
+test "stay turns the idle exit off" {
+    var hub = init(std.testing.allocator, true);
+    defer hub.deinit();
+    try std.testing.expect(hub.idle.enabled);
+    try hub.handleText("{\"type\":\"stay\",\"version\":1,\"client\":7}");
+    try std.testing.expect(!hub.idle.enabled);
+}
+
+test "releaseGoneClaims frees the claims of clients that are not alive" {
+    var hub = init(std.testing.allocator, false);
+    defer hub.deinit();
+    try hub.handleText(submit_a);
+    hub.queue.jobs.items[0].state = .done;
+    try hub.handleText("{\"type\":\"claim\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+    hub.queue_dirty = false;
+    try hub.clients.alive.append(hub.gpa, 7);
+    hub.releaseGoneClaims();
+    try std.testing.expect(!hub.queue_dirty);
+    hub.clients.alive.clearRetainingCapacity();
+    hub.releaseGoneClaims();
+    try std.testing.expect(hub.queue_dirty);
+    try std.testing.expectEqual(@as(?u32, null), hub.queue.jobs.items[0].claimed);
+}
+
+test "the hub is busy with a client or a job" {
+    var hub = init(std.testing.allocator, true);
+    defer hub.deinit();
+    try std.testing.expect(!hub.isBusy());
+    try hub.clients.alive.append(hub.gpa, 1);
+    try std.testing.expect(hub.isBusy());
+    hub.clients.alive.clearRetainingCapacity();
+    try hub.handleText(submit_a);
+    try std.testing.expect(hub.isBusy());
+}

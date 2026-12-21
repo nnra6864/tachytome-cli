@@ -1,31 +1,51 @@
 //! tachytome, the daemon that renders Tachytome's cuts on other devices.
 
 const std = @import("std");
+const cli = @import("cli.zig");
 const daemon = @import("daemon.zig");
 const log = @import("log.zig");
 
-const usage = "usage: tachytome (takes no arguments, starts the daemon)\n";
-const usage_exit_code = 2;
+const pair_not_built = "pairing is not built yet\n";
 
-/// With no arguments runs the daemon, with any argument prints the usage and exits 2.
+/// Runs what the command line asks for, see `cli.parse`.
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 1) {
-        try std.Io.File.stderr().writeStreamingAll(init.io, usage);
-        return usage_exit_code;
+    switch (cli.parse(args[1..])) {
+        .usage => {
+            try std.Io.File.stderr().writeStreamingAll(init.io, cli.usage_text);
+            return cli.usage_exit_code;
+        },
+        .pair => {
+            try std.Io.File.stderr().writeStreamingAll(init.io, pair_not_built);
+            return 1;
+        },
+        .daemon => |options| {
+            log.init(init.io);
+            return daemon.run(init, options) catch |e| {
+                log.err("cannot start: {t}", .{e});
+                return 1;
+            };
+        },
     }
-    log.init(init.io);
-    return daemon.run(init) catch |e| {
-        log.err("cannot start: {t}", .{e});
-        return 1;
-    };
 }
 
 test {
+    std.testing.refAllDecls(@import("atomic_file.zig"));
+    std.testing.refAllDecls(@import("cli.zig"));
+    std.testing.refAllDecls(@import("Clients.zig"));
     std.testing.refAllDecls(@import("constants.zig"));
     std.testing.refAllDecls(@import("daemon.zig"));
+    std.testing.refAllDecls(@import("Devices.zig"));
+    std.testing.refAllDecls(@import("fields.zig"));
+    std.testing.refAllDecls(@import("Hub.zig"));
+    std.testing.refAllDecls(@import("Idle.zig"));
+    std.testing.refAllDecls(@import("inbox.zig"));
+    std.testing.refAllDecls(@import("Job.zig"));
     std.testing.refAllDecls(@import("log.zig"));
+    std.testing.refAllDecls(@import("Queue.zig"));
+    std.testing.refAllDecls(@import("request.zig"));
     std.testing.refAllDecls(@import("signals.zig"));
     std.testing.refAllDecls(@import("state_dir.zig"));
     std.testing.refAllDecls(@import("status.zig"));
+    std.testing.refAllDecls(@import("test_util.zig"));
 }

@@ -32,3 +32,48 @@ pub const log_name = "daemon.log";
 
 /// The previous log file.
 pub const log_old_name = "daemon.log.1";
+
+/// Folder Lua drops request files into.
+pub const in_dir_name = "in";
+
+/// Folder of one file per live client, named by pid.
+pub const clients_dir_name = "clients";
+
+/// Request files end with this, anything else in `in/` is a temp name and is never read.
+pub const request_ext = ".json";
+
+/// Version every request carries.
+pub const request_version: u32 = 1;
+
+/// Larger request files are logged and deleted unread.
+pub const request_max_bytes: usize = 8 * 1024 * 1024;
+
+/// The queue file Tachytome reads.
+pub const queue_name = "queue.json";
+
+/// Version written to `queue.json`.
+pub const queue_version: u32 = 1;
+
+/// The queue file is not trusted past this size.
+pub const queue_max_bytes: usize = 64 * 1024 * 1024;
+
+/// Devices file Tachytome reads.
+pub const devices_name = "devices.json";
+
+/// Version written to `devices.json`.
+pub const devices_version: u32 = 1;
+
+/// Name of the device that is this machine.
+pub const local_device_name = "local";
+
+/// A client whose file was not touched for this long is gone.
+pub const client_stale_ms: i64 = 15 * 1000;
+
+/// How often the client files are checked.
+pub const clients_check_interval_ms: i64 = 1000;
+
+/// With `--exit-when-idle`, the daemon exits after this long with no client and no job.
+pub const idle_exit_ms: i64 = 60 * 1000;
+
+/// Default of the `grace` option of Tachytome, until a `devices` request says otherwise.
+pub const default_grace_s: u32 = 60;

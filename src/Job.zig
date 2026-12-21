@@ -1,0 +1,313 @@
+//! One render as Tachytome queued it, plus the state the daemon keeps for it.
+//! `settings` and `needs` are opaque JSON text, written back as they came.
+
+const std = @import("std");
+const fields = @import("fields.zig");
+const test_util = @import("test_util.zig");
+
+const Job = @This();
+const Allocator = std.mem.Allocator;
+const ArenaAllocator = std.heap.ArenaAllocator;
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
+const Stringify = std.json.Stringify;
+
+/// Where a job is in its life, the names are the ones in `queue.json`.
+pub const State = enum { waiting, uploading, rendering, paused, downloading, done, failed };
+
+/// A URL input. The headers are kept in memory only, `had_headers` is what survives a restart.
+pub const Url = struct {
+    url: []const u8,
+    headers: []const []const u8,
+    had_headers: bool,
+};
+
+/// What the render reads.
+pub const Input = union(enum) {
+    path: []const u8,
+    url: Url,
+};
+
+id: []const u8,
+owner: u32,
+args: []const []const u8,
+input: Input,
+temp: []const u8,
+needs: ?[]const u8,
+device: ?[]const u8,
+settings: ?[]const u8,
+state: State = .waiting,
+held: bool = false,
+claimed: ?u32 = null,
+running_on: ?[]const u8 = null,
+error_text: ?[]const u8 = null,
+memory: ArenaAllocator.State = .init,
+
+/// Reads the Job fields of a request. Everything points into `arena`, such a job is never passed to `deinit`.
+pub fn fromObject(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Job {
+    return .{
+        .id = try fields.string(obj, "id", diag),
+        .owner = try fields.int(u32, obj, "owner", diag),
+        .args = try readArgs(arena, obj, diag),
+        .input = try readInput(arena, obj, diag),
+        .temp = try fields.string(obj, "temp", diag),
+        .needs = try readRaw(arena, obj, "needs"),
+        .device = try fields.optionalString(obj, "device", diag),
+        .settings = try readRaw(arena, obj, "settings"),
+    };
+}
+
+/// Reads a job as `write` saved it. Everything points into `arena`, such a job is never passed to `deinit`.
+pub fn fromSaved(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Job {
+    var job = try fromObject(arena, obj, diag);
+    const state_text = try fields.string(obj, "state", diag);
+    job.state = std.meta.stringToEnum(State, state_text) orelse return fields.fail(diag, "state", error.WrongType);
+    job.held = try fields.optionalBoolean(obj, "held", diag) orelse false;
+    job.claimed = try fields.optionalInt(u32, obj, "claimed", diag);
+    job.running_on = try fields.optionalString(obj, "running_on", diag);
+    job.error_text = try fields.optionalString(obj, "error", diag);
+    if (job.input == .url) {
+        const input_obj = try fields.object(obj, "input", diag);
+        job.input.url.had_headers = try fields.optionalBoolean(input_obj, "had_headers", diag) orelse false;
+    }
+    return job;
+}
+
+/// A copy that owns its memory, free it with `deinit`.
+pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
+    var arena = ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var job = src.*;
+    job.id = try a.dupe(u8, src.id);
+    job.args = try dupeStrings(a, src.args);
+    job.input = switch (src.input) {
+        .path => |path| .{ .path = try a.dupe(u8, path) },
+        .url => |url| .{ .url = .{
+            .url = try a.dupe(u8, url.url),
+            .headers = try dupeStrings(a, url.headers),
+            .had_headers = url.had_headers,
+        } },
+    };
+    job.temp = try a.dupe(u8, src.temp);
+    job.needs = try dupeOptional(a, src.needs);
+    job.device = try dupeOptional(a, src.device);
+    job.settings = try dupeOptional(a, src.settings);
+    job.running_on = try dupeOptional(a, src.running_on);
+    job.error_text = try dupeOptional(a, src.error_text);
+    job.memory = arena.state;
+    return job;
+}
+
+/// Frees a job made by `clone`.
+pub fn deinit(job: *Job, gpa: Allocator) void {
+    job.memory.promote(gpa).deinit();
+    job.* = undefined;
+}
+
+/// Sets `error_text` to a copy of `text`, on a job made by `clone`.
+pub fn setError(job: *Job, gpa: Allocator, text: []const u8) Allocator.Error!void {
+    var arena = job.memory.promote(gpa);
+    defer job.memory = arena.state;
+    job.error_text = try arena.allocator().dupe(u8, text);
+}
+
+/// Writes the job as an object in `queue.json`, without its headers.
+pub fn write(job: *const Job, jw: *Stringify) Stringify.Error!void {
+    try jw.beginObject();
+    try jw.objectField("id");
+    try jw.write(job.id);
+    try jw.objectField("owner");
+    try jw.write(job.owner);
+    try jw.objectField("args");
+    try jw.write(job.args);
+    try jw.objectField("input");
+    try writeInput(job.input, jw);
+    try jw.objectField("temp");
+    try jw.write(job.temp);
+    if (job.needs) |needs| try writeRawField(jw, "needs", needs);
+    if (job.device) |device| {
+        try jw.objectField("device");
+        try jw.write(device);
+    }
+    if (job.settings) |settings| try writeRawField(jw, "settings", settings);
+    try jw.objectField("state");
+    try jw.write(@tagName(job.state));
+    try jw.objectField("held");
+    try jw.write(job.held);
+    try jw.objectField("claimed");
+    try jw.write(job.claimed);
+    try jw.objectField("running_on");
+    try jw.write(job.running_on);
+    try jw.objectField("error");
+    try jw.write(job.error_text);
+    try jw.endObject();
+}
+
+fn writeInput(input: Input, jw: *Stringify) Stringify.Error!void {
+    try jw.beginObject();
+    switch (input) {
+        .path => |path| {
+            try jw.objectField("path");
+            try jw.write(path);
+        },
+        .url => |url| {
+            try jw.objectField("url");
+            try jw.write(url.url);
+            try jw.objectField("had_headers");
+            try jw.write(url.had_headers);
+        },
+    }
+    try jw.endObject();
+}
+
+fn writeRawField(jw: *Stringify, key: []const u8, raw: []const u8) Stringify.Error!void {
+    try jw.objectField(key);
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(raw);
+    jw.endWriteRaw();
+}
+
+fn readRaw(arena: Allocator, obj: ObjectMap, key: []const u8) fields.Error!?[]const u8 {
+    const value = fields.optional(obj, key) orelse return null;
+    return try Stringify.valueAlloc(arena, value, .{});
+}
+
+fn readArgs(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error![]const []const u8 {
+    const items = try fields.array(obj, "args", diag);
+    return readStrings(arena, items, "args", diag);
+}
+
+fn readStrings(arena: Allocator, items: []const Value, key: []const u8, diag: *fields.Diagnostic) fields.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, items.len);
+    for (items, out) |item, *slot| {
+        if (item != .string) return fields.fail(diag, key, error.WrongType);
+        slot.* = item.string;
+    }
+    return out;
+}
+
+fn readInput(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Input {
+    const input = try fields.object(obj, "input", diag);
+    if (try fields.optionalString(input, "path", diag)) |path| return .{ .path = path };
+    const url = try fields.string(input, "url", diag);
+    const headers = try readHeaders(arena, input, diag);
+    return .{ .url = .{ .url = url, .headers = headers, .had_headers = headers.len > 0 } };
+}
+
+fn readHeaders(arena: Allocator, input: ObjectMap, diag: *fields.Diagnostic) fields.Error![]const []const u8 {
+    const value = fields.optional(input, "headers") orelse return &.{};
+    if (value != .array) return fields.fail(diag, "headers", error.WrongType);
+    return readStrings(arena, value.array.items, "headers", diag);
+}
+
+fn dupeStrings(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |item, *slot| slot.* = try a.dupe(u8, item);
+    return out;
+}
+
+fn dupeOptional(a: Allocator, text: ?[]const u8) Allocator.Error!?[]const u8 {
+    return if (text) |t| try a.dupe(u8, t) else null;
+}
+
+fn expectWritten(job: *const Job, expected: []const u8) !void {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var jw: Stringify = .{ .writer = &aw.writer };
+    try job.write(&jw);
+    try std.testing.expectEqualStrings(expected, aw.written());
+}
+
+test "a job with a path input writes the documented fields" {
+    var job = try test_util.job(std.testing.allocator,
+        \\{"id":"a","owner":7,"args":["ffmpeg","-i","{input}","{output}"],"input":{"path":"/v/a.mkv"},"temp":"/t/a.tmp","device":"phone"}
+    );
+    defer job.deinit(std.testing.allocator);
+    try expectWritten(&job,
+        \\{"id":"a","owner":7,"args":["ffmpeg","-i","{input}","{output}"],"input":{"path":"/v/a.mkv"},"temp":"/t/a.tmp","device":"phone","state":"waiting","held":false,"claimed":null,"running_on":null,"error":null}
+    );
+}
+
+test "settings and needs keep their text, numbers included" {
+    const settings =
+        \\{"a":{"b":[1,2.50,-3e2,{"c":null}],"d":"x\"y"},"e":true,"f":12345678901234567890}
+    ;
+    var job = try test_util.job(std.testing.allocator,
+        \\{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"t","needs":{"encoder":"libsvtav1","features":["setts"]},"settings":
+    ++ settings ++ "}");
+    defer job.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(settings, job.settings.?);
+    try std.testing.expectEqualStrings("{\"encoder\":\"libsvtav1\",\"features\":[\"setts\"]}", job.needs.?);
+}
+
+test "url headers are kept in memory and never written" {
+    var job = try test_util.job(std.testing.allocator,
+        \\{"id":"a","owner":1,"args":[],"input":{"url":"https://x/v","headers":["Cookie: secret"]},"temp":"t"}
+    );
+    defer job.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), job.input.url.headers.len);
+    try std.testing.expect(job.input.url.had_headers);
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var jw: Stringify = .{ .writer = &aw.writer };
+    try job.write(&jw);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "\"had_headers\":true") != null);
+}
+
+test "a job without headers was not queued with any" {
+    var job = try test_util.job(std.testing.allocator,
+        \\{"id":"a","owner":1,"args":[],"input":{"url":"https://x/v"},"temp":"t"}
+    );
+    defer job.deinit(std.testing.allocator);
+    try std.testing.expect(!job.input.url.had_headers);
+}
+
+test "fromSaved reads the daemon's own fields back" {
+    const gpa = std.testing.allocator;
+    const text =
+        \\{"id":"a","owner":1,"args":["f"],"input":{"url":"https://x/v","had_headers":true},"temp":"t","state":"done","held":true,"claimed":9,"running_on":"local","error":"x"}
+    ;
+    var parsed = try std.json.parseFromSlice(Value, gpa, text, fields.parse_options);
+    defer parsed.deinit();
+    var diag: fields.Diagnostic = .{};
+    const job = try fromSaved(parsed.arena.allocator(), parsed.value.object, &diag);
+    try std.testing.expectEqual(State.done, job.state);
+    try std.testing.expect(job.held);
+    try std.testing.expectEqual(@as(?u32, 9), job.claimed);
+    try std.testing.expectEqualStrings("local", job.running_on.?);
+    try std.testing.expectEqualStrings("x", job.error_text.?);
+    try std.testing.expect(job.input.url.had_headers);
+    try std.testing.expectEqual(@as(usize, 0), job.input.url.headers.len);
+}
+
+test "a job missing a field or with a wrong type names the field" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { text: []const u8, field: []const u8, err: anyerror }{
+        .{ .text = "{\"owner\":1,\"args\":[],\"input\":{\"path\":\"p\"},\"temp\":\"t\"}", .field = "id", .err = error.MissingField },
+        .{ .text = "{\"id\":\"a\",\"owner\":\"1\",\"args\":[],\"input\":{\"path\":\"p\"},\"temp\":\"t\"}", .field = "owner", .err = error.WrongType },
+        .{ .text = "{\"id\":\"a\",\"owner\":1,\"args\":[1],\"input\":{\"path\":\"p\"},\"temp\":\"t\"}", .field = "args", .err = error.WrongType },
+        .{ .text = "{\"id\":\"a\",\"owner\":1,\"args\":[],\"input\":{},\"temp\":\"t\"}", .field = "url", .err = error.MissingField },
+        .{ .text = "{\"id\":\"a\",\"owner\":1,\"args\":[],\"input\":{\"url\":\"u\",\"headers\":\"x\"},\"temp\":\"t\"}", .field = "headers", .err = error.WrongType },
+        .{ .text = "{\"id\":\"a\",\"owner\":-1,\"args\":[],\"input\":{\"path\":\"p\"},\"temp\":\"t\"}", .field = "owner", .err = error.WrongType },
+    };
+    for (cases) |case| {
+        var parsed = try std.json.parseFromSlice(Value, gpa, case.text, fields.parse_options);
+        defer parsed.deinit();
+        var diag: fields.Diagnostic = .{};
+        try std.testing.expectError(case.err, fromObject(parsed.arena.allocator(), parsed.value.object, &diag));
+        try std.testing.expectEqualStrings(case.field, diag.field);
+    }
+}
+
+test "setError copies the text into the job" {
+    var job = try test_util.job(std.testing.allocator,
+        \\{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"t"}
+    );
+    defer job.deinit(std.testing.allocator);
+    var text = "headers".*;
+    try job.setError(std.testing.allocator, &text);
+    text[0] = 'X';
+    try std.testing.expectEqualStrings("headers", job.error_text.?);
+}

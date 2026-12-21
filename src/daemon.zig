@@ -1,17 +1,28 @@
-//! The daemon's life: lock, status beat, and a clean stop.
+//! The daemon's life: lock, status beat, requests, clients, saved files, and a clean stop.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const atomic_file = @import("atomic_file.zig");
+const cli = @import("cli.zig");
 const constants = @import("constants.zig");
+const Hub = @import("Hub.zig");
+const inbox = @import("inbox.zig");
 const log = @import("log.zig");
+const Queue = @import("Queue.zig");
 const signals = @import("signals.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
 
 const Io = std.Io;
 
+const Dirs = struct {
+    daemon: Io.Dir,
+    in: Io.Dir,
+    clients: Io.Dir,
+};
+
 /// Runs the daemon until a stop is requested. Returns the exit code, 0 also when another daemon already runs.
-pub fn run(init: std.process.Init) !u8 {
+pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     const io = init.io;
     const state = try state_dir.resolve(init.gpa, builtin.os.tag, init.environ_map);
     defer init.gpa.free(state);
@@ -20,9 +31,16 @@ pub fn run(init: std.process.Init) !u8 {
     try Io.Dir.cwd().createDirPath(io, daemon_path);
     var dir = try Io.Dir.cwd().openDir(io, daemon_path, .{});
     defer dir.close(io);
+    try dir.createDirPath(io, constants.in_dir_name);
+    try dir.createDirPath(io, constants.clients_dir_name);
+    var in_dir = try dir.openDir(io, constants.in_dir_name, .{ .iterate = true });
+    defer in_dir.close(io);
+    var clients_dir = try dir.openDir(io, constants.clients_dir_name, .{ .iterate = true });
+    defer clients_dir.close(io);
 
     const lock_file = try acquireLock(io, dir) orelse {
         log.info("already running", .{});
+        if (!options.exit_when_idle) askToStay(io, in_dir);
         return 0;
     };
     defer lock_file.close(io);
@@ -31,7 +49,11 @@ pub fn run(init: std.process.Init) !u8 {
     defer log.deinit();
     signals.install();
     log.info("started, pid {d}, state dir {s}", .{ processId(), state });
-    beatLoop(io, dir);
+    var hub = Hub.init(init.gpa, options.exit_when_idle);
+    defer hub.deinit();
+    loadQueue(io, dir, &hub);
+    mainLoop(io, init.gpa, .{ .daemon = dir, .in = in_dir, .clients = clients_dir }, &hub);
+    saveChanged(io, dir, &hub);
     status.remove(io, dir) catch |e| log.warn("could not remove {s}: {t}", .{ constants.status_name, e });
     log.info("stopped", .{});
     signals.markFinished();
@@ -52,20 +74,94 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
     return file;
 }
 
-fn beatLoop(io: Io, dir: Io.Dir) void {
+fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
+    var last_clients_ms: i64 = 0;
     var first = true;
     while (!signals.stopRequested()) {
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
         if (first or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
             const unix = Io.Clock.real.now(io).toSeconds();
-            status.write(io, dir, pid, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
+            status.write(io, dirs.daemon, pid, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
             last_beat_ms = now_ms;
-            first = false;
         }
+        if (first or now_ms - last_clients_ms >= constants.clients_check_interval_ms) {
+            checkClients(io, gpa, dirs.clients, hub, Io.Clock.real.now(io).toMilliseconds());
+            last_clients_ms = now_ms;
+        }
+        inbox.drain(io, dirs.in, gpa, hub);
+        saveChanged(io, dirs.daemon, hub);
+        if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
+            log.info("idle for {d} s, exiting", .{@divTrunc(constants.idle_exit_ms, 1000)});
+            signals.requestStop();
+            continue;
+        }
+        first = false;
         io.sleep(.fromMilliseconds(constants.tick_ms), .awake) catch return;
     }
+}
+
+fn checkClients(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub, unix_ms: i64) void {
+    hub.clients.refresh(gpa, io, dir, unix_ms) catch |e| {
+        log.warn("cannot read {s}: {t}", .{ constants.clients_dir_name, e });
+        return;
+    };
+    hub.releaseGoneClaims();
+}
+
+/// Reads `queue.json` into `hub`. A missing file is an empty queue, an unreadable one is logged and ignored.
+/// Jobs that lost their URL headers in the restart are failed.
+pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) void {
+    const gpa = hub.gpa;
+    const bytes = dir.readFileAlloc(io, constants.queue_name, gpa, .limited(constants.queue_max_bytes)) catch |e| {
+        if (e != error.FileNotFound) log.warn("cannot read {s}: {t}, starting empty", .{ constants.queue_name, e });
+        return;
+    };
+    defer gpa.free(bytes);
+    var queue = Queue.parse(gpa, bytes) catch |e| {
+        log.warn("cannot use {s}: {t}, starting empty", .{ constants.queue_name, e });
+        return;
+    };
+    const lost = queue.failLostHeaders(gpa) catch |e| {
+        queue.deinit(gpa);
+        log.err("cannot start the queue: {t}", .{e});
+        return;
+    };
+    hub.queue.deinit(gpa);
+    hub.queue = queue;
+    hub.queue_dirty = lost;
+    log.info("{d} jobs read from {s}", .{ queue.jobs.items.len, constants.queue_name });
+}
+
+/// Writes `queue.json` and `devices.json` when they changed, each once. A failed write is logged, the next change retries.
+pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
+    if (hub.queue_dirty) {
+        hub.queue_dirty = false;
+        saveFile(io, dir, hub.gpa, constants.queue_name, hub.queue.render(hub.gpa));
+    }
+    if (hub.devices_dirty) {
+        hub.devices_dirty = false;
+        saveFile(io, dir, hub.gpa, constants.devices_name, hub.devices.render(hub.gpa));
+    }
+}
+
+fn saveFile(io: Io, dir: Io.Dir, gpa: std.mem.Allocator, name: []const u8, rendered: anyerror![]u8) void {
+    const text = rendered catch |e| {
+        log.err("cannot render {s}: {t}", .{ name, e });
+        return;
+    };
+    defer gpa.free(text);
+    atomic_file.write(io, dir, name, text) catch |e| log.warn("could not write {s}: {t}", .{ name, e });
+}
+
+fn askToStay(io: Io, in_dir: Io.Dir) void {
+    const unix_ms = Io.Clock.real.now(io).toMilliseconds();
+    inbox.writeStay(io, in_dir, unix_ms, processId()) catch |e| {
+        log.warn("could not ask it to stay: {t}", .{e});
+        return;
+    };
+    log.info("asked it to stay", .{});
 }
 
 fn processId() u32 {
@@ -85,4 +181,84 @@ test "a second lock on the same file is refused until the first is closed" {
     first.close(io);
     const again = (try acquireLock(io, tmp.dir)).?;
     again.close(io);
+}
+
+const headers_queue =
+    \\{"version":1,"paused":true,"jobs":[
+    \\{"id":"a","owner":1,"args":[],"input":{"url":"u","had_headers":true},"temp":"t","state":"waiting"},
+    \\{"id":"b","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"waiting"}]}
+;
+
+test "a restart fails jobs that lost their headers and saves that" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = constants.queue_name, .data = headers_queue });
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    loadQueue(io, tmp.dir, &hub);
+    try std.testing.expect(hub.queue.paused);
+    try std.testing.expectEqual(@import("Job.zig").State.failed, hub.queue.jobs.items[0].state);
+    try std.testing.expect(hub.queue_dirty);
+    saveChanged(io, tmp.dir, &hub);
+    try std.testing.expect(!hub.queue_dirty);
+    const saved = try tmp.dir.readFileAlloc(io, constants.queue_name, gpa, .limited(1 << 20));
+    defer gpa.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"error\":\"headers\"") != null);
+}
+
+test "a missing or broken queue.json starts empty" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    loadQueue(io, tmp.dir, &hub);
+    try std.testing.expect(hub.queue.isEmpty());
+    try std.testing.expect(!hub.queue_dirty);
+    try tmp.dir.writeFile(io, .{ .sub_path = constants.queue_name, .data = "{\"version\":" });
+    loadQueue(io, tmp.dir, &hub);
+    try std.testing.expect(hub.queue.isEmpty());
+}
+
+test "files are written only when something changed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    saveChanged(io, tmp.dir, &hub);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_name, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.devices_name, .{}));
+    hub.queue_dirty = true;
+    hub.devices_dirty = true;
+    saveChanged(io, tmp.dir, &hub);
+    _ = try tmp.dir.statFile(io, constants.queue_name, .{});
+    _ = try tmp.dir.statFile(io, constants.devices_name, .{});
+    try tmp.dir.deleteFile(io, constants.queue_name);
+    saveChanged(io, tmp.dir, &hub);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_name, .{}));
+}
+
+test "a claim is released once its client file goes stale" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "7", .data = "" });
+    const mtime = (try tmp.dir.statFile(io, "7", .{})).mtime.toMilliseconds();
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    hub.queue = try Queue.parse(gpa,
+        \\{"version":1,"jobs":[{"id":"a","owner":7,"args":[],"input":{"path":"p"},"temp":"t","state":"done","claimed":7}]}
+    );
+    checkClients(io, gpa, tmp.dir, &hub, mtime + 14_000);
+    try std.testing.expectEqual(@as(?u32, 7), hub.queue.jobs.items[0].claimed);
+    try std.testing.expect(!hub.queue_dirty);
+    checkClients(io, gpa, tmp.dir, &hub, mtime + 15_000);
+    try std.testing.expectEqual(@as(?u32, null), hub.queue.jobs.items[0].claimed);
+    try std.testing.expect(hub.queue_dirty);
 }
