@@ -101,8 +101,14 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
     hub.queue_dirty = hub.queue_dirty or changed;
 }
 
-/// Returns true when the queue changed. A refused rename changes nothing anywhere.
-fn rename(hub: *Hub, name: []const u8, to: []const u8) Allocator.Error!bool {
+/// An empty `wanted` gives back the name it paired under. Returns true when the queue changed. A refused rename changes nothing anywhere.
+fn rename(hub: *Hub, name: []const u8, wanted: []const u8) Allocator.Error!bool {
+    var buffer: [constants.name_max_bytes]u8 = undefined;
+    const own_name = if (wanted.len > 0) wanted else if (hub.pairing) |p| p.ownNameOf(name, &buffer) else null;
+    const to = own_name orelse {
+        log.info("rename: it isn't known what {s} paired as", .{name});
+        return false;
+    };
     if (std.mem.eql(u8, name, to)) return false;
     if (std.mem.eql(u8, name, constants.local_device_name) or !pairing_rules.validName(to) or hub.devices.has(to)) {
         log.info("rename: {s} can't be called {s}", .{ name, to });
@@ -219,7 +225,7 @@ test "a device takes a new name, but not local's, a bad one or another device's"
     try hub.handleText("{\"type\":\"devices\",\"version\":1,\"client\":7,\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"localhost\",\"address\":\"a\",\"on\":true},{\"name\":\"nas\",\"address\":\"b\",\"on\":true},{\"name\":\"local\",\"address\":\"\",\"on\":true}]}");
     hub.devices.remotes[0].last_seen = 5;
     hub.devices_dirty = false;
-    const refused = [_][2][]const u8{ .{ "localhost", "local" }, .{ "localhost", "my phone" }, .{ "localhost", "nas" }, .{ "local", "pc" }, .{ "nas", "nas" }, .{ "nobody", "phone" } };
+    const refused = [_][2][]const u8{ .{ "localhost", "local" }, .{ "localhost", "my phone" }, .{ "localhost", "nas" }, .{ "local", "pc" }, .{ "nas", "nas" }, .{ "nobody", "phone" }, .{ "nas", "" } };
     for (refused) |names| {
         try std.testing.expect(!try hub.rename(names[0], names[1]));
         try std.testing.expect(!hub.devices_dirty);

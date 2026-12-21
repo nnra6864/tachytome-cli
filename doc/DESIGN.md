@@ -264,9 +264,10 @@ A wrong tag closes the connection: the host reports `wrong_code`, the device clo
 
 ### Keys
 
-`daemon/keys/<name>.json`, `{"version": 1, "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed. Pairing again replaces it.
+`daemon/keys/<name>.json`, `{"version": 1, "name": "<what the peer paired as>", "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed. Pairing again replaces it.
 
 The name is only this machine's name for the peer, `rename` changes it here and the peer never learns. The key, the entry in `devices.json`, and the jobs on the device or pinned to it all take the new name.
+- An empty `to` resets it to the name the peer paired under, which the key file keeps.
 - `to` has to be a name a device can have, see Pairing. One that is in the list or has a key already is refused, and nothing changes.
 - It worked once `devices.json` shows `to`. Tachytome sends `rename` before a `devices` with the new name, otherwise that one is a new device without a key.
 - A renamed device stays connected. A renamed host is disconnected and dials again, its jobs go on.

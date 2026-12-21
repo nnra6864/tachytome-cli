@@ -394,6 +394,12 @@ test "renaming a device keeps its connection, its state and its job" {
     try std.testing.expectEqual(1, host.links.list.items.len);
     try std.testing.expectEqual(link, host.links.findNamed("phone").?);
     try std.testing.expect(link.isConnected() and pair.remote().paired);
+
+    try host.hub.handleText("{\"type\":\"rename\",\"version\":1,\"client\":1,\"name\":\"phone\",\"to\":\"\"}");
+    try std.testing.expect(try host.hasKey("device") and !try host.hasKey("phone"));
+    try std.testing.expectEqualStrings("device", host.hub.devices.config.list[0].name);
+    try std.testing.expect(host.hub.queue.jobs.items[0].isOn("device"));
+    try std.testing.expect(link.isConnected());
 }
 
 test "a device that renames its host ends the connection, and the host comes back under the new name" {

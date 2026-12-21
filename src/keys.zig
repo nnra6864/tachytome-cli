@@ -47,6 +47,8 @@ const private_dir: Io.File.Permissions = if (@hasDecl(Io.File.Permissions, "from
 
 const KeyFile = struct {
     version: u32,
+    /// What the peer called itself when it paired.
+    name: ?[]const u8 = null,
     psk: []const u8,
 };
 
@@ -58,7 +60,8 @@ pub fn openDir(io: Io, daemon_dir: Io.Dir) !Io.Dir {
     });
 }
 
-/// Writes the key of `name` through a temp file and a rename, replacing an earlier one.
+/// Writes the key of `name`, which is what the peer called itself, through a temp file and a rename, replacing
+/// an earlier one.
 pub fn save(io: Io, keys_dir: Io.Dir, name: []const u8, psk: [psk_length]u8) !void {
     var file_name_buf: [file_name_max]u8 = undefined;
     const file_name = try fileName(&file_name_buf, name);
@@ -66,7 +69,7 @@ pub fn save(io: Io, keys_dir: Io.Dir, name: []const u8, psk: [psk_length]u8) !vo
     defer secureZero(u8, &hex);
     var buf: [file_buffer_size]u8 = undefined;
     defer secureZero(u8, &buf);
-    const json = std.fmt.bufPrint(&buf, "{{\"version\":{d},\"psk\":\"{s}\"}}\n", .{ constants.key_version, hex }) catch unreachable;
+    const json = std.fmt.bufPrint(&buf, "{{\"version\":{d},\"name\":\"{s}\",\"psk\":\"{s}\"}}\n", .{ constants.key_version, name, hex }) catch unreachable;
     try atomic_file.writeWithPermissions(io, keys_dir, file_name, json, private_file);
 }
 
@@ -80,7 +83,24 @@ pub fn load(io: Io, keys_dir: Io.Dir, name: []const u8) !?[psk_length]u8 {
         error.FileNotFound => return null,
         else => return e,
     };
-    return try parse(content);
+    return (try parse(content)).psk;
+}
+
+/// What the peer now called `name` called itself when it paired. Null without a key, or one from before that
+/// was stored.
+pub fn ownNameOf(io: Io, keys_dir: Io.Dir, name: []const u8, out: *[constants.name_max_bytes]u8) !?[]const u8 {
+    var file_name_buf: [file_name_max]u8 = undefined;
+    const file_name = try fileName(&file_name_buf, name);
+    var buf: [file_buffer_size]u8 = undefined;
+    defer secureZero(u8, &buf);
+    const content = keys_dir.readFile(io, file_name, &buf) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    var parsed = try parse(content);
+    defer secureZero(u8, &parsed.psk);
+    @memcpy(out[0..parsed.name_length], parsed.name_buffer[0..parsed.name_length]);
+    return if (parsed.name_length > 0) out[0..parsed.name_length] else null;
 }
 
 /// Deletes the key of `name`, true if there was one.
@@ -165,18 +185,26 @@ fn fileName(buf: *[file_name_max]u8, name: []const u8) Error![]const u8 {
     return std.fmt.bufPrint(buf, "{s}{s}", .{ name, constants.key_extension }) catch unreachable;
 }
 
-fn parse(content: []const u8) !?[psk_length]u8 {
+/// The name in a key file is the peer's own one, empty when it has none.
+fn parse(content: []const u8) !Found {
     var parse_buf: [parse_buffer_size]u8 = undefined;
     defer secureZero(u8, &parse_buf);
     var fba = std.heap.FixedBufferAllocator.init(&parse_buf);
     const key = std.json.parseFromSliceLeaky(KeyFile, fba.allocator(), content, .{}) catch return error.BadKey;
     if (key.version != constants.key_version or key.psk.len != hex_length) return error.BadKey;
-    var psk: [psk_length]u8 = undefined;
-    _ = std.fmt.hexToBytes(&psk, key.psk) catch {
-        secureZero(u8, &psk);
+    var found: Found = .{ .psk = undefined };
+    _ = std.fmt.hexToBytes(&found.psk, key.psk) catch {
+        found.deinit();
         return error.BadKey;
     };
-    return psk;
+    const name = key.name orelse return found;
+    if (!pairing.validName(name)) {
+        found.deinit();
+        return error.BadKey;
+    }
+    @memcpy(found.name_buffer[0..name.len], name);
+    found.name_length = @intCast(name.len);
+    return found;
 }
 
 const test_psk: [psk_length]u8 = blk: {
@@ -199,7 +227,7 @@ test "save then load gives the key back" {
     try std.testing.expectEqualSlices(u8, &test_psk, &(try load(io, dir, "phone")).?);
     var buf: [file_buffer_size]u8 = undefined;
     const content = try dir.readFile(io, "phone.json", &buf);
-    try std.testing.expectEqualStrings("{\"version\":1,\"psk\":\"01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da\"}\n", content);
+    try std.testing.expectEqualStrings("{\"version\":1,\"name\":\"phone\",\"psk\":\"01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da\"}\n", content);
 }
 
 test "save replaces the earlier key" {
@@ -265,6 +293,27 @@ test "rename moves the key, and refuses a name that has another or a broken one"
     try std.testing.expect(try rename(io, dir, "localhost", "phone"));
     try std.testing.expect(try load(io, dir, "localhost") == null);
     try std.testing.expectEqualSlices(u8, &test_psk, &(try load(io, dir, "phone")).?);
+}
+
+test "the name a peer paired under stays through renames" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    var buf: [constants.name_max_bytes]u8 = undefined;
+    try std.testing.expectEqual(null, try ownNameOf(io, dir, "localhost", &buf));
+    const long: [constants.name_max_bytes]u8 = @splat('x');
+    for ([_][]const u8{ "localhost", &long }) |name| {
+        try save(io, dir, name, test_psk);
+        try std.testing.expect(try rename(io, dir, name, "a"));
+        try std.testing.expect(try rename(io, dir, "a", "b"));
+        try std.testing.expectEqualStrings(name, (try ownNameOf(io, dir, "b", &buf)).?);
+    }
+    const old = "{\"version\":1,\"psk\":\"" ++ std.fmt.bytesToHex(@as([psk_length]u8, @splat(1)), .lower) ++ "\"}\n";
+    try dir.writeFile(io, .{ .sub_path = "old.json", .data = old });
+    try std.testing.expectEqual(null, try ownNameOf(io, dir, "old", &buf));
+    try std.testing.expect(try load(io, dir, "old") != null);
 }
 
 test "find gives the key with that id and its name" {

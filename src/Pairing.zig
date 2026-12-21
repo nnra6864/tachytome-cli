@@ -143,6 +143,15 @@ pub fn rename(p: *Pairing, name: []const u8, to: []const u8) bool {
     return true;
 }
 
+/// What the peer now called `name` called itself when it paired, null if that isn't known.
+pub fn ownNameOf(p: *Pairing, name: []const u8, out: *[constants.name_max_bytes]u8) ?[]const u8 {
+    if (!pairing_rules.validName(name)) return null;
+    return keys.ownNameOf(p.io, p.keys_dir, name, out) catch |e| {
+        log.warn("cannot read the key of {s}: {t}", .{ name, e });
+        return null;
+    };
+}
+
 /// Call after keys were deleted elsewhere.
 pub fn refreshKeys(p: *Pairing) void {
     p.keys_changed = true;

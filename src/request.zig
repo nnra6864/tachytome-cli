@@ -59,7 +59,7 @@ pub const Pair = struct {
     code: []const u8,
 };
 
-/// A new name for a paired device or host, or one in the list.
+/// A new name for a paired device or host, or one in the list. An empty `to` is the name it paired under.
 pub const Rename = struct {
     name: []const u8,
     to: []const u8,
