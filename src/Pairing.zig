@@ -10,6 +10,7 @@ const Listener = @import("Listener.zig");
 const log = @import("log.zig");
 const Pairer = @import("Pairer.zig");
 const pairing_file = @import("pairing_file.zig");
+const tcp = @import("tcp.zig");
 const Window = @import("Window.zig");
 
 const Pairing = @This();
@@ -71,7 +72,7 @@ pub fn deinit(p: *Pairing) void {
 /// The port from `TACHYTOME_PORT`'s `value` if it is one, else `constants.default_port`.
 pub fn portFrom(value: ?[]const u8) u16 {
     const text = value orelse return constants.default_port;
-    return Pairer.parsePort(text) orelse {
+    return tcp.parsePort(text) orelse {
         log.warn("{s} {s} is not a port, using {d}", .{ constants.port_env, text, constants.default_port });
         return constants.default_port;
     };

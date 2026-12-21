@@ -159,6 +159,15 @@ pub const session_kind: u8 = 0;
 /// The `u8` after the hello of a connection that pairs.
 pub const pair_kind: u8 = 1;
 
+/// Hashed in front of a key into the id that names it when a session starts.
+pub const key_id_label = "tachytome key id";
+
+/// Length of that id.
+pub const key_id_length = 16;
+
+/// Starts the prologue of a session's handshake.
+pub const session_prologue_label = "tachytome session";
+
 /// CPace's channel identifier for pairing.
 pub const pair_ci = "tachytome pair";
 
@@ -200,3 +209,21 @@ pub const pair_poll_ms: i64 = 250;
 
 /// How long `tachytome pair` waits for the daemon it started, and then for the window it asked for.
 pub const pair_start_wait_ms: i64 = 5 * 1000;
+
+/// Connecting to a device gets this long, and so does opening the session after it.
+pub const dial_timeout_s: i64 = 10;
+
+/// Waits between attempts to reach a device, the last one repeats.
+pub const redial_backoff_ms = [_]i64{ 1000, 2000, 4000, 5000 };
+
+/// A side that heard nothing for this long sends a ping.
+pub const ping_after_ms: i64 = 5 * 1000;
+
+/// A connection without any frame for this long is dropped.
+pub const drop_after_ms: i64 = 15 * 1000;
+
+/// After telling the peer to forget the key, it gets this long to close the connection.
+pub const unpair_wait_ms: i64 = 5 * 1000;
+
+/// Largest message of a session that is not a file chunk.
+pub const control_max_bytes: usize = 64 * 1024;

@@ -8,12 +8,33 @@ const pairing = @import("pairing.zig");
 const Io = std.Io;
 
 const secureZero = std.crypto.secureZero;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// Length of a stored key.
 pub const psk_length = pairing.psk_length;
 
 /// `BadName` is a name that could leave the folder, `BadKey` a file that is not a version 1 key file.
 pub const Error = error{ BadName, BadKey };
+
+/// Names a key without giving it away, see `id`.
+pub const Id = [constants.key_id_length]u8;
+
+/// A key and the peer it is for. `deinit` zeroes the key.
+pub const Found = struct {
+    psk: [psk_length]u8,
+    name_buffer: [constants.name_max_bytes]u8 = undefined,
+    name_length: u8 = 0,
+
+    /// The peer's name.
+    pub fn name(found: *const Found) []const u8 {
+        return found.name_buffer[0..found.name_length];
+    }
+
+    /// Zeroes the key.
+    pub fn deinit(found: *Found) void {
+        secureZero(u8, &found.psk);
+    }
+};
 
 const hex_length = psk_length * 2;
 const file_name_max = constants.name_max_bytes + constants.key_extension.len;
@@ -70,6 +91,46 @@ pub fn remove(io: Io, keys_dir: Io.Dir, name: []const u8) !bool {
         else => return e,
     };
     return true;
+}
+
+/// Deletes the key of `name` only if it still is `psk`, true if it was: a peer that unpairs must not take
+/// a key with it that a newer pairing stored meanwhile.
+pub fn removeIfSame(io: Io, keys_dir: Io.Dir, name: []const u8, psk: [psk_length]u8) !bool {
+    var stored = try load(io, keys_dir, name) orelse return false;
+    defer secureZero(u8, &stored);
+    if (!std.mem.eql(u8, &stored, &psk)) return false;
+    return remove(io, keys_dir, name);
+}
+
+/// What a host sends in the clear to say which key a session uses. Tells nothing about the key itself.
+pub fn id(psk: [psk_length]u8) Id {
+    var hash = Sha256.init(.{});
+    hash.update(constants.key_id_label);
+    hash.update(&psk);
+    var digest: [Sha256.digest_length]u8 = undefined;
+    hash.final(&digest);
+    return digest[0..constants.key_id_length].*;
+}
+
+/// Finds the key `wanted` names, null if no stored key has that id. Unreadable key files are skipped.
+pub fn find(io: Io, keys_dir: Io.Dir, wanted: Id) !?Found {
+    // Connections look at the same time, and listing moves the position of a shared handle.
+    var dir = try keys_dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const name = std.mem.cutSuffix(u8, entry.name, constants.key_extension) orelse continue;
+        var found: Found = .{ .psk = (load(io, keys_dir, name) catch continue) orelse continue };
+        if (!std.mem.eql(u8, &id(found.psk), &wanted)) {
+            found.deinit();
+            continue;
+        }
+        @memcpy(found.name_buffer[0..name.len], name);
+        found.name_length = @intCast(name.len);
+        return found;
+    }
+    return null;
 }
 
 /// True if at least one key file exists, the listener runs while one does.
@@ -169,6 +230,35 @@ test "remove says whether the key existed" {
     try std.testing.expect(try remove(io, dir, "phone"));
     try std.testing.expect(!try remove(io, dir, "phone"));
     try std.testing.expectEqual(@as(?[psk_length]u8, null), try load(io, dir, "phone"));
+}
+
+test "find gives the key with that id and its name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    const other: [psk_length]u8 = @splat(9);
+    try save(io, dir, "phone", test_psk);
+    try save(io, dir, "nas.lan", other);
+    try dir.writeFile(io, .{ .sub_path = "broken.json", .data = "x" });
+    const found = (try find(io, dir, id(other))).?;
+    try std.testing.expectEqualStrings("nas.lan", found.name());
+    try std.testing.expectEqualSlices(u8, &other, &found.psk);
+    try std.testing.expect(try find(io, dir, id(@splat(1))) == null);
+}
+
+test "removeIfSame leaves a key a newer pairing stored" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    try save(io, dir, "phone", test_psk);
+    try std.testing.expect(!try removeIfSame(io, dir, "phone", @splat(9)));
+    try std.testing.expect(try load(io, dir, "phone") != null);
+    try std.testing.expect(try removeIfSame(io, dir, "phone", test_psk));
+    try std.testing.expect(!try removeIfSame(io, dir, "phone", test_psk));
 }
 
 test "any is true only while a key file exists" {

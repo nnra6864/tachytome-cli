@@ -47,6 +47,7 @@ test {
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("deadline.zig"));
     std.testing.refAllDecls(@import("Devices.zig"));
+    std.testing.refAllDecls(@import("device_status.zig"));
     std.testing.refAllDecls(@import("ffmpeg_output.zig"));
     std.testing.refAllDecls(@import("fields.zig"));
     std.testing.refAllDecls(@import("Hub.zig"));
@@ -74,10 +75,12 @@ test {
     std.testing.refAllDecls(@import("Render.zig"));
     std.testing.refAllDecls(@import("request.zig"));
     std.testing.refAllDecls(@import("schedule.zig"));
+    std.testing.refAllDecls(@import("Session.zig"));
     std.testing.refAllDecls(@import("signals.zig"));
     std.testing.refAllDecls(@import("state_dir.zig"));
     std.testing.refAllDecls(@import("status.zig"));
     std.testing.refAllDecls(@import("StderrTail.zig"));
+    std.testing.refAllDecls(@import("tcp.zig"));
     std.testing.refAllDecls(@import("test_util.zig"));
     std.testing.refAllDecls(@import("Window.zig"));
 }

@@ -1,6 +1,6 @@
 //! An encrypted connection between two daemons over any reader and writer pair.
 //! Version exchange, the Noise handshake, then length prefixed ChaCha20-Poly1305 frames.
-//! Every error from `dial`, `accept`, `send` and `receive` means the connection must be closed.
+//! Every error from the functions here means the connection must be closed.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -8,8 +8,10 @@ const Noise = @import("Noise.zig");
 
 const Channel = @This();
 
-/// Size of the scratch buffer the caller hands to `dial` and `accept`, one ciphertext frame.
-pub const scratch_length = constants.frame_max_bytes + Noise.tag_length;
+/// Size of the scratch buffer the caller hands to `initiate` and `respond`, one ciphertext frame per direction,
+/// so one task can `send` while another waits in `receive`.
+pub const scratch_length = 2 * frame_scratch_length;
+const frame_scratch_length = constants.frame_max_bytes + Noise.tag_length;
 
 const magic = constants.wire_magic;
 const hello_length = magic.len + 2;
@@ -27,12 +29,13 @@ pub const Error = error{
 
 reader: *std.Io.Reader,
 writer: *std.Io.Writer,
-scratch: []u8,
+send_scratch: []u8,
+receive_scratch: []u8,
 transport: Noise.Transport,
 
-/// Connects as the dialer: sends the version first, then starts the handshake as initiator.
+/// The dialer's side of the handshake, once `dialHello` and whatever names the key are through.
 /// `scratch` must be at least `scratch_length` bytes and outlive the channel.
-pub fn dial(
+pub fn initiate(
     io: std.Io,
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
@@ -40,12 +43,16 @@ pub fn dial(
     prologue: []const u8,
     psk: [Noise.psk_length]u8,
 ) !Channel {
-    return dialVersion(io, reader, writer, scratch, prologue, psk, constants.protocol_version);
+    if (scratch.len < scratch_length) return error.BufferTooSmall;
+    var hs = Noise.init(io, .initiator, prologue, psk);
+    defer hs.deinit();
+    try writeHandshake(&hs, writer, scratch);
+    try readHandshake(&hs, reader, scratch);
+    return open(&hs, reader, writer, scratch);
 }
 
-/// Connects as the listener: answers the dialer's version with its own, then runs the handshake as responder.
-/// `scratch` must be at least `scratch_length` bytes and outlive the channel.
-pub fn accept(
+/// The listener's side of the handshake, see `initiate`.
+pub fn respond(
     io: std.Io,
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
@@ -53,15 +60,31 @@ pub fn accept(
     prologue: []const u8,
     psk: [Noise.psk_length]u8,
 ) !Channel {
-    return acceptVersion(io, reader, writer, scratch, prologue, psk, constants.protocol_version);
+    if (scratch.len < scratch_length) return error.BufferTooSmall;
+    var hs = Noise.init(io, .responder, prologue, psk);
+    defer hs.deinit();
+    try readHandshake(&hs, reader, scratch);
+    try writeHandshake(&hs, writer, scratch);
+    return open(&hs, reader, writer, scratch);
+}
+
+fn open(hs: *Noise, reader: *std.Io.Reader, writer: *std.Io.Writer, scratch: []u8) !Channel {
+    return .{
+        .reader = reader,
+        .writer = writer,
+        .send_scratch = scratch[0..frame_scratch_length],
+        .receive_scratch = scratch[frame_scratch_length..scratch_length],
+        .transport = try hs.split(),
+    };
 }
 
 /// Encrypts `plaintext` (at most `constants.frame_max_bytes`) into one frame and flushes it.
+/// Two tasks must not send at once.
 pub fn send(ch: *Channel, plaintext: []const u8) !void {
     if (plaintext.len > constants.frame_max_bytes) return error.FrameTooLarge;
-    const len = try ch.transport.send.encrypt(no_ad, plaintext, ch.scratch);
+    const len = try ch.transport.send.encrypt(no_ad, plaintext, ch.send_scratch);
     try ch.writer.writeInt(length_prefix, @intCast(len), .little);
-    try ch.writer.writeAll(ch.scratch[0..len]);
+    try ch.writer.writeAll(ch.send_scratch[0..len]);
     try ch.writer.flush();
 }
 
@@ -69,52 +92,16 @@ pub fn send(ch: *Channel, plaintext: []const u8) !void {
 /// A `buffer` shorter than `constants.frame_max_bytes` can fail with `BufferTooSmall`.
 pub fn receive(ch: *Channel, buffer: []u8) ![]u8 {
     const len = try ch.reader.takeInt(length_prefix, .little);
-    if (len < Noise.tag_length or len > scratch_length) return error.BadFrameLength;
+    if (len < Noise.tag_length or len > frame_scratch_length) return error.BadFrameLength;
     if (buffer.len < len - Noise.tag_length) return error.BufferTooSmall;
-    try ch.reader.readSliceAll(ch.scratch[0..len]);
-    const plain_len = try ch.transport.receive.decrypt(no_ad, ch.scratch[0..len], buffer);
+    try ch.reader.readSliceAll(ch.receive_scratch[0..len]);
+    const plain_len = try ch.transport.receive.decrypt(no_ad, ch.receive_scratch[0..len], buffer);
     return buffer[0..plain_len];
 }
 
 /// Zeroes the keys.
 pub fn deinit(ch: *Channel) void {
     ch.transport.deinit();
-}
-
-fn dialVersion(
-    io: std.Io,
-    reader: *std.Io.Reader,
-    writer: *std.Io.Writer,
-    scratch: []u8,
-    prologue: []const u8,
-    psk: [Noise.psk_length]u8,
-    version: u16,
-) !Channel {
-    if (scratch.len < scratch_length) return error.BufferTooSmall;
-    try dialHelloVersion(reader, writer, version);
-    var hs = Noise.init(io, .initiator, prologue, psk);
-    defer hs.deinit();
-    try writeHandshake(&hs, writer, scratch);
-    try readHandshake(&hs, reader, scratch);
-    return .{ .reader = reader, .writer = writer, .scratch = scratch, .transport = try hs.split() };
-}
-
-fn acceptVersion(
-    io: std.Io,
-    reader: *std.Io.Reader,
-    writer: *std.Io.Writer,
-    scratch: []u8,
-    prologue: []const u8,
-    psk: [Noise.psk_length]u8,
-    version: u16,
-) !Channel {
-    if (scratch.len < scratch_length) return error.BufferTooSmall;
-    try acceptHelloVersion(reader, writer, version);
-    var hs = Noise.init(io, .responder, prologue, psk);
-    defer hs.deinit();
-    try readHandshake(&hs, reader, scratch);
-    try writeHandshake(&hs, writer, scratch);
-    return .{ .reader = reader, .writer = writer, .scratch = scratch, .transport = try hs.split() };
 }
 
 /// The dialer's version exchange that starts every connection, before a session or a pairing.
@@ -224,11 +211,13 @@ const Link = struct {
     }
 
     fn dial(link: *Link) !Channel {
-        return Channel.dial(link.io, &link.client_reader.interface, &link.client_writer.interface, link.client_scratch, test_prologue, test_psk);
+        try dialHello(&link.client_reader.interface, &link.client_writer.interface);
+        return initiate(link.io, &link.client_reader.interface, &link.client_writer.interface, link.client_scratch, test_prologue, test_psk);
     }
 
     fn accept(link: *Link) !Channel {
-        return Channel.accept(link.io, &link.server_reader.interface, &link.server_writer.interface, link.server_scratch, test_prologue, test_psk);
+        try acceptHello(&link.server_reader.interface, &link.server_writer.interface);
+        return respond(link.io, &link.server_reader.interface, &link.server_writer.interface, link.server_scratch, test_prologue, test_psk);
     }
 };
 
@@ -292,8 +281,8 @@ fn memoryChannels(
     len = try b.writeMessage("", &buffer);
     _ = try a.readMessage(buffer[0..len], &payload);
     return .{
-        .{ .reader = in_a, .writer = out_a, .scratch = scratch_a, .transport = try a.split() },
-        .{ .reader = in_b, .writer = out_b, .scratch = scratch_b, .transport = try b.split() },
+        .{ .reader = in_a, .writer = out_a, .send_scratch = scratch_a[0..frame_scratch_length], .receive_scratch = scratch_a[frame_scratch_length..], .transport = try a.split() },
+        .{ .reader = in_b, .writer = out_b, .send_scratch = scratch_b[0..frame_scratch_length], .receive_scratch = scratch_b[frame_scratch_length..], .transport = try b.split() },
     };
 }
 
@@ -310,34 +299,32 @@ test "a dialer and a listener with the same version agree" {
 }
 
 test "a listener with another version answers first and both ends report a mismatch" {
-    var scratch: [scratch_length]u8 = undefined;
     const dialer_hello = helloBytes(2);
     var reader: std.Io.Reader = .fixed(&dialer_hello);
     var out: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&out);
-    const result = acceptVersion(std.testing.io, &reader, &writer, &scratch, test_prologue, test_psk, 1);
+    const result = acceptHelloVersion(&reader, &writer, 1);
     try std.testing.expectError(error.VersionMismatch, result);
     try std.testing.expectEqualSlices(u8, &helloBytes(1), writer.buffered());
 
     const listener_hello = helloBytes(1);
     var reader2: std.Io.Reader = .fixed(&listener_hello);
     var writer2: std.Io.Writer = .fixed(&out);
-    const result2 = dialVersion(std.testing.io, &reader2, &writer2, &scratch, test_prologue, test_psk, 2);
+    const result2 = dialHelloVersion(&reader2, &writer2, 2);
     try std.testing.expectError(error.VersionMismatch, result2);
     try std.testing.expectEqualSlices(u8, &helloBytes(2), writer2.buffered());
 }
 
 test "a connection that does not start with the magic is refused" {
-    var scratch: [scratch_length]u8 = undefined;
     var bad = helloBytes(1);
     bad[0] = 'T';
     var reader: std.Io.Reader = .fixed(&bad);
     var out: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&out);
-    try std.testing.expectError(error.BadMagic, accept(std.testing.io, &reader, &writer, &scratch, test_prologue, test_psk));
+    try std.testing.expectError(error.BadMagic, acceptHello(&reader, &writer));
     try std.testing.expectEqual(0, writer.buffered().len);
     var reader2: std.Io.Reader = .fixed(&bad);
-    try std.testing.expectError(error.BadMagic, dial(std.testing.io, &reader2, &writer, &scratch, test_prologue, test_psk));
+    try std.testing.expectError(error.BadMagic, dialHello(&reader2, &writer));
 }
 
 test "frames round trip both ways including empty and full size ones" {
@@ -365,12 +352,12 @@ test "frames round trip both ways including empty and full size ones" {
 }
 
 fn sendRaw(ch: *Channel, plaintext: []const u8, flip: ?usize) ![]const u8 {
-    const len = try ch.transport.send.encrypt(no_ad, plaintext, ch.scratch);
-    if (flip) |i| ch.scratch[i] ^= 1;
+    const len = try ch.transport.send.encrypt(no_ad, plaintext, ch.send_scratch);
+    if (flip) |i| ch.send_scratch[i] ^= 1;
     try ch.writer.writeInt(length_prefix, @intCast(len), .little);
-    try ch.writer.writeAll(ch.scratch[0..len]);
+    try ch.writer.writeAll(ch.send_scratch[0..len]);
     try ch.writer.flush();
-    return ch.scratch[0..len];
+    return ch.send_scratch[0..len];
 }
 
 test "a frame with one flipped byte fails to decrypt" {
@@ -405,7 +392,7 @@ test "a replayed frame fails the second time" {
 }
 
 test "an oversized or undersized length fails without reading a body" {
-    for ([_]u32{ scratch_length + 1, Noise.tag_length - 1 }) |bad_length| {
+    for ([_]u32{ frame_scratch_length + 1, Noise.tag_length - 1 }) |bad_length| {
         var link: Link = undefined;
         try link.start();
         defer link.deinit();
