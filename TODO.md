@@ -52,7 +52,9 @@ Done when: a test renders a generated clip with real ffmpeg (skipped without ffm
 Done when: the handshake passes the Noise test vectors, frames round trip, a tampered or replayed frame closes the connection, a counter never repeats.
 
 ## 6. Pairing
-- [ ] CPace over Ristretto255, MAC confirm, PSK exchange, keys stored in `daemon/keys/`.
+- [x] CPace over Ristretto255 with MAC confirm.
+- [ ] The pairing exchange from DESIGN's Pairing, keys stored in `daemon/keys/`, `pairing.json`.
+- [ ] The listener on `TACHYTOME_PORT` or `47231`.
 - [ ] `pair_code`, `pair` and `unpair` requests.
 - [ ] `tachytome pair` prints the code and waits, for testing and headless devices. Tachytome's device list shows it too, built in Tachytome.
 
@@ -60,6 +62,7 @@ Done when: CPace passes the draft's Ristretto255 vectors, two daemons pair over 
 
 ## 7. Device status
 - [ ] The host dials every device that's on, pings, redials with backoff, fills `devices.json`.
+- [ ] `unpair` also tells the device when it is reachable.
 
 Done when: a loopback test sees a device go `idle`, `offline` after it's killed, `idle` again after a restart.
 

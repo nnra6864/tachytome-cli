@@ -60,7 +60,8 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.  |
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                           |
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.    |
-| `daemon/keys/`          | daemon | Own identity key and pinned peer keys. Never in Tachytome's config.         |
+| `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.             |
+| `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.           |
 | `daemon/work/<id>/`     | daemon | On a device: the job's input and output.                                    |
 | `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                  |
 
@@ -178,10 +179,46 @@ Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Chec
 
 1. The device opens pairing (`tachytome pair`, or Tachytome's device list sending `pair_code`), and shows a 6 digit code, valid for 2 minutes.
 2. On the host the user enters the device's address and the code.
-3. The daemons run CPace over Ristretto255 (`std.crypto.ecc.Ristretto255.fromUniform` as the map), with the code as the password, then confirm with a MAC both ways.
-4. Under the CPace key they exchange names and a fresh 32 byte PSK, each side stores it in `daemon/keys/`.
+3. The daemons run CPace over Ristretto255 (`CPACE-RISTRETTO255-SHA512`, initiator-responder, the host initiates), with the code as the password, then confirm with a MAC both ways.
+4. The host sends a fresh 32 byte PSK under the CPace key, the device stores it and answers, then the host stores it.
 
 A wrong code closes the pairing window, so a code can be guessed once, not a million times. Checked against the CPace draft's Ristretto255 test vectors.
+
+A device's name is its hostname, letters, digits, `.`, `_` and `-` kept, anything else becomes `-`, at most 63 bytes, `device` if empty. `local` is refused.
+The daemon listens on `TACHYTOME_PORT`, else `47231`, while a pairing window is open or it has a key.
+
+| Step           | Bytes                                                                                                              |
+|----------------|--------------------------------------------------------------------------------------------------------------------|
+| host -> device | The version hello, then `u8` kind: `1` pair (`0` is a session, see Handshake).                                     |
+| device -> host | `u8`: `0` go on, `1` pairing isn't open, `2` another pairing runs. Anything but `0`, both close.                   |
+| host -> device | `sid` (16 random bytes), `Ya`, `ADa` (the host's name).                                                            |
+| device -> host | `Yb`, `ADb` (the device's name), `Tb`. The window is used up from here, whatever comes next.                       |
+| host -> device | `Ta`, then the PSK sealed with ChaCha20-Poly1305, key `SHA-512("tachytome psk" ++ ISK)[0..32]`, nonce 0, AD `sid`. |
+| device -> host | The empty string sealed with the same key, nonce 1, AD `sid`, once the key is stored.                              |
+
+CPace inputs: `CI` is `"tachytome pair"`, `sid`, `ADa` and `ADb` as above. Fields are `u16` LE length + bytes. Each side gives up after 10 s.
+A wrong tag closes the connection: the host reports `wrong_code`, the device closes the window.
+
+### Keys
+
+`daemon/keys/<name>.json`, `{"version": 1, "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed. Pairing again replaces it.
+
+### pairing.json
+
+`daemon/pairing.json`, rewritten on change, both for the device and the host side:
+`version`, `code` and `until` (unix seconds) while a window is open, else null, and `last`: the latest attempt either side, `{at, name, address, ok, error}` or null.
+
+| `error`       | Means                                     |
+|---------------|-------------------------------------------|
+| `unreachable` | Couldn't connect, or no answer in 10 s.   |
+| `version`     | The other side has another major version. |
+| `not_open`    | No pairing window open on the device.     |
+| `busy`        | The device is pairing with another host.  |
+| `wrong_code`  | The code or the tag didn't match.         |
+| `failed`      | Anything else, the reason is in the log.  |
+
+`tachytome pair` sends `pair_code` to the running daemon, starting a plain `tachytome` in the background if none runs, prints the code, and waits for `last` to say paired (exit 0) or the window to close (exit 1).
+`unpair` deletes the key here, and on the device once sessions exist (step 7).
 
 ### Liveness
 
