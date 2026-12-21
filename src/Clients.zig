@@ -25,16 +25,23 @@ pub fn deinit(c: *Clients, gpa: Allocator) void {
 }
 
 /// Remembers the ffmpeg program `pid` builds commands for, a second hello replaces the first.
+/// The newest hello is last in `hellos`.
 pub fn hello(c: *Clients, gpa: Allocator, pid: u32, ffmpeg: []const u8) Allocator.Error!void {
     const copy = try gpa.dupe(u8, ffmpeg);
     errdefer gpa.free(copy);
-    for (c.hellos.items) |*entry| {
+    try c.hellos.ensureUnusedCapacity(gpa, 1);
+    for (c.hellos.items, 0..) |entry, i| {
         if (entry.pid != pid) continue;
-        gpa.free(entry.ffmpeg);
-        entry.ffmpeg = copy;
-        return;
+        gpa.free(c.hellos.orderedRemove(i).ffmpeg);
+        break;
     }
-    try c.hellos.append(gpa, .{ .pid = pid, .ffmpeg = copy });
+    c.hellos.appendAssumeCapacity(.{ .pid = pid, .ffmpeg = copy });
+}
+
+/// The ffmpeg program of the client that said hello last.
+pub fn newestFfmpeg(c: *const Clients) ?[]const u8 {
+    if (c.hellos.items.len == 0) return null;
+    return c.hellos.items[c.hellos.items.len - 1].ffmpeg;
 }
 
 /// The ffmpeg program `pid` said hello with.
@@ -70,7 +77,7 @@ pub fn refresh(c: *Clients, gpa: Allocator, io: Io, dir: Io.Dir, now_ms: i64) !v
             i += 1;
             continue;
         }
-        gpa.free(c.hellos.swapRemove(i).ffmpeg);
+        gpa.free(c.hellos.orderedRemove(i).ffmpeg);
     }
 }
 
@@ -145,4 +152,37 @@ test "hello stores the ffmpeg program and a second hello replaces it" {
     try std.testing.expectEqualStrings("/usr/bin/ffmpeg", c.ffmpegOf(5).?);
     try std.testing.expectEqualStrings("other", c.ffmpegOf(6).?);
     try std.testing.expectEqual(@as(usize, 2), c.hellos.items.len);
+}
+
+test "the newest hello decides the program, also when an older client says hello again" {
+    const gpa = std.testing.allocator;
+    var c: Clients = .{};
+    defer c.deinit(gpa);
+    try std.testing.expectEqual(@as(?[]const u8, null), c.newestFfmpeg());
+    try c.hello(gpa, 5, "first");
+    try c.hello(gpa, 6, "second");
+    try std.testing.expectEqualStrings("second", c.newestFfmpeg().?);
+    try c.hello(gpa, 5, "again");
+    try std.testing.expectEqualStrings("again", c.newestFfmpeg().?);
+    try std.testing.expectEqualStrings("second", c.ffmpegOf(6).?);
+    try std.testing.expectEqual(@as(usize, 2), c.hellos.items.len);
+}
+
+test "the newest hello falls back to the one before when its client is gone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const now: i64 = 1_700_000_000_000;
+    try touch(tmp.dir, io, "100", now);
+    try touch(tmp.dir, io, "200", now);
+    var c: Clients = .{};
+    defer c.deinit(gpa);
+    try c.hello(gpa, 100, "older");
+    try c.hello(gpa, 200, "newer");
+    try c.refresh(gpa, io, tmp.dir, now);
+    try std.testing.expectEqualStrings("newer", c.newestFfmpeg().?);
+    try tmp.dir.deleteFile(io, "200");
+    try c.refresh(gpa, io, tmp.dir, now);
+    try std.testing.expectEqualStrings("older", c.newestFfmpeg().?);
 }

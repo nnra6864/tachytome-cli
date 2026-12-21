@@ -31,17 +31,21 @@ pub fn main(init: std.process.Init) !u8 {
 
 test {
     std.testing.refAllDecls(@import("atomic_file.zig"));
+    std.testing.refAllDecls(@import("Capabilities.zig"));
     std.testing.refAllDecls(@import("cli.zig"));
     std.testing.refAllDecls(@import("Clients.zig"));
     std.testing.refAllDecls(@import("constants.zig"));
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("Devices.zig"));
+    std.testing.refAllDecls(@import("ffmpeg_output.zig"));
     std.testing.refAllDecls(@import("fields.zig"));
     std.testing.refAllDecls(@import("Hub.zig"));
     std.testing.refAllDecls(@import("Idle.zig"));
     std.testing.refAllDecls(@import("inbox.zig"));
     std.testing.refAllDecls(@import("Job.zig"));
     std.testing.refAllDecls(@import("log.zig"));
+    std.testing.refAllDecls(@import("probe.zig"));
+    std.testing.refAllDecls(@import("Prober.zig"));
     std.testing.refAllDecls(@import("Queue.zig"));
     std.testing.refAllDecls(@import("request.zig"));
     std.testing.refAllDecls(@import("signals.zig"));

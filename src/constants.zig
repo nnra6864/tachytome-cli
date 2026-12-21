@@ -80,3 +80,18 @@ pub const idle_exit_ms: i64 = 60 * 1000;
 
 /// Default of the `grace` option of Tachytome, until a `devices` request says otherwise.
 pub const default_grace_s: u32 = 60;
+
+/// The ffmpeg program `local` uses until a client says which one it builds commands for.
+pub const default_ffmpeg = "ffmpeg";
+
+/// How often the mtime of the ffmpeg program is checked.
+pub const ffmpeg_recheck_ms: i64 = 30 * 1000;
+
+/// `-version`, `-encoders` and `-bsfs` are killed after this long.
+pub const probe_timeout_s: i64 = 30;
+
+/// The one frame test of a hardware encoder is killed after this long.
+pub const hardware_test_timeout_s: i64 = 10;
+
+/// Output of a probe command is not trusted past this size.
+pub const probe_output_max_bytes: usize = 1024 * 1024;

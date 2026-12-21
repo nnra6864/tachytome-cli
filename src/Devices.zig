@@ -1,7 +1,9 @@
 //! The device list from Tachytome's config, and `devices.json`, the file that shows it.
 
 const std = @import("std");
+const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
+const test_util = @import("test_util.zig");
 
 const Devices = @This();
 const Allocator = std.mem.Allocator;
@@ -36,11 +38,25 @@ pub const Config = struct {
 
 config: Config = .{},
 memory: ArenaAllocator.State = .init,
+local: Capabilities = .{},
 
 /// Frees the stored list.
 pub fn deinit(d: *Devices, gpa: Allocator) void {
     d.memory.promote(gpa).deinit();
+    d.local.deinit(gpa);
     d.* = undefined;
+}
+
+/// Stores what ffmpeg on this machine can do and takes over `caps`. Returns false when it is what is stored already.
+pub fn setLocal(d: *Devices, gpa: Allocator, caps: Capabilities) bool {
+    var next = caps;
+    if (d.local.eql(next)) {
+        next.deinit(gpa);
+        return false;
+    }
+    d.local.deinit(gpa);
+    d.local = next;
+    return true;
 }
 
 /// Stores a copy of `next`. Returns false when it is what is stored already.
@@ -61,7 +77,8 @@ pub fn set(d: *Devices, gpa: Allocator, next: Config) Allocator.Error!bool {
     return true;
 }
 
-/// The JSON of `devices.json`, caller frees. Nothing is paired or connected yet, so only `local` is `idle`.
+/// The JSON of `devices.json`, caller frees. Nothing is paired or connected yet, so only `local` is `idle`
+/// and has capabilities.
 pub fn render(d: *const Devices, gpa: Allocator) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
@@ -71,16 +88,17 @@ pub fn render(d: *const Devices, gpa: Allocator) ![]u8 {
     try jw.write(constants.devices_version);
     try jw.objectField("devices");
     try jw.beginArray();
-    for (d.config.list) |entry| try writeEntry(&jw, entry);
+    for (d.config.list) |entry| try writeEntry(&jw, entry, d.local);
     try jw.endArray();
     try jw.endObject();
     try aw.writer.writeByte('\n');
     return aw.toOwnedSlice();
 }
 
-fn writeEntry(jw: *Stringify, entry: Entry) !void {
+fn writeEntry(jw: *Stringify, entry: Entry, local: Capabilities) !void {
     const is_local = std.mem.eql(u8, entry.name, constants.local_device_name);
     const state: []const u8 = if (!entry.on) "off" else if (is_local) "idle" else "offline";
+    const caps: Capabilities = if (is_local) local else .{};
     try jw.beginObject();
     try jw.objectField("name");
     try jw.write(entry.name);
@@ -93,13 +111,11 @@ fn writeEntry(jw: *Stringify, entry: Entry) !void {
     try jw.objectField("job");
     try jw.write(null);
     try jw.objectField("ffmpeg");
-    try jw.write(null);
+    try jw.write(caps.ffmpeg);
     try jw.objectField("encoders");
-    try jw.beginArray();
-    try jw.endArray();
+    try jw.write(caps.encoders);
     try jw.objectField("features");
-    try jw.beginArray();
-    try jw.endArray();
+    try jw.write(caps.features);
     try jw.objectField("rtt_ms");
     try jw.write(null);
     try jw.objectField("last_seen");
@@ -155,4 +171,46 @@ test "set stores a copy, replaces the old list and reports whether it changed" {
     const off = [_]Entry{.{ .name = "phone", .address = "a", .on = false }};
     try std.testing.expect(try d.set(gpa, .{ .list = &off, .grace_s = 30, .on_unreachable = .stop }));
     try std.testing.expect(try d.set(gpa, .{ .list = &off, .grace_s = 31, .on_unreachable = .stop }));
+}
+
+fn localCaps(gpa: Allocator, encoders: []const u8) !Capabilities {
+    return Capabilities.build(gpa, .{
+        .version = "ffmpeg version 7.1.1 Copyright\n",
+        .encoders = encoders,
+        .bsfs = "Bitstream filters:\nsetts\n",
+    }, test_util.AllowHardware{});
+}
+
+const two_encoders = "Encoders:\n ------\n V....D libx264  x\n A....D aac  y\n";
+
+test "local shows its capabilities and the other devices stay empty" {
+    const gpa = std.testing.allocator;
+    var d: Devices = .{};
+    defer d.deinit(gpa);
+    const list = [_]Entry{
+        .{ .name = "local", .address = "", .on = true },
+        .{ .name = "phone", .address = "a", .on = true },
+    };
+    _ = try d.set(gpa, .{ .list = &list });
+    try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, two_encoders)));
+    const text = try d.render(gpa);
+    defer gpa.free(text);
+    const expected = "{\"version\":1,\"devices\":[" ++
+        "{\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"idle\",\"job\":null," ++
+        "\"ffmpeg\":\"7.1.1\",\"encoders\":[\"libx264\",\"aac\"],\"features\":[\"setts\"],\"rtt_ms\":null,\"last_seen\":null}," ++
+        "{\"name\":\"phone\",\"address\":\"a\",\"paired\":false,\"state\":\"offline\",\"job\":null," ++
+        "\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null}]}\n";
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "setLocal reports a change once and a failed probe empties it again" {
+    const gpa = std.testing.allocator;
+    var d: Devices = .{};
+    defer d.deinit(gpa);
+    try std.testing.expect(!d.setLocal(gpa, .{}));
+    try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, two_encoders)));
+    try std.testing.expect(!d.setLocal(gpa, try localCaps(gpa, two_encoders)));
+    try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, "Encoders:\n ------\n V....D libx264  x\n")));
+    try std.testing.expect(d.setLocal(gpa, .{}));
+    try std.testing.expectEqual(@as(?[]const u8, null), d.local.ffmpeg);
 }

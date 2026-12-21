@@ -28,9 +28,9 @@ Done when: `zig build test` passes, a second instance exits, `beat` moves, and i
 Done when: tests cover parsing every request type and bad input, every queue change, file name order, `queue.json` round trips without headers, claim release, idle exit and `stay`.
 
 ## 3. Capabilities
-- [ ] ffmpeg version, `-encoders` and `-bsfs`, hardware encoders self tested, see Capabilities.
-- [ ] `local` uses the program from `hello`, rerun when its mtime changes.
-- [ ] Shown in `devices.json`.
+- [x] ffmpeg version, `-encoders` and `-bsfs`, hardware encoders self tested, see Capabilities.
+- [x] `local` uses the program from `hello`, rerun when its mtime changes.
+- [x] Shown in `devices.json`.
 
 Done when: tests cover parsing `-version`, `-encoders` and `-bsfs` output from real ffmpeg 7, 8 and 9 samples.
 

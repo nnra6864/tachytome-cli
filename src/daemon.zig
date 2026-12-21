@@ -8,6 +8,7 @@ const constants = @import("constants.zig");
 const Hub = @import("Hub.zig");
 const inbox = @import("inbox.zig");
 const log = @import("log.zig");
+const Prober = @import("Prober.zig");
 const Queue = @import("Queue.zig");
 const signals = @import("signals.zig");
 const state_dir = @import("state_dir.zig");
@@ -52,7 +53,9 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     var hub = Hub.init(init.gpa, options.exit_when_idle);
     defer hub.deinit();
     loadQueue(io, dir, &hub);
-    mainLoop(io, init.gpa, .{ .daemon = dir, .in = in_dir, .clients = clients_dir }, &hub);
+    var prober = Prober.init(init.gpa, init.environ_map.get("PATH") orelse init.environ_map.get("Path"));
+    defer prober.deinit();
+    mainLoop(io, init.gpa, .{ .daemon = dir, .in = in_dir, .clients = clients_dir }, &hub, &prober);
     saveChanged(io, dir, &hub);
     status.remove(io, dir) catch |e| log.warn("could not remove {s}: {t}", .{ constants.status_name, e });
     log.info("stopped", .{});
@@ -74,7 +77,7 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
     return file;
 }
 
-fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
+fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, prober: *Prober) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
     var last_clients_ms: i64 = 0;
@@ -91,6 +94,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
             last_clients_ms = now_ms;
         }
         inbox.drain(io, dirs.in, gpa, hub);
+        prober.poll(io, now_ms, hub);
         saveChanged(io, dirs.daemon, hub);
         if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
             log.info("idle for {d} s, exiting", .{@divTrunc(constants.idle_exit_ms, 1000)});
