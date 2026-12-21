@@ -47,6 +47,7 @@ test {
     std.testing.refAllDecls(@import("job_file.zig"));
     std.testing.refAllDecls(@import("Local.zig"));
     std.testing.refAllDecls(@import("log.zig"));
+    std.testing.refAllDecls(@import("Noise.zig"));
     std.testing.refAllDecls(@import("os_process.zig"));
     std.testing.refAllDecls(@import("probe.zig"));
     std.testing.refAllDecls(@import("Prober.zig"));
