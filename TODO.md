@@ -45,9 +45,9 @@ Done when: tests cover parsing `-version`, `-encoders` and `-bsfs` output from r
 Done when: a test renders a generated clip with real ffmpeg (skipped without ffmpeg) through submit, pause, resume and done, cancel deletes `temp`, a killed daemon's job restarts on the next start.
 
 ## 5. Wire format and handshake
-- [ ] Version exchange, frames, ChaCha20-Poly1305 with counter nonces.
-- [ ] `Noise_NNpsk0_25519_ChaChaPoly_SHA256`.
-- [ ] A peer closing mid write can't kill the daemon with SIGPIPE.
+- [x] Version exchange, frames, ChaCha20-Poly1305 with counter nonces.
+- [x] `Noise_NNpsk0_25519_ChaChaPoly_SHA256`.
+- [x] A peer closing mid write can't kill the daemon with SIGPIPE.
 
 Done when: the handshake passes the Noise test vectors, frames round trip, a tampered or replayed frame closes the connection, a counter never repeats.
 

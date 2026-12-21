@@ -125,3 +125,12 @@ pub const orphan_check_ms: i64 = 50;
 
 /// How often a probe command checks whether the daemon is stopping.
 pub const probe_stop_check_ms: i64 = 100;
+
+/// Wire protocol version two daemons compare before anything is encrypted.
+pub const protocol_version: u16 = 1;
+
+/// Written first on every connection, followed by the version as `u16` LE.
+pub const wire_magic = "tachytome";
+
+/// Largest plaintext of one frame: a 1 MiB file chunk plus its small header.
+pub const frame_max_bytes: usize = 1024 * 1024 + 64;
