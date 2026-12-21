@@ -608,6 +608,63 @@ test "two devices with the same hostname pair side by side once the first is ren
     try std.testing.expectEqual(0, try h.countInLog("disconnected from device"));
 }
 
+test "a second device with a taken name waits until it's dropped, kept under another name or replaces the first" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+    const h = &pair.host;
+    const hostname = try peerName(h);
+    defer h.gpa.free(hostname);
+    const first = try expectOneKey(h);
+    defer h.gpa.free(first);
+    try h.listDevice(hostname, device_port);
+    try h.waitDevice("idle", true);
+    var second = try Harness.startOnPort(pair_command_port);
+    defer second.deinit();
+
+    try pairTaken(h, &second);
+    try h.send("pair_drop", "");
+    try second.waitNoKeys();
+    try h.waitPairing(.not_taken);
+    try expectSameKey(first, h, hostname);
+
+    try pairTaken(h, &second);
+    try h.send("pair_keep", "\"to\":\"phone-2\"");
+    try h.waitPairing(.paired);
+    try expectSameKey(first, h, hostname);
+    const kept = try expectOneKey(&second);
+    defer h.gpa.free(kept);
+    try expectSameKey(kept, h, "phone-2");
+
+    try pairTaken(h, &second);
+    const replace = try std.fmt.allocPrint(h.gpa, "\"to\":\"{s}\"", .{hostname});
+    defer h.gpa.free(replace);
+    try h.send("pair_keep", replace);
+    try h.waitPairing(.paired);
+    const new = try expectOneKey(&second);
+    defer h.gpa.free(new);
+    try expectSameKey(new, h, hostname);
+    try h.listDevice(hostname, pair_command_port);
+    try h.waitDevice("idle", true);
+}
+
+fn pairTaken(h: *Harness, device: *Harness) !void {
+    try device.send("pair_code", "");
+    const code = try device.pairingCode();
+    try h.pairWith(pair_command_port, &code);
+    try h.waitPairing(.taken);
+    try h.waitPairing(.{ .error_is = "name_taken" });
+    try device.waitPairing(.closed);
+}
+
+fn expectSameKey(psk: []const u8, h: *Harness, name: []const u8) !void {
+    const file = try std.fmt.allocPrint(h.gpa, "{s}.json", .{name});
+    defer h.gpa.free(file);
+    const stored = try h.keyPsk(file);
+    defer h.gpa.free(stored);
+    try std.testing.expectEqualStrings(psk, stored);
+}
+
 test "a device renames its host mid render, the host comes back and gets the output" {
     var lab = try Lab.init(60, false);
     defer lab.deinit();

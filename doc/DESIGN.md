@@ -93,6 +93,8 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `devices`                     | `list: [{name, address, on}]`, `grace`, `unreachable` | The device list from Tachytome's config, in order, `local` included.        |
 | `pair`                        | `address`, `code`                                     | Pairs with the device at `address`.                                         |
 | `pair_code`                   |                                                       | Opens pairing on this machine for 2 minutes, see Pairing.                   |
+| `pair_keep`                   | `to`                                                  | Stores the key of a device whose name was taken, see pairing.json.          |
+| `pair_drop`                   |                                                       | Gives that key up, the device is told to forget it.                         |
 | `unpair`                      | `name`                                                | Forgets the device's key on both ends if reachable.                         |
 | `rename`                      | `name`, `to`                                          | Calls a device, or a host paired with this one, `to`, see Keys.             |
 | `stay`                        |                                                       | Stop exiting when idle.                                                     |
@@ -243,7 +245,7 @@ Unknown types are ignored.
 1. The device opens pairing (`tachytome pair`, or Tachytome's device list sending `pair_code`), and shows a 6 digit code, valid for 2 minutes.
 2. On the host the user enters the device's address and the code.
 3. The daemons run CPace over Ristretto255 (`CPACE-RISTRETTO255-SHA512`, initiator-responder, the host initiates), with the code as the password, then confirm with a MAC both ways.
-4. The host sends a fresh 32 byte PSK under the CPace key, the device stores it and answers, then the host stores it.
+4. The host sends a fresh 32 byte PSK under the CPace key, the device stores it and answers, then the host stores it, unless that name has a key already, see pairing.json.
 
 A wrong code closes the pairing window, so a code can be guessed once, not a million times. Checked against the CPace draft's Ristretto255 test vectors.
 
@@ -264,7 +266,7 @@ A wrong tag closes the connection: the host reports `wrong_code`, the device clo
 
 ### Keys
 
-`daemon/keys/<name>.json`, `{"version": 1, "name": "<what the peer paired as>", "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed. Pairing again replaces it.
+`daemon/keys/<name>.json`, `{"version": 1, "name": "<what the peer paired as>", "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed.
 
 The name is only this machine's name for the peer, `rename` changes it here and the peer never learns. The key, the entry in `devices.json`, and the jobs on the device or pinned to it all take the new name.
 - An empty `to` resets it to the name the peer paired under, which the key file keeps.
@@ -275,7 +277,7 @@ The name is only this machine's name for the peer, `rename` changes it here and 
 ### pairing.json
 
 `daemon/pairing.json`, rewritten on change, both for the device and the host side:
-`version`, `code` and `until` (unix seconds) while a window is open, else null, and `last`: the latest attempt either side, `{at, name, address, ok, error}` or null.
+`version`, `code` and `until` (unix seconds) while a window is open, else null, `taken`: `{name, address}` of a device that waits for a name, or null, and `last`: the latest attempt either side, `{at, name, address, ok, error}` or null.
 
 | `error`       | Means                                     |
 |---------------|-------------------------------------------|
@@ -284,7 +286,16 @@ The name is only this machine's name for the peer, `rename` changes it here and 
 | `not_open`    | No pairing window open on the device.     |
 | `busy`        | The device is pairing with another host.  |
 | `wrong_code`  | The code or the tag didn't match.         |
+| `name_taken`  | Paired, but that name has another key.    |
 | `failed`      | Anything else, the reason is in the log.  |
+
+On the host, pairing never overwrites a key. When the device's name has one, the new key stays in memory, `taken` shows the device, and Tachytome asks:
+- Overwrite: `pair_keep` with `to` the same name.
+- Rename: `pair_keep` with another `to`, or `rename` the first device and then `pair_keep` with the same name. A `to` that has a key too is refused with `name_taken` in `last`, and the device still waits.
+- Cancel: `pair_drop`. Another `pair` does the same.
+
+Once stored, `last` is `ok` with the new name. A daemon that stops forgets a waiting key, the device then has to be paired again.
+On the device's side a host that pairs under a taken name still replaces its key.
 
 `tachytome pair` sends `pair_code` to the running daemon, starting a plain `tachytome` in the background if none runs, prints the code, and waits for `last` to say paired (exit 0) or the window to close (exit 1).
 `unpair` deletes the key here and tells the other side, whichever of the two is the host. A device in the list that isn't connected is dialed once for it, so Tachytome sends `unpair` before a `devices` without it.

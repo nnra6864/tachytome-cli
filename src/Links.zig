@@ -68,7 +68,7 @@ pub fn unpair(l: *Links, devices: *const Devices, name: []const u8) void {
     defer secureZero(u8, &psk);
     var connected = false;
     for (l.list.items) |link| {
-        if (!std.mem.eql(u8, link.name, name)) continue;
+        if (link.isLeaving() or !std.mem.eql(u8, link.name, name)) continue;
         link.leave();
         connected = true;
     }
@@ -76,6 +76,11 @@ pub fn unpair(l: *Links, devices: *const Devices, name: []const u8) void {
     for (devices.config.list) |entry| {
         if (std.mem.eql(u8, entry.name, name)) return l.start(entry, psk, true);
     }
+}
+
+/// Dials a device once to have it forget `psk`, a key that isn't stored here.
+pub fn disown(l: *Links, name: []const u8, address: []const u8, psk: [keys.psk_length]u8) void {
+    l.start(.{ .name = name, .address = address, .on = true }, psk, true);
 }
 
 /// The device `name` is called `to` now, its connection stays. Call it once the key is renamed.

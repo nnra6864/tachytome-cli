@@ -83,7 +83,18 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             break :blk false;
         },
         .pair => |pair| blk: {
-            if (hub.pairingFor(req)) |p| p.pair(pair.address, pair.code);
+            if (hub.pairingFor(req)) |p| {
+                hub.dropKept(p);
+                p.pair(pair.address, pair.code);
+            }
+            break :blk false;
+        },
+        .pair_keep => |to| blk: {
+            if (hub.pairingFor(req)) |p| p.keep(to);
+            break :blk false;
+        },
+        .pair_drop => blk: {
+            if (hub.pairingFor(req)) |p| hub.dropKept(p);
             break :blk false;
         },
         .pair_code => blk: {
@@ -99,6 +110,14 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .rename => |r| try hub.rename(r.name, r.to),
     };
     hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// Gives up a pairing whose name was taken, and tells the device.
+fn dropKept(hub: *Hub, p: *Pairing) void {
+    var kept = p.takeKept() orelse return;
+    defer kept.deinit();
+    log.info("not keeping device {s} at {s}", .{ kept.name(), kept.address() });
+    if (hub.links) |links| links.disown(kept.name(), kept.address(), kept.psk);
 }
 
 /// An empty `wanted` gives back the name it paired under. Returns true when the queue changed. A refused rename changes nothing anywhere.

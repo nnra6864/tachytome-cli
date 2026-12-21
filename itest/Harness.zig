@@ -27,6 +27,9 @@ pub const PairingWant = union(enum) {
     code,
     closed,
     paired,
+    /// Whether a device waits because its name is taken.
+    taken,
+    not_taken,
     error_is: []const u8,
 };
 
@@ -519,6 +522,8 @@ fn pairingMatches(value: std.json.Value, want: PairingWant) bool {
     const last = value.object.get("last") orelse .null;
     switch (want) {
         .code => return code == .string,
+        .taken => return (value.object.get("taken") orelse .null) == .object,
+        .not_taken => return (value.object.get("taken") orelse .null) == .null,
         .closed => return code == .null,
         .paired => {
             if (last != .object) return false;

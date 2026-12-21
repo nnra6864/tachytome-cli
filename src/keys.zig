@@ -63,13 +63,18 @@ pub fn openDir(io: Io, daemon_dir: Io.Dir) !Io.Dir {
 /// Writes the key of `name`, which is what the peer called itself, through a temp file and a rename, replacing
 /// an earlier one.
 pub fn save(io: Io, keys_dir: Io.Dir, name: []const u8, psk: [psk_length]u8) !void {
+    return saveAs(io, keys_dir, name, name, psk);
+}
+
+/// Like `save` for a peer that called itself `own_name` and is called `name` here.
+pub fn saveAs(io: Io, keys_dir: Io.Dir, name: []const u8, own_name: []const u8, psk: [psk_length]u8) !void {
     var file_name_buf: [file_name_max]u8 = undefined;
     const file_name = try fileName(&file_name_buf, name);
     var hex = std.fmt.bytesToHex(psk, .lower);
     defer secureZero(u8, &hex);
     var buf: [file_buffer_size]u8 = undefined;
     defer secureZero(u8, &buf);
-    const json = std.fmt.bufPrint(&buf, "{{\"version\":{d},\"name\":\"{s}\",\"psk\":\"{s}\"}}\n", .{ constants.key_version, name, hex }) catch unreachable;
+    const json = std.fmt.bufPrint(&buf, "{{\"version\":{d},\"name\":\"{s}\",\"psk\":\"{s}\"}}\n", .{ constants.key_version, own_name, hex }) catch unreachable;
     try atomic_file.writeWithPermissions(io, keys_dir, file_name, json, private_file);
 }
 

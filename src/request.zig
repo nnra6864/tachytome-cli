@@ -30,6 +30,8 @@ pub const Type = enum {
     devices,
     pair,
     pair_code,
+    pair_keep,
+    pair_drop,
     unpair,
     rename,
     stay,
@@ -85,6 +87,9 @@ pub const Body = union(Type) {
     devices: Devices.Config,
     pair: Pair,
     pair_code,
+    /// The name to store the key under.
+    pair_keep: []const u8,
+    pair_drop,
     unpair: []const u8,
     rename: Rename,
     stay,
@@ -160,6 +165,8 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .code = try fields.string(obj, "code", diag),
         } },
         .pair_code => .pair_code,
+        .pair_keep => .{ .pair_keep = try fields.string(obj, "to", diag) },
+        .pair_drop => .pair_drop,
         .unpair => .{ .unpair = try fields.string(obj, "name", diag) },
         .rename => .{ .rename = .{
             .name = try fields.string(obj, "name", diag),
@@ -254,7 +261,7 @@ test "move carries an id and an index" {
 }
 
 test "requests with no fields" {
-    const names = [_]Type{ .queue_pause, .queue_resume, .pair_code, .stay };
+    const names = [_]Type{ .queue_pause, .queue_resume, .pair_code, .pair_drop, .stay };
     inline for (names) |kind| {
         var req = try expectParsed("{\"type\":\"" ++ @tagName(kind) ++ "\",\"version\":1,\"client\":3}");
         defer req.deinit();
@@ -285,6 +292,12 @@ test "pair and unpair" {
     var unpair = try expectParsed("{\"type\":\"unpair\",\"version\":1,\"client\":3,\"name\":\"phone\"}");
     defer unpair.deinit();
     try std.testing.expectEqualStrings("phone", unpair.body.unpair);
+}
+
+test "pair_keep carries the name" {
+    var req = try expectParsed("{\"type\":\"pair_keep\",\"version\":1,\"client\":3,\"to\":\"phone\"}");
+    defer req.deinit();
+    try std.testing.expectEqualStrings("phone", req.body.pair_keep);
 }
 
 test "rename carries the old and the new name" {

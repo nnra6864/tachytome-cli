@@ -79,7 +79,7 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 
 ## Later, not urgent
 - [x] `rename` request: a device's key and entry take a new name, e.g. two Termux phones both called `localhost`.
-- [ ] Pairing a name that already has a key never overwrites it: the host keeps the new key in memory, `pairing.json` says so, and Tachytome asks to overwrite, rename or cancel.
+- [x] Pairing a name that already has a key never overwrites it: the host keeps the new key in memory, `pairing.json` says so, and Tachytome asks to overwrite, rename or cancel.
 - [?] The same on the device's side, which may be headless with no one to ask.
 
 ## Loose ends

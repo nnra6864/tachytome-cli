@@ -1,6 +1,6 @@
 //! The host's side of pairing: pairs with one device at a time on its own task, connecting and the exchange
-//! each with their own time limit, and stores the key once the device acked it. `poll` from the main loop
-//! takes the outcome. Must not move while a pairing runs.
+//! each with their own time limit, and stores the key once the device acked it, unless its name has another one. `poll`
+//! from the main loop takes the outcome. Must not move while a pairing runs.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -35,6 +35,8 @@ own_name: []const u8 = "",
 address_buffer: [constants.address_max_bytes]u8 = undefined,
 address_length: usize = 0,
 code: [Window.code_length]u8 = @splat(0),
+/// The new key when the outcome is `name_taken`, whoever polls that takes it with `takeKept`.
+kept: ?[keys.psk_length]u8 = null,
 result: Result = .{ .outcome = .{ .error_kind = null }, .reason = null },
 
 /// Starts pairing with the device at `device_address` (`host`, `host:port` or `[ipv6]:port`) under `own_name`,
@@ -74,11 +76,24 @@ pub fn poll(p: *Pairer, io: Io) ?Result {
     return p.result;
 }
 
+/// The key that wasn't stored because its name has one, null if there is none. The caller zeroes it.
+pub fn takeKept(p: *Pairer) ?[keys.psk_length]u8 {
+    const psk = p.kept;
+    p.zeroKept();
+    return psk;
+}
+
 /// Cancels a running pairing, which ends it at once, and zeroes the code.
 pub fn deinit(p: *Pairer, io: Io) void {
     if (p.task) |*task| task.cancel(io);
     secureZero(u8, &p.code);
+    p.zeroKept();
     p.* = undefined;
+}
+
+fn zeroKept(p: *Pairer) void {
+    if (p.kept) |*psk| secureZero(u8, psk);
+    p.kept = null;
 }
 
 fn work(p: *Pairer, io: Io) void {
@@ -96,6 +111,7 @@ fn pairWith(p: *Pairer, io: Io) Result {
     defer stream.?.close(io);
     var peer: Window.Outcome = undefined;
     deadline.run(io, .fromSeconds(constants.pair_timeout_s), exchange, .{ p, io, stream.?, &peer }) catch |e| {
+        p.zeroKept();
         return failure(errorKind(e), e);
     };
     return .{ .outcome = peer, .reason = null };
@@ -108,8 +124,23 @@ fn exchange(p: *Pairer, io: Io, stream: Io.net.Stream, peer: *Window.Outcome) !v
     var stream_writer = stream.writer(io, &buffers[1]);
     var paired = try pairing.dial(io, &stream_reader.interface, &stream_writer.interface, &p.code, p.own_name);
     defer paired.deinit();
-    try keys.save(io, p.keys_dir, paired.name(), paired.psk);
     peer.* = .ok(paired.name());
+    if (try hasKey(io, p.keys_dir, paired.name())) {
+        p.kept = paired.psk;
+        peer.error_kind = .name_taken;
+        return;
+    }
+    try keys.save(io, p.keys_dir, paired.name(), paired.psk);
+}
+
+/// A key file that can't be used doesn't count.
+fn hasKey(io: Io, keys_dir: Io.Dir, name: []const u8) !bool {
+    var psk = (keys.load(io, keys_dir, name) catch |e| switch (e) {
+        error.BadKey => return false,
+        else => return e,
+    }) orelse return false;
+    secureZero(u8, &psk);
+    return true;
 }
 
 fn failure(kind: pairing_file.Error, reason: anyerror) Result {
