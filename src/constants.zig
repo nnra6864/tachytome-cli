@@ -27,6 +27,21 @@ pub const lock_name = "lock";
 /// Status file read by Tachytome.
 pub const status_name = "daemon.json";
 
+/// Pairing file read by Tachytome.
+pub const pairing_name = "pairing.json";
+
+/// Folder of the paired devices' key files inside the daemon folder.
+pub const keys_dir_name = "keys";
+
+/// Extension of a key file, `<name>.json`.
+pub const key_extension = ".json";
+
+/// Version of the key file format.
+pub const key_version: u32 = 1;
+
+/// Version of the pairing file format.
+pub const pairing_version: u32 = 1;
+
 /// Log file, rotated to `log_old_name`.
 pub const log_name = "daemon.log";
 

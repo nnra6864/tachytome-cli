@@ -9,7 +9,12 @@ const writer_buffer_size = 4096;
 /// Writes `data` to `name` in `dir` through a temp file and a rename, replacing what is there.
 /// The temp name is hex without an extension, so readers that filter by extension skip it.
 pub fn write(io: Io, dir: Io.Dir, name: []const u8, data: []const u8) !void {
-    var atomic = try dir.createFileAtomic(io, name, .{ .replace = true });
+    return writeWithPermissions(io, dir, name, data, .default_file);
+}
+
+/// Same as `write`, the new file gets `permissions` (a mode on POSIX), the replaced one is gone.
+pub fn writeWithPermissions(io: Io, dir: Io.Dir, name: []const u8, data: []const u8, permissions: Io.File.Permissions) !void {
+    var atomic = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = permissions });
     defer atomic.deinit(io);
     var writer_buf: [writer_buffer_size]u8 = undefined;
     var file_writer = atomic.file.writer(io, &writer_buf);

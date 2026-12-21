@@ -1,0 +1,223 @@
+//! `daemon/keys/<name>.json`, one pre-shared key per paired device (see "Keys" in doc/DESIGN.md).
+
+const std = @import("std");
+const atomic_file = @import("atomic_file.zig");
+const constants = @import("constants.zig");
+const pairing = @import("pairing.zig");
+
+const Io = std.Io;
+
+const secureZero = std.crypto.secureZero;
+
+/// Length of a stored key.
+pub const psk_length = pairing.psk_length;
+
+/// `BadName` is a name that could leave the folder, `BadKey` a file that is not a version 1 key file.
+pub const Error = error{ BadName, BadKey };
+
+const hex_length = psk_length * 2;
+const file_name_max = constants.name_max_bytes + constants.key_extension.len;
+const file_buffer_size = 256;
+const parse_buffer_size = 512;
+
+const private_file: Io.File.Permissions = if (@hasDecl(Io.File.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+const private_dir: Io.File.Permissions = if (@hasDecl(Io.File.Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+
+const KeyFile = struct {
+    version: u32,
+    psk: []const u8,
+};
+
+/// Creates the keys folder in `daemon_dir` if missing (mode 0700 on POSIX) and opens it for listing.
+pub fn openDir(io: Io, daemon_dir: Io.Dir) !Io.Dir {
+    return daemon_dir.createDirPathOpen(io, constants.keys_dir_name, .{
+        .open_options = .{ .iterate = true },
+        .permissions = private_dir,
+    });
+}
+
+/// Writes the key of `name` through a temp file and a rename, replacing an earlier one.
+pub fn save(io: Io, keys_dir: Io.Dir, name: []const u8, psk: [psk_length]u8) !void {
+    var file_name_buf: [file_name_max]u8 = undefined;
+    const file_name = try fileName(&file_name_buf, name);
+    var hex = std.fmt.bytesToHex(psk, .lower);
+    defer secureZero(u8, &hex);
+    var buf: [file_buffer_size]u8 = undefined;
+    defer secureZero(u8, &buf);
+    const json = std.fmt.bufPrint(&buf, "{{\"version\":{d},\"psk\":\"{s}\"}}\n", .{ constants.key_version, hex }) catch unreachable;
+    try atomic_file.writeWithPermissions(io, keys_dir, file_name, json, private_file);
+}
+
+/// Reads the key of `name`, null if there is none. A file that is not a valid key is `error.BadKey`.
+pub fn load(io: Io, keys_dir: Io.Dir, name: []const u8) !?[psk_length]u8 {
+    var file_name_buf: [file_name_max]u8 = undefined;
+    const file_name = try fileName(&file_name_buf, name);
+    var buf: [file_buffer_size]u8 = undefined;
+    defer secureZero(u8, &buf);
+    const content = keys_dir.readFile(io, file_name, &buf) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    return try parse(content);
+}
+
+/// Deletes the key of `name`, true if there was one.
+pub fn remove(io: Io, keys_dir: Io.Dir, name: []const u8) !bool {
+    var file_name_buf: [file_name_max]u8 = undefined;
+    const file_name = try fileName(&file_name_buf, name);
+    keys_dir.deleteFile(io, file_name) catch |e| switch (e) {
+        error.FileNotFound => return false,
+        else => return e,
+    };
+    return true;
+}
+
+/// True if at least one key file exists, the listener runs while one does.
+pub fn any(io: Io, keys_dir: Io.Dir) !bool {
+    var it = keys_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.endsWith(u8, entry.name, constants.key_extension)) return true;
+    }
+    return false;
+}
+
+fn fileName(buf: *[file_name_max]u8, name: []const u8) Error![]const u8 {
+    if (!pairing.validName(name)) return error.BadName;
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ name, constants.key_extension }) catch unreachable;
+}
+
+fn parse(content: []const u8) !?[psk_length]u8 {
+    var parse_buf: [parse_buffer_size]u8 = undefined;
+    defer secureZero(u8, &parse_buf);
+    var fba = std.heap.FixedBufferAllocator.init(&parse_buf);
+    const key = std.json.parseFromSliceLeaky(KeyFile, fba.allocator(), content, .{}) catch return error.BadKey;
+    if (key.version != constants.key_version or key.psk.len != hex_length) return error.BadKey;
+    var psk: [psk_length]u8 = undefined;
+    _ = std.fmt.hexToBytes(&psk, key.psk) catch {
+        secureZero(u8, &psk);
+        return error.BadKey;
+    };
+    return psk;
+}
+
+const test_psk: [psk_length]u8 = blk: {
+    var bytes: [psk_length]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @intCast(i * 7 + 1);
+    break :blk bytes;
+};
+
+fn testDir(tmp: *std.testing.TmpDir) !Io.Dir {
+    return openDir(std.testing.io, tmp.dir);
+}
+
+test "save then load gives the key back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    try save(io, dir, "phone", test_psk);
+    try std.testing.expectEqualSlices(u8, &test_psk, &(try load(io, dir, "phone")).?);
+    var buf: [file_buffer_size]u8 = undefined;
+    const content = try dir.readFile(io, "phone.json", &buf);
+    try std.testing.expectEqualStrings("{\"version\":1,\"psk\":\"01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da\"}\n", content);
+}
+
+test "save replaces the earlier key" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    const other: [psk_length]u8 = @splat(9);
+    try save(io, dir, "phone", test_psk);
+    try save(io, dir, "phone", other);
+    try std.testing.expectEqualSlices(u8, &other, &(try load(io, dir, "phone")).?);
+}
+
+test "load of a missing key is null" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    try std.testing.expectEqual(@as(?[psk_length]u8, null), try load(io, dir, "phone"));
+}
+
+test "a name that could leave the folder is refused" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    const bad = [_][]const u8{ "", "../x", "a/b", "a\\b", "local", "a b" };
+    for (bad) |name| {
+        try std.testing.expectError(error.BadName, save(io, dir, name, test_psk));
+        try std.testing.expectError(error.BadName, load(io, dir, name));
+        try std.testing.expectError(error.BadName, remove(io, dir, name));
+    }
+}
+
+test "remove says whether the key existed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    try save(io, dir, "phone", test_psk);
+    try std.testing.expect(try remove(io, dir, "phone"));
+    try std.testing.expect(!try remove(io, dir, "phone"));
+    try std.testing.expectEqual(@as(?[psk_length]u8, null), try load(io, dir, "phone"));
+}
+
+test "any is true only while a key file exists" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    try std.testing.expect(!try any(io, dir));
+    try dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "x" });
+    try std.testing.expect(!try any(io, dir));
+    try save(io, dir, "phone", test_psk);
+    try std.testing.expect(try any(io, dir));
+    _ = try remove(io, dir, "phone");
+    try std.testing.expect(!try any(io, dir));
+}
+
+test "a tampered key file is an error, not null" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    const good_hex = "01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da";
+    const bad = [_][]const u8{
+        "{\"version\":2,\"psk\":\"" ++ good_hex ++ "\"}\n",
+        "{\"version\":1,\"psk\":\"" ++ good_hex[2..] ++ "\"}\n",
+        "{\"version\":1,\"psk\":\"zz" ++ good_hex[2..] ++ "\"}\n",
+        "{\"version\":1}\n",
+        "not json",
+        "",
+    };
+    for (bad) |content| {
+        try dir.writeFile(io, .{ .sub_path = "phone.json", .data = content });
+        try std.testing.expectError(error.BadKey, load(io, dir, "phone"));
+    }
+}
+
+test "the key file is 0600 and the folder 0700 on POSIX" {
+    if (!@hasDecl(Io.File.Permissions, "toMode")) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    try save(io, dir, "phone", test_psk);
+    try save(io, dir, "phone", test_psk);
+    const file_stat = try dir.statFile(io, "phone.json", .{});
+    try std.testing.expectEqual(@as(u32, 0o600), file_stat.permissions.toMode() & 0o777);
+    const dir_stat = try tmp.dir.statFile(io, constants.keys_dir_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o700), dir_stat.permissions.toMode() & 0o777);
+}

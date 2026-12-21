@@ -47,11 +47,14 @@ test {
     std.testing.refAllDecls(@import("inbox.zig"));
     std.testing.refAllDecls(@import("Job.zig"));
     std.testing.refAllDecls(@import("job_file.zig"));
+    std.testing.refAllDecls(@import("keys.zig"));
     std.testing.refAllDecls(@import("Local.zig"));
     std.testing.refAllDecls(@import("log.zig"));
     std.testing.refAllDecls(@import("Noise.zig"));
     std.testing.refAllDecls(@import("os_process.zig"));
+    std.testing.refAllDecls(@import("own_name.zig"));
     std.testing.refAllDecls(@import("pairing.zig"));
+    std.testing.refAllDecls(@import("pairing_file.zig"));
     std.testing.refAllDecls(@import("probe.zig"));
     std.testing.refAllDecls(@import("Prober.zig"));
     std.testing.refAllDecls(@import("Progress.zig"));
