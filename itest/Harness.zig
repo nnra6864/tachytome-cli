@@ -22,6 +22,16 @@ pub const Want = union(enum) {
     gone,
 };
 
+/// What a `pairing.json` must show for `waitPairing` to return.
+pub const PairingWant = union(enum) {
+    code,
+    closed,
+    paired,
+    error_is: []const u8,
+};
+
+const Kind = enum { daemon, daemon_hello, pair_command };
+
 gpa: std.mem.Allocator,
 io: std.Io,
 tmp: std.testing.TmpDir,
@@ -29,11 +39,27 @@ root: []u8,
 daemon_dir: []u8,
 child: std.process.Child,
 client: u32,
+port: ?u16 = null,
+kind: Kind = .daemon_hello,
 sequence: u32 = 0,
 stopped: bool = false,
 
 /// Starts `tachytome --exit-when-idle` with a fresh state dir, touches this process's client file and says hello.
 pub fn start() !Harness {
+    return begin(null, .daemon_hello);
+}
+
+/// Like `start`, listening on `port` instead of 47231, without the hello.
+pub fn startOnPort(port: u16) !Harness {
+    return begin(port, .daemon);
+}
+
+/// Runs `tachytome pair` (listening on `port`) in a fresh state dir with no daemon, its output goes to `pair.out`.
+pub fn startPairCommand(port: u16) !Harness {
+    return begin(port, .pair_command);
+}
+
+fn begin(port: ?u16, kind: Kind) !Harness {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -49,27 +75,43 @@ pub fn start() !Harness {
 
     const client: u32 = @intCast(std.os.linux.getpid());
     const std_dir = std.Io.Dir.cwd();
-    const in_dir = try std.fmt.allocPrint(gpa, "{s}/in", .{daemon_dir});
-    defer gpa.free(in_dir);
-    try std_dir.createDirPath(io, in_dir);
-    const clients_dir = try std.fmt.allocPrint(gpa, "{s}/clients", .{daemon_dir});
-    defer gpa.free(clients_dir);
-    try std_dir.createDirPath(io, clients_dir);
+    if (kind != .pair_command) {
+        const in_dir = try std.fmt.allocPrint(gpa, "{s}/in", .{daemon_dir});
+        defer gpa.free(in_dir);
+        try std_dir.createDirPath(io, in_dir);
+        const clients_dir = try std.fmt.allocPrint(gpa, "{s}/clients", .{daemon_dir});
+        defer gpa.free(clients_dir);
+        try std_dir.createDirPath(io, clients_dir);
+    }
 
-    const child = try spawnDaemon(gpa, io, state_home);
-
-    var h: Harness = .{ .gpa = gpa, .io = io, .tmp = tmp, .root = root, .daemon_dir = daemon_dir, .child = child, .client = client };
+    var h: Harness = .{ .gpa = gpa, .io = io, .tmp = tmp, .root = root, .daemon_dir = daemon_dir, .child = undefined, .client = client, .port = port, .kind = kind };
+    h.child = try h.spawnDaemon(state_home);
     errdefer h.kill();
-    try h.touchClient();
-    try h.send("hello", "\"ffmpeg\":\"ffmpeg\"");
+    if (kind != .pair_command) try h.touchClient();
+    if (kind == .daemon_hello) try h.send("hello", "\"ffmpeg\":\"ffmpeg\"");
     return h;
 }
 
-fn spawnDaemon(gpa: std.mem.Allocator, io: std.Io, state_home: []const u8) !std.process.Child {
-    var env = try std.testing.environ.createMap(gpa);
+fn spawnDaemon(h: *Harness, state_home: []const u8) !std.process.Child {
+    var env = try std.testing.environ.createMap(h.gpa);
     defer env.deinit();
     try env.put("XDG_STATE_HOME", state_home);
-    return std.process.spawn(io, .{
+    var port_buf: [8]u8 = undefined;
+    if (h.port) |port| try env.put("TACHYTOME_PORT", try std.fmt.bufPrint(&port_buf, "{d}", .{port}));
+    if (h.kind == .pair_command) {
+        const out_path = try h.path("pair.out");
+        defer h.gpa.free(out_path);
+        const out = try std.Io.Dir.cwd().createFile(h.io, out_path, .{});
+        defer out.close(h.io);
+        return std.process.spawn(h.io, .{
+            .argv = &.{ build_options.daemon_path, "pair" },
+            .environ_map = &env,
+            .stdin = .ignore,
+            .stdout = .{ .file = out },
+            .stderr = .ignore,
+        });
+    }
+    return std.process.spawn(h.io, .{
         .argv = &.{ build_options.daemon_path, "--exit-when-idle" },
         .environ_map = &env,
         .stdin = .ignore,
@@ -83,9 +125,9 @@ pub fn restart(h: *Harness) !void {
     h.kill();
     const state_home = try std.fmt.allocPrint(h.gpa, "{s}/state", .{h.root});
     defer h.gpa.free(state_home);
-    h.child = try spawnDaemon(h.gpa, h.io, state_home);
+    h.child = try h.spawnDaemon(state_home);
     h.stopped = false;
-    try h.send("hello", "\"ffmpeg\":\"ffmpeg\"");
+    if (h.kind == .daemon_hello) try h.send("hello", "\"ffmpeg\":\"ffmpeg\"");
 }
 
 /// Sleeps `ms` milliseconds.
@@ -147,6 +189,7 @@ pub fn countJobs(h: *Harness, id: []const u8) !usize {
 /// Kills a daemon that is still running, then frees everything.
 pub fn deinit(h: *Harness) void {
     h.kill();
+    if (h.kind == .pair_command) h.stopBackground();
     h.gpa.free(h.daemon_dir);
     h.gpa.free(h.root);
     h.tmp.cleanup();
@@ -375,4 +418,159 @@ pub fn stop(h: *Harness) !void {
         }
         try h.io.sleep(.fromMilliseconds(poll_ms), .awake);
     }
+}
+
+fn pairingText(h: *Harness) !?[]u8 {
+    return h.readDaemonFile("pairing.json") catch |e| switch (e) {
+        error.FileNotFound => null,
+        else => return e,
+    };
+}
+
+fn pairingMatches(value: std.json.Value, want: PairingWant) bool {
+    if (value != .object) return false;
+    const code = value.object.get("code") orelse return false;
+    const last = value.object.get("last") orelse .null;
+    switch (want) {
+        .code => return code == .string,
+        .closed => return code == .null,
+        .paired => {
+            if (last != .object) return false;
+            const ok = last.object.get("ok") orelse return false;
+            return ok == .bool and ok.bool;
+        },
+        .error_is => |name| {
+            if (last != .object) return false;
+            return std.mem.eql(u8, stringField(last, "error") orelse "", name);
+        },
+    }
+}
+
+/// Polls `pairing.json` until it matches `want`, fails after 30 s.
+pub fn waitPairing(h: *Harness, want: PairingWant) !void {
+    const started = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    while (true) {
+        const text = try h.pairingText();
+        defer if (text) |t| h.gpa.free(t);
+        if (text) |t| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, t, .{});
+            defer parsed.deinit();
+            if (pairingMatches(parsed.value, want)) return;
+        }
+        if (std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - started > timeout_ms) {
+            std.debug.print("timeout waiting for pairing {any}\npairing.json: {s}\n", .{ want, text orelse "(missing)" });
+            h.dumpLog();
+            return error.Timeout;
+        }
+        try h.sleep(poll_ms);
+    }
+}
+
+/// Waits for an open window and returns its code.
+pub fn pairingCode(h: *Harness) ![6]u8 {
+    try h.waitPairing(.code);
+    const text = (try h.pairingText()) orelse return error.NoWindow;
+    defer h.gpa.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    defer parsed.deinit();
+    const code = stringField(parsed.value, "code") orelse return error.NoWindow;
+    if (code.len != 6) return error.NoWindow;
+    return code[0..6].*;
+}
+
+/// Sends `pair` to the device listening on `device_port` of this machine.
+pub fn pairWith(h: *Harness, device_port: u16, code: []const u8) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"address\":\"127.0.0.1:{d}\",\"code\":\"{s}\"", .{ device_port, code });
+    defer h.gpa.free(fields);
+    try h.send("pair", fields);
+}
+
+/// The names of the files in `keys/`, the caller frees the list and each name.
+pub fn keyNames(h: *Harness) !std.ArrayList([]u8) {
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer freeNames(h.gpa, &names);
+    const sub = try std.fmt.allocPrint(h.gpa, "{s}/keys", .{h.daemon_dir});
+    defer h.gpa.free(sub);
+    var dir = std.Io.Dir.cwd().openDir(h.io, sub, .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound => return names,
+        else => return e,
+    };
+    defer dir.close(h.io);
+    var it = dir.iterate();
+    while (try it.next(h.io)) |entry| {
+        if (entry.kind != .file) continue;
+        try names.append(h.gpa, try h.gpa.dupe(u8, entry.name));
+    }
+    return names;
+}
+
+/// Frees what `keyNames` returned.
+pub fn freeNames(gpa: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
+    for (names.items) |name| gpa.free(name);
+    names.deinit(gpa);
+}
+
+/// The psk (64 hex characters) in key file `name`, the caller frees it.
+pub fn keyPsk(h: *Harness, name: []const u8) ![]u8 {
+    const sub = try std.fmt.allocPrint(h.gpa, "keys/{s}", .{name});
+    defer h.gpa.free(sub);
+    const text = try h.readDaemonFile(sub);
+    defer h.gpa.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    defer parsed.deinit();
+    const psk = stringField(parsed.value, "psk") orelse return error.BadKey;
+    if (psk.len != 64) return error.BadKey;
+    return h.gpa.dupe(u8, psk);
+}
+
+/// True if a TCP connection to `port` on loopback succeeds.
+pub fn canConnect(h: *Harness, port: u16) bool {
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    const stream = address.connect(h.io, .{ .mode = .stream }) catch return false;
+    stream.close(h.io);
+    return true;
+}
+
+/// Waits up to 5 s for `port` to accept connections.
+pub fn waitPortOpen(h: *Harness, port: u16) !void {
+    var waited: i64 = 0;
+    while (!h.canConnect(port)) : (waited += poll_ms) {
+        if (waited > 5000) return error.PortClosed;
+        try h.sleep(poll_ms);
+    }
+}
+
+/// Waits for `tachytome pair` to exit and returns its exit code, fails after 30 s.
+pub fn waitExit(h: *Harness) !u8 {
+    const started = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    while (true) {
+        var status: i32 = 0;
+        const done = std.os.linux.waitpid(h.pid(), &status, std.os.linux.W.NOHANG);
+        if (done != 0) {
+            h.stopped = true;
+            return std.os.linux.W.EXITSTATUS(@bitCast(status));
+        }
+        if (std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - started > timeout_ms) return error.Timeout;
+        try h.sleep(poll_ms);
+    }
+}
+
+/// What `tachytome pair` printed, the caller frees it.
+pub fn pairOutput(h: *Harness) ![]u8 {
+    const full = try h.path("pair.out");
+    defer h.gpa.free(full);
+    return std.Io.Dir.cwd().readFileAlloc(h.io, full, h.gpa, .limited(64 * 1024));
+}
+
+/// Stops the daemon `tachytome pair` started in the background, found through `daemon.json`.
+pub fn stopBackground(h: *Harness) void {
+    const text = h.readDaemonFile("daemon.json") catch return;
+    defer h.gpa.free(text);
+    var parsed = std.json.parseFromSlice(std.json.Value, h.gpa, text, .{}) catch return;
+    defer parsed.deinit();
+    const value = parsed.value.object.get("pid") orelse return;
+    if (value != .integer) return;
+    const background: std.posix.pid_t = @intCast(value.integer);
+    std.posix.kill(background, .TERM) catch return;
+    h.waitDead(value.integer) catch std.posix.kill(background, .KILL) catch {};
 }

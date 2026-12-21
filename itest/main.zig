@@ -236,3 +236,124 @@ test "a daemon killed mid render comes back, kills the old ffmpeg and finishes t
     try std.testing.expectEqual(1, try h.countJobs("k1"));
     try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
 }
+
+const device_port: u16 = 47341;
+const host_port: u16 = 47342;
+const pair_command_port: u16 = 47343;
+
+fn pairedPair() !struct { host: Harness, device: Harness } {
+    var device = try Harness.startOnPort(device_port);
+    errdefer device.deinit();
+    var host = try Harness.startOnPort(host_port);
+    errdefer host.deinit();
+    try device.send("pair_code", "");
+    const code = try device.pairingCode();
+    try host.pairWith(device_port, &code);
+    try host.waitPairing(.paired);
+    try device.waitPairing(.paired);
+    return .{ .host = host, .device = device };
+}
+
+fn expectOneKey(h: *Harness) ![]u8 {
+    var names = try h.keyNames();
+    defer Harness.freeNames(h.gpa, &names);
+    try std.testing.expectEqual(1, names.items.len);
+    return h.keyPsk(names.items[0]);
+}
+
+test "two daemons pair over loopback and share one key" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+    const host_psk = try expectOneKey(&pair.host);
+    defer pair.host.gpa.free(host_psk);
+    const device_psk = try expectOneKey(&pair.device);
+    defer pair.device.gpa.free(device_psk);
+    try std.testing.expectEqualStrings(host_psk, device_psk);
+
+    var host_names = try pair.host.keyNames();
+    defer Harness.freeNames(pair.host.gpa, &host_names);
+    var device_names = try pair.device.keyNames();
+    defer Harness.freeNames(pair.device.gpa, &device_names);
+    try std.testing.expectEqualStrings(host_names.items[0], device_names.items[0]);
+    try pair.device.waitPairing(.closed);
+}
+
+test "a wrong code closes the window, and a device with a key then says not_open" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+
+    try pair.device.send("pair_code", "");
+    var code = try pair.device.pairingCode();
+    var wrong = code;
+    wrong[5] = '0' + (wrong[5] - '0' + 1) % 10;
+    try pair.host.pairWith(device_port, &wrong);
+    try pair.host.waitPairing(.{ .error_is = "wrong_code" });
+    try pair.device.waitPairing(.closed);
+
+    try pair.host.pairWith(device_port, &code);
+    try pair.host.waitPairing(.{ .error_is = "not_open" });
+}
+
+test "a wrong code on a device with no key closes the window and the port" {
+    var device = try Harness.startOnPort(device_port);
+    defer device.deinit();
+    var host = try Harness.startOnPort(host_port);
+    defer host.deinit();
+
+    try device.send("pair_code", "");
+    const code = try device.pairingCode();
+    var wrong = code;
+    wrong[5] = '0' + (wrong[5] - '0' + 1) % 10;
+    try host.pairWith(device_port, &wrong);
+    try host.waitPairing(.{ .error_is = "wrong_code" });
+    try device.waitPairing(.closed);
+    try std.testing.expect(!device.canConnect(device_port));
+
+    try host.pairWith(device_port, &code);
+    try host.waitPairing(.{ .error_is = "unreachable" });
+    var names = try host.keyNames();
+    defer Harness.freeNames(host.gpa, &names);
+    try std.testing.expectEqual(0, names.items.len);
+}
+
+test "keys survive a restart and the port is open right after it" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+    const before = try expectOneKey(&pair.device);
+    defer pair.device.gpa.free(before);
+
+    try pair.device.stop();
+    try std.testing.expect(!pair.host.canConnect(device_port));
+    try pair.device.restart();
+    try pair.device.waitPortOpen(device_port);
+
+    const after = try expectOneKey(&pair.device);
+    defer pair.device.gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    const host_psk = try expectOneKey(&pair.host);
+    defer pair.host.gpa.free(host_psk);
+    try std.testing.expectEqualStrings(before, host_psk);
+}
+
+test "tachytome pair starts a daemon, shows the code and exits 0 once a host pairs" {
+    var shown = try Harness.startPairCommand(pair_command_port);
+    defer shown.deinit();
+    var host = try Harness.startOnPort(host_port);
+    defer host.deinit();
+
+    const code = try shown.pairingCode();
+    try host.pairWith(pair_command_port, &code);
+    try std.testing.expectEqual(0, try shown.waitExit());
+
+    const out = try shown.pairOutput();
+    defer shown.gpa.free(out);
+    const expected = try std.fmt.allocPrint(shown.gpa, "Pairing code: {s} (valid for", .{code});
+    defer shown.gpa.free(expected);
+    try std.testing.expect(std.mem.startsWith(u8, out, expected));
+    try std.testing.expect(std.mem.indexOf(u8, out, "\nPaired with ") != null);
+    try host.waitPairing(.paired);
+    shown.stopBackground();
+}
