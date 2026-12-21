@@ -86,7 +86,7 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid).
 | `retry`                       | `id`                                   | A `failed` job goes back to the end of the queue.                           |
 | `claim`                       | `id`                                   | This client finishes a `done` job, see Finishing.                           |
 | `ack`                         | `id`                                   | The client finished the job, the daemon drops it.                           |
-| `devices`                     | `list: [{name, address, on}]`, `grace` | The device list from Tachytome's config, in order, `local` included.        |
+| `devices`                     | `list: [{name, address, on}]`, `grace`, `unreachable` | The device list from Tachytome's config, in order, `local` included.        |
 | `pair`                        | `address`, `code`                      | Pairs with the device at `address`.                                         |
 | `pair_code`                   |                                        | Opens pairing on this machine for 2 minutes, see Pairing.                   |
 | `unpair`                      | `name`                                 | Forgets the device's key on both ends if reachable.                         |
@@ -134,6 +134,7 @@ A job with URL headers can't survive a daemon restart, it comes back `failed` wi
 - When a device is free, it takes the first waiting job that isn't held, isn't pinned elsewhere, and whose `needs` it meets. Devices that are on are asked in list order.
 - A job no device that's on can meet fails right away with `error: "encoder"`. One only offline devices meet waits for them, and fails after `grace`.
 - `queue_pause` stops handing out jobs, it doesn't touch running ones.
+- A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop`.
 
 ## Finishing
 
