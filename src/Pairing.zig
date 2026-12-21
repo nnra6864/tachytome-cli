@@ -6,6 +6,7 @@
 const std = @import("std");
 const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
+const Guests = @import("Guests.zig");
 const Hosts = @import("Hosts.zig");
 const keys = @import("keys.zig");
 const Listener = @import("Listener.zig");
@@ -50,7 +51,8 @@ last: ?Last = null,
 dirty: bool = false,
 
 /// Opens the keys folder in `daemon_dir`. `own_name` is copied, `port` 0 picks a free one (for tests).
-pub fn init(gpa: std.mem.Allocator, io: Io, daemon_dir: Io.Dir, own_name: []const u8, port: u16) !Pairing {
+/// Paired hosts leave their jobs with `guests`, which must outlive it.
+pub fn init(gpa: std.mem.Allocator, io: Io, daemon_dir: Io.Dir, own_name: []const u8, port: u16, guests: *Guests) !Pairing {
     var keys_dir = try keys.openDir(io, daemon_dir);
     errdefer keys_dir.close(io);
     var p: Pairing = .{
@@ -60,7 +62,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, daemon_dir: Io.Dir, own_name: []cons
         .own_name_length = @intCast(own_name.len),
         .port = port,
         .has_keys = try keys.any(io, keys_dir),
-        .hosts = .init(gpa, io, keys_dir),
+        .hosts = .init(gpa, io, keys_dir, guests),
     };
     @memcpy(p.own_name_buffer[0..own_name.len], own_name);
     return p;
@@ -242,16 +244,20 @@ fn save(p: *Pairing, dir: Io.Dir) void {
 
 const TestSide = struct {
     tmp: std.testing.TmpDir,
+    guests: Guests,
     pairing: Pairing,
 
     fn init(side: *TestSide, name: []const u8, port: u16) !void {
         side.tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer side.tmp.cleanup();
-        side.pairing = try Pairing.init(std.testing.allocator, std.testing.io, side.tmp.dir, name, port);
+        side.guests = try .init(std.testing.allocator, std.testing.io, side.tmp.dir);
+        errdefer side.guests.deinit();
+        side.pairing = try Pairing.init(std.testing.allocator, std.testing.io, side.tmp.dir, name, port, &side.guests);
     }
 
     fn deinit(side: *TestSide) void {
         side.pairing.deinit();
+        side.guests.deinit();
         side.tmp.cleanup();
     }
 
@@ -404,6 +410,7 @@ test "stopping does not wait for a peer that sends nothing" {
     var device: TestSide = undefined;
     try device.init("device", 0);
     defer device.tmp.cleanup();
+    defer device.guests.deinit();
     device.pairing.openWindow();
     const target: Io.net.IpAddress = .{ .ip4 = .loopback(device.pairing.listener.?.port()) };
     const stream = try target.connect(io, .{ .mode = .stream });

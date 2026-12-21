@@ -102,3 +102,5 @@ Zig is pre-1.0 and its std changes between releases, so training data is often s
 - **Listing a folder moves the position of its handle:** two tasks iterating one `Io.Dir` steal entries from each other. Open a fresh handle with `dir.openDir(io, ".", .{ .iterate = true })` in code that runs on connection tasks (see `keys.find`).
 - **`io.concurrent` and `Select.concurrent` refuse generic functions** ("cannot create ArgsTuple for function with an 'anytype' parameter"). Put the function in a local struct that names the type with `@TypeOf(owner)` (see `Session.run`).
 - **std has no TCP_NODELAY:** `std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, ...)` works on POSIX and is a compile error on Windows.
+- **`std.json` needs a default for every field that may be left out:** `Stringify` with `emit_null_optional_fields = false` skips nulls, and parsing that back fails with `MissingField` for a `?T` field without `= null`.
+- **Fixed ports in tests can still run side by side on Linux:** `unshare -rn sh -c 'ip link set lo up && zig build itest -Dtest-filter=...'` gives each run its own loopback.

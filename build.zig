@@ -21,7 +21,8 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the daemon");
     run_step.dependOn(&run_cmd.step);
 
-    const exe_tests = b.addTest(.{ .root_module = exe.root_module });
+    const filters = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this, can be repeated") orelse &.{};
+    const exe_tests = b.addTest(.{ .root_module = exe.root_module, .filters = filters });
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
@@ -33,7 +34,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     itest_module.addOptions("build_options", options);
-    const itest = b.addTest(.{ .root_module = itest_module });
+    const itest = b.addTest(.{ .root_module = itest_module, .filters = filters });
     const itest_step = b.step("itest", "Run end-to-end tests of the built daemon, needs ffmpeg on PATH");
     itest_step.dependOn(&b.addRunArtifact(itest).step);
 }

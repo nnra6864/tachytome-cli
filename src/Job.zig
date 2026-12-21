@@ -43,6 +43,8 @@ running_on: ?[]const u8 = null,
 /// Pid of the ffmpeg rendering it here, so a restart can find one that outlived the daemon.
 pid: ?u32 = null,
 error_text: ?[]const u8 = null,
+/// Since when the device it is on, or every device that could take it, is out of reach. Not saved.
+out_of_reach_ms: ?i64 = null,
 memory: ArenaAllocator.State = .init,
 
 /// Reads the Job fields of a request. Everything points into `arena`, such a job is never passed to `deinit`.
@@ -100,6 +102,40 @@ pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
     job.error_text = try dupeOptional(a, src.error_text);
     job.memory = arena.state;
     return job;
+}
+
+/// Whether a device has it, uploading to downloading.
+pub fn isUnderway(job: *const Job) bool {
+    return switch (job.state) {
+        .uploading, .rendering, .paused, .downloading => true,
+        .waiting, .done, .failed => false,
+    };
+}
+
+/// Whether it is, or was when it got `done`, on the device `name`.
+pub fn isOn(job: *const Job, name: []const u8) bool {
+    return if (job.running_on) |on| std.mem.eql(u8, on, name) else false;
+}
+
+/// Whether it was queued with URL headers that a restart lost.
+pub fn lostHeaders(job: *const Job) bool {
+    return job.input == .url and job.input.url.had_headers and job.input.url.headers.len == 0;
+}
+
+/// Sets `running_on` to a copy of `name`, on a job made by `clone`.
+pub fn setRunningOn(job: *Job, gpa: Allocator, name: []const u8) Allocator.Error!void {
+    var arena = job.memory.promote(gpa);
+    defer job.memory = arena.state;
+    job.running_on = try arena.allocator().dupe(u8, name);
+}
+
+/// Whether `out_of_reach_ms` goes on for at least `grace_s`, starts it when it isn't running.
+pub fn isOutOfReachFor(job: *Job, grace_s: u32, now_ms: i64) bool {
+    const since = job.out_of_reach_ms orelse since: {
+        job.out_of_reach_ms = now_ms;
+        break :since now_ms;
+    };
+    return now_ms - since >= @as(i64, grace_s) * std.time.ms_per_s;
 }
 
 /// Frees a job made by `clone`.

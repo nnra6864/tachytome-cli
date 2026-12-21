@@ -8,6 +8,7 @@ const keys = @import("keys.zig");
 const Link = @import("Link.zig");
 const log = @import("log.zig");
 const pairing = @import("pairing.zig");
+const Queue = @import("Queue.zig");
 
 const Links = @This();
 const Allocator = std.mem.Allocator;
@@ -29,14 +30,15 @@ pub fn deinit(l: *Links) void {
     l.* = undefined;
 }
 
-/// Call when the list or the keys changed: drops the links that are no longer wanted, starts the missing
-/// ones and updates who is paired. Returns true when `devices` changed.
-pub fn sync(l: *Links, devices: *Devices) bool {
+/// Call when the list or the keys changed, or a job on a device ended: drops the links that are no longer
+/// wanted, starts the missing ones and updates who is paired. A device that is off keeps its link while it has
+/// a job of `q`. Returns true when `devices` changed.
+pub fn sync(l: *Links, devices: *Devices, q: *const Queue) bool {
     var changed = false;
     var i: usize = 0;
     while (i < l.list.items.len) {
         const link = l.list.items[i];
-        if (link.isLeaving() or l.isWanted(link, devices)) {
+        if (link.isLeaving() or l.isWanted(link, devices, q)) {
             i += 1;
             continue;
         }
@@ -50,7 +52,7 @@ pub fn sync(l: *Links, devices: *Devices) bool {
         defer if (psk) |*key| secureZero(u8, key);
         changed = changed or remote.paired != (psk != null);
         remote.paired = psk != null;
-        if (!entry.on or psk == null) {
+        if (!isUsed(entry, q) or psk == null) {
             changed = devices.setOffline(entry.name, entry.address) or changed;
         } else if (l.find(entry.name, entry.address) == null) {
             l.start(entry, psk.?, false);
@@ -74,6 +76,14 @@ pub fn unpair(l: *Links, devices: *const Devices, name: []const u8) void {
     for (devices.config.list) |entry| {
         if (std.mem.eql(u8, entry.name, name)) return l.start(entry, psk, true);
     }
+}
+
+/// The connection to the device `name` that isn't leaving.
+pub fn findNamed(l: *const Links, name: []const u8) ?*Link {
+    for (l.list.items) |link| {
+        if (!link.isLeaving() and std.mem.eql(u8, link.name, name)) return link;
+    }
+    return null;
 }
 
 /// Call every tick: moves what the links learned into `devices` and forgets the ones that left.
@@ -112,17 +122,22 @@ fn warnStart(name: []const u8, e: anyerror) void {
     log.warn("cannot connect to device {s}: {t}", .{ name, e });
 }
 
-fn find(l: *const Links, name: []const u8, address: []const u8) ?*Link {
+/// The connection to the device with this name and address that isn't leaving.
+pub fn find(l: *const Links, name: []const u8, address: []const u8) ?*Link {
     for (l.list.items) |link| {
         if (!link.isLeaving() and std.mem.eql(u8, link.name, name) and std.mem.eql(u8, link.address, address)) return link;
     }
     return null;
 }
 
-/// Whether the list still has this device on, and its key is the one the link uses.
-fn isWanted(l: *const Links, link: *const Link, devices: *const Devices) bool {
+fn isUsed(entry: Devices.Entry, q: *const Queue) bool {
+    return entry.on or q.runningOn(entry.name) != null;
+}
+
+/// Whether the list still uses this device, and its key is the one the link uses.
+fn isWanted(l: *const Links, link: *const Link, devices: *const Devices, q: *const Queue) bool {
     const index = devices.indexOf(link.name, link.address) orelse return false;
-    if (!devices.config.list[index].on) return false;
+    if (!isUsed(devices.config.list[index], q)) return false;
     var psk = l.loadKey(link.name) orelse return false;
     defer secureZero(u8, &psk);
     return std.mem.eql(u8, &psk, &link.psk);
@@ -137,12 +152,14 @@ fn loadKey(l: *const Links, name: []const u8) ?[keys.psk_length]u8 {
     };
 }
 
+const Guests = @import("Guests.zig");
 const Hub = @import("Hub.zig");
 const Pairing = @import("Pairing.zig");
 
 /// A daemon's networking without the daemon: both roles, driven by `step`.
 const TestSide = struct {
     tmp: std.testing.TmpDir,
+    guests: Guests,
     pairing: Pairing,
     links: Links,
     hub: Hub,
@@ -151,7 +168,9 @@ const TestSide = struct {
         const gpa = std.testing.allocator;
         side.tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer side.tmp.cleanup();
-        side.pairing = try Pairing.init(gpa, std.testing.io, side.tmp.dir, name, port);
+        side.guests = try .init(gpa, std.testing.io, side.tmp.dir);
+        errdefer side.guests.deinit();
+        side.pairing = try Pairing.init(gpa, std.testing.io, side.tmp.dir, name, port, &side.guests);
         side.links = .init(gpa, std.testing.io, side.pairing.keys_dir, side.pairing.ownName());
         side.hub = .init(gpa, false);
         side.hub.pairing = &side.pairing;
@@ -162,6 +181,7 @@ const TestSide = struct {
         side.hub.deinit();
         side.links.deinit();
         side.pairing.deinit();
+        side.guests.deinit();
         side.tmp.cleanup();
     }
 
@@ -169,7 +189,7 @@ const TestSide = struct {
         const devices = &side.hub.devices;
         if (side.links.takeKeysChanged()) side.pairing.refreshKeys();
         const now_ms = Io.Clock.awake.now(std.testing.io).toMilliseconds();
-        if (side.pairing.poll(side.tmp.dir, now_ms)) _ = side.links.sync(devices);
+        if (side.pairing.poll(side.tmp.dir, now_ms)) _ = side.links.sync(devices, &side.hub.queue);
         _ = side.links.poll(devices);
     }
 
@@ -258,10 +278,30 @@ test "turning a device off closes its connection" {
     var entry = pair.host.hub.devices.config.list[0];
     entry.on = false;
     _ = try pair.host.hub.devices.set(gpa, .{ .list = &.{entry} });
-    try std.testing.expect(pair.host.links.sync(&pair.host.hub.devices));
+    try std.testing.expect(pair.host.links.sync(&pair.host.hub.devices, &pair.host.hub.queue));
     try std.testing.expectEqual(0, pair.host.links.list.items.len);
     try std.testing.expectEqual(.offline, pair.remote().state);
     try std.testing.expect(pair.remote().paired);
+}
+
+test "a device turned off keeps its connection while it has a job" {
+    const gpa = std.testing.allocator;
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    const host = &pair.host;
+    host.hub.queue = try Queue.parse(gpa,
+        \\{"version":1,"jobs":[{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"rendering","running_on":"device"}]}
+    );
+    var entry = host.hub.devices.config.list[0];
+    entry.on = false;
+    _ = try host.hub.devices.set(gpa, .{ .list = &.{entry} });
+    _ = host.links.sync(&host.hub.devices, &host.hub.queue);
+    try std.testing.expectEqual(1, host.links.list.items.len);
+    host.hub.queue.jobs.items[0].state = .done;
+    _ = host.links.sync(&host.hub.devices, &host.hub.queue);
+    try std.testing.expectEqual(0, host.links.list.items.len);
 }
 
 test "unpairing on the host deletes the device's key too" {
@@ -340,6 +380,6 @@ test "a name no device can have is unpaired, not an error" {
     try side.init("host", 0);
     defer side.deinit();
     _ = try side.hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "my phone/../x", .address = "a", .on = true }} });
-    try std.testing.expect(!side.links.sync(&side.hub.devices));
+    try std.testing.expect(!side.links.sync(&side.hub.devices, &side.hub.queue));
     try std.testing.expect(!side.hub.devices.remotes[0].paired);
 }

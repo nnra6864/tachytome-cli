@@ -225,5 +225,41 @@ pub const drop_after_ms: i64 = 15 * 1000;
 /// After telling the peer to forget the key, it gets this long to close the connection.
 pub const unpair_wait_ms: i64 = 5 * 1000;
 
-/// Largest message of a session that is not a file chunk.
-pub const control_max_bytes: usize = 64 * 1024;
+/// Files move between a host and a device in pieces of this size.
+pub const chunk_max_bytes: usize = 1024 * 1024;
+
+/// A sender waits once this much of a file is on its way and not confirmed yet.
+pub const transfer_window_bytes: u64 = 4 * chunk_max_bytes;
+
+/// Longest id of a job that can go to a device, a UUID is 36.
+pub const job_id_max_bytes = 48;
+
+/// Longest file extension a device takes over from the host's file names, the dot included.
+pub const extension_max_bytes = 16;
+
+/// Folder of one folder per job that hosts gave this machine.
+pub const work_dir_name = "work";
+
+/// What is known about such a job, in its folder.
+pub const guest_file_name = "job.json";
+
+/// Version of that file.
+pub const guest_version: u32 = 1;
+
+/// That file is not trusted past this size.
+pub const guest_max_bytes: usize = 2 * 1024 * 1024;
+
+/// A device deletes a finished job that no host asked about for this long.
+pub const guest_keep_s: i64 = 7 * 24 * 60 * 60;
+
+/// `error` of a job whose `args` name files or URLs only this machine should open.
+pub const args_error = "args";
+
+/// `error` of a job whose input or output could not be moved.
+pub const transfer_error = "transfer";
+
+/// `error` of a job that only devices which stayed offline could render.
+pub const unreachable_error = "unreachable";
+
+/// `error` of a device that took another job in the meantime, the host puts the job back in line.
+pub const busy_error = "busy";

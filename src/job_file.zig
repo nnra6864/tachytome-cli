@@ -1,4 +1,5 @@
-//! `daemon/jobs/<id>.json`, the live status of a job a device took: `state`, `device`, `progress`, `error`, `log`.
+//! `daemon/jobs/<id>.json`, the live status of a job a device took: `state`, `device`,
+//! `bytes`, `total`, `progress`, `error`, `log`.
 
 const std = @import("std");
 const atomic_file = @import("atomic_file.zig");
@@ -14,10 +15,15 @@ const Stringify = std.json.Stringify;
 const name_max = 128;
 const replacement = '?';
 
+/// How far a file is.
+pub const Moved = struct { bytes: u64, total: u64 };
+
 /// What the file shows.
 pub const Status = struct {
     state: Job.State,
     device: []const u8,
+    /// While the input or the output moves.
+    moved: ?Moved = null,
     progress: ?[]const u8 = null,
     error_text: ?[]const u8 = null,
     log: ?[]const u8 = null,
@@ -37,6 +43,12 @@ pub fn render(gpa: Allocator, status: Status) ![]u8 {
     try jw.write(@tagName(status.state));
     try jw.objectField("device");
     try jw.write(try validUtf8(a, status.device));
+    if (status.moved) |moved| {
+        try jw.objectField("bytes");
+        try jw.write(moved.bytes);
+        try jw.objectField("total");
+        try jw.write(moved.total);
+    }
     try jw.objectField("progress");
     try jw.write(try validOptional(a, status.progress));
     try jw.objectField("error");
@@ -118,6 +130,9 @@ test "a status renders the documented fields" {
     const running = try render(gpa, .{ .state = .rendering, .device = "local", .progress = "frame=1\nprogress=continue\n" });
     defer gpa.free(running);
     try std.testing.expectEqualStrings("{\"state\":\"rendering\",\"device\":\"local\",\"progress\":\"frame=1\\nprogress=continue\\n\",\"error\":null,\"log\":null}\n", running);
+    const moving = try render(gpa, .{ .state = .uploading, .device = "phone", .moved = .{ .bytes = 1, .total = 5 } });
+    defer gpa.free(moving);
+    try std.testing.expectEqualStrings("{\"state\":\"uploading\",\"device\":\"phone\",\"bytes\":1,\"total\":5,\"progress\":null,\"error\":null,\"log\":null}\n", moving);
     const failed = try render(gpa, .{ .state = .failed, .device = "local", .error_text = "ffmpeg", .log = "bad \"x\"" });
     defer gpa.free(failed);
     try std.testing.expectEqualStrings("{\"state\":\"failed\",\"device\":\"local\",\"progress\":null,\"error\":\"ffmpeg\",\"log\":\"bad \\\"x\\\"\"}\n", failed);

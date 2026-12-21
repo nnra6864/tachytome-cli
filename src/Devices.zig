@@ -3,6 +3,7 @@
 const std = @import("std");
 const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
+const Queue = @import("Queue.zig");
 const test_util = @import("test_util.zig");
 
 const Devices = @This();
@@ -33,6 +34,10 @@ pub const Remote = struct {
     caps: Capabilities = .{},
     rtt_ms: ?u32 = null,
     last_seen: ?i64 = null,
+    /// The last dial failed, so jobs skip it.
+    is_unreachable: bool = false,
+    /// The queue was paused for that already, see `OnUnreachable.stop`.
+    paused_queue: bool = false,
 };
 
 /// What a connection learned about its device. Null `caps` and `last_seen` leave the known ones alone.
@@ -41,6 +46,7 @@ pub const Update = struct {
     caps: ?Capabilities = null,
     rtt_ms: ?u32 = null,
     last_seen: ?i64 = null,
+    is_unreachable: bool = false,
 };
 
 /// What a `devices` request carries.
@@ -114,6 +120,8 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, address: []const u8,
     const remote = &d.remotes[index];
     remote.state = update.state;
     remote.rtt_ms = update.rtt_ms;
+    remote.is_unreachable = update.is_unreachable;
+    if (update.state == .idle or update.state == .busy) remote.paused_queue = false;
     if (update.last_seen) |at| remote.last_seen = at;
     if (update.caps) |caps| _ = replaceCaps(gpa, &remote.caps, caps);
     return true;
@@ -123,7 +131,9 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, address: []const u8,
 pub fn setOffline(d: *Devices, name: []const u8, address: []const u8) bool {
     const index = d.indexOf(name, address) orelse return false;
     const remote = &d.remotes[index];
-    if (remote.state == .offline and remote.rtt_ms == null) return false;
+    remote.paused_queue = false;
+    if (remote.state == .offline and remote.rtt_ms == null and !remote.is_unreachable) return false;
+    remote.is_unreachable = false;
     remote.state = .offline;
     remote.rtt_ms = null;
     return true;
@@ -168,8 +178,9 @@ pub fn set(d: *Devices, gpa: Allocator, next: Config) Allocator.Error!bool {
     return true;
 }
 
-/// The JSON of `devices.json`, caller frees. `local` is `busy` with `local_job` while it renders one.
-pub fn render(d: *const Devices, gpa: Allocator, local_job: ?[]const u8) ![]u8 {
+/// The JSON of `devices.json`, caller frees. A device shows the job it has in `q`, and `local` is `busy` while
+/// it has one or, with `has_guest`, renders for a host.
+pub fn render(d: *const Devices, gpa: Allocator, q: *const Queue, has_guest: bool) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     var jw: Stringify = .{ .writer = &aw.writer };
@@ -178,17 +189,22 @@ pub fn render(d: *const Devices, gpa: Allocator, local_job: ?[]const u8) ![]u8 {
     try jw.write(constants.devices_version);
     try jw.objectField("devices");
     try jw.beginArray();
-    for (d.config.list, d.remotes) |entry, remote| try writeEntry(&jw, entry, remote, d.local, local_job);
+    for (d.config.list, d.remotes) |entry, remote| {
+        const job = if (q.runningOn(entry.name)) |index| q.jobs.items[index].id else null;
+        try writeEntry(&jw, entry, remote, d.local, job, has_guest);
+    }
     try jw.endArray();
     try jw.endObject();
     try aw.writer.writeByte('\n');
     return aw.toOwnedSlice();
 }
 
-fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities, local_job: ?[]const u8) !void {
+fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities, job: ?[]const u8, has_guest: bool) !void {
     const is_local = std.mem.eql(u8, entry.name, constants.local_device_name);
-    const job = if (is_local) local_job else null;
-    const state: []const u8 = if (!entry.on) "off" else if (job != null) "busy" else if (is_local) "idle" else if (!remote.paired) "unpaired" else @tagName(remote.state);
+    const local_state: []const u8 = if (job != null or has_guest) "busy" else "idle";
+    const remote_state: []const u8 = if (remote.paired) @tagName(remote.state) else "unpaired";
+    const state: []const u8 = if (!entry.on) "off" else if (is_local) local_state else remote_state;
+    const warning: ?[]const u8 = if (entry.on and remote.paired and remote.is_unreachable) constants.unreachable_error else null;
     const caps = if (is_local) local else remote.caps;
     try jw.beginObject();
     try jw.objectField("name");
@@ -211,6 +227,8 @@ fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities,
     try jw.write(remote.rtt_ms);
     try jw.objectField("last_seen");
     try jw.write(remote.last_seen);
+    try jw.objectField("warning");
+    try jw.write(warning);
     try jw.endObject();
 }
 
@@ -218,7 +236,7 @@ test "an empty list renders an empty file" {
     const gpa = std.testing.allocator;
     var d: Devices = .{};
     defer d.deinit(gpa);
-    const text = try d.render(gpa, null);
+    const text = try d.render(gpa, &.{}, false);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("{\"version\":1,\"devices\":[]}\n", text);
 }
@@ -234,9 +252,9 @@ test "local is idle, the others unpaired, and a device that is off says off" {
         .{ .name = "local", .address = "", .on = false },
     };
     _ = try d.set(gpa, .{ .list = &list });
-    const text = try d.render(gpa, null);
+    const text = try d.render(gpa, &.{}, false);
     defer gpa.free(text);
-    const tail = ",\"job\":null,\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null}";
+    const tail = ",\"job\":null,\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}";
     const expected = "{\"version\":1,\"devices\":[" ++
         "{\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"idle\"" ++ tail ++ "," ++
         "{\"name\":\"phone\",\"address\":\"192.168.1.5\",\"paired\":false,\"state\":\"unpaired\"" ++ tail ++ "," ++
@@ -284,13 +302,13 @@ test "local shows its capabilities and the other devices stay empty" {
     };
     _ = try d.set(gpa, .{ .list = &list });
     try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, two_encoders)));
-    const text = try d.render(gpa, null);
+    const text = try d.render(gpa, &.{}, false);
     defer gpa.free(text);
     const expected = "{\"version\":1,\"devices\":[" ++
         "{\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"idle\",\"job\":null," ++
-        "\"ffmpeg\":\"7.1.1\",\"encoders\":[\"libx264\",\"aac\"],\"features\":[\"setts\"],\"rtt_ms\":null,\"last_seen\":null}," ++
+        "\"ffmpeg\":\"7.1.1\",\"encoders\":[\"libx264\",\"aac\"],\"features\":[\"setts\"],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}," ++
         "{\"name\":\"phone\",\"address\":\"a\",\"paired\":false,\"state\":\"unpaired\",\"job\":null," ++
-        "\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null}]}\n";
+        "\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}]}\n";
     try std.testing.expectEqualStrings(expected, text);
 }
 
@@ -306,7 +324,7 @@ test "setLocal reports a change once and a failed probe empties it again" {
     try std.testing.expectEqual(@as(?[]const u8, null), d.local.ffmpeg);
 }
 
-test "local is busy with the job it renders" {
+test "a device shows the job it has, and local is busy with one of a host too" {
     const gpa = std.testing.allocator;
     var d: Devices = .{};
     defer d.deinit(gpa);
@@ -315,10 +333,19 @@ test "local is busy with the job it renders" {
         .{ .name = "phone", .address = "a", .on = true },
     };
     _ = try d.set(gpa, .{ .list = &list });
-    const text = try d.render(gpa, "j1");
+    var q = try Queue.parse(gpa,
+        \\{"version":1,"jobs":[
+        \\{"id":"j2","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"downloading","running_on":"phone"},
+        \\{"id":"j1","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"rendering","running_on":"local"}]}
+    );
+    defer q.deinit(gpa);
+    const guest = try d.render(gpa, &.{}, true);
+    defer gpa.free(guest);
+    try std.testing.expect(std.mem.indexOf(u8, guest, "\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"busy\",\"job\":null") != null);
+    const text = try d.render(gpa, &q, false);
     defer gpa.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"busy\",\"job\":\"j1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\"state\":\"unpaired\",\"job\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"state\":\"unpaired\",\"job\":\"j2\"") != null);
 }
 
 test "what a connection learned shows, and survives turning the device off and moving it" {
@@ -332,10 +359,10 @@ test "what a connection learned shows, and survives turning the device off and m
     try std.testing.expect(d.apply(gpa, "phone", "a", .{ .state = .busy, .caps = try localCaps(gpa, two_encoders), .rtt_ms = 3, .last_seen = 100 }));
     // Offline keeps what is known.
     try std.testing.expect(d.apply(gpa, "phone", "a", .{ .state = .offline }));
-    const text = try d.render(gpa, null);
+    const text = try d.render(gpa, &.{}, false);
     defer gpa.free(text);
     try std.testing.expect(std.mem.find(u8, text, "\"address\":\"a\",\"paired\":true,\"state\":\"offline\",\"job\":null,\"ffmpeg\":\"7.1.1\"") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"rtt_ms\":null,\"last_seen\":100}") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"rtt_ms\":null,\"last_seen\":100,\"warning\":null}") != null);
 
     const phone_off: Entry = .{ .name = "phone", .address = "a", .on = false };
     _ = try d.set(gpa, .{ .list = &.{ nas, phone_off } });

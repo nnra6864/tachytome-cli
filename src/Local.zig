@@ -11,7 +11,6 @@ const job_file = @import("job_file.zig");
 const log = @import("log.zig");
 const recovery = @import("recovery.zig");
 const Render = @import("Render.zig");
-const schedule = @import("schedule.zig");
 
 const Local = @This();
 const Allocator = std.mem.Allocator;
@@ -41,8 +40,8 @@ pub fn deinit(l: *Local) void {
     l.* = undefined;
 }
 
-/// Call every tick, after the requests. Follows the queue, writes progress and the end of a run to the job's
-/// status file in `jobs_dir`, and starts the next job when `local` is free.
+/// Call every tick, after the requests. Follows the queue, and writes progress and the end of a run to the
+/// job's status file in `jobs_dir`.
 pub fn poll(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
     if (l.render) |r| {
         l.follow(io, hub, jobs_dir, r);
@@ -52,7 +51,11 @@ pub fn poll(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
         }
         if (r.isDone()) l.finish(io, hub, jobs_dir);
     }
-    l.next(io, hub, jobs_dir);
+}
+
+/// Whether a job can start.
+pub fn isFree(l: *const Local) bool {
+    return l.render == null;
 }
 
 /// Ends a running job for a clean stop: kills its ffmpeg, waits for it, deletes its temp output and puts it
@@ -154,6 +157,7 @@ fn release(l: *Local, hub: *Hub) void {
     l.render.?.destroy();
     l.render = null;
     l.forget();
+    l.leave(hub);
     hub.devices_dirty = true;
 }
 
@@ -166,15 +170,15 @@ fn forget(l: *Local) void {
     l.progress_len = null;
 }
 
-fn next(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
-    const can_start = l.render == null and !hub.queue.paused;
-    const result = schedule.plan(l.gpa, &hub.queue, hub.devices.config, hub.devices.local, can_start) catch |e| {
-        log.err("cannot schedule: {t}", .{e});
-        return;
-    };
-    if (result.failed) hub.queue_dirty = true;
-    const index = result.start orelse return;
+/// Starts the waiting job at `index`, `local` must be free. Does nothing when a host's job came first.
+pub fn start(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir, index: usize) void {
+    if (hub.guests) |guests| if (!guests.claimLocal()) return;
     l.begin(io, hub, jobs_dir, &hub.queue.jobs.items[index]);
+    if (l.render == null) l.leave(hub);
+}
+
+fn leave(_: *Local, hub: *Hub) void {
+    if (hub.guests) |guests| guests.releaseLocal();
 }
 
 fn begin(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir, job: *Job) void {
@@ -187,7 +191,7 @@ fn begin(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir, job: *Job) void {
         l.gpa.free(id);
         return l.failStart(io, jobs_dir, job, e);
     };
-    const r = Render.start(l.gpa, io, argv) catch |e| {
+    const r = Render.start(l.gpa, io, argv, null) catch |e| {
         l.gpa.free(id);
         l.gpa.free(temp);
         return l.failStart(io, jobs_dir, job, e);
@@ -227,6 +231,7 @@ fn writeStatusOf(l: *Local, io: Io, jobs_dir: Io.Dir, status: job_file.Status) v
 }
 
 const Capabilities = @import("Capabilities.zig");
+const dispatch = @import("dispatch.zig");
 const Prober = @import("Prober.zig");
 const Queue = @import("Queue.zig");
 const daemon = @import("daemon.zig");
@@ -295,6 +300,7 @@ const Rig = struct {
 
     fn tick(r: *Rig) !void {
         r.local.poll(r.io, &r.hub, r.tmp.dir);
+        dispatch.run(r.io, &r.hub, &r.local, null, r.tmp.dir, 0);
         try r.io.sleep(.fromMilliseconds(test_step_ms), .awake);
     }
 
@@ -364,7 +370,7 @@ test "real ffmpeg renders a clip with progress, pauses, resumes and ends done" {
     try std.testing.expectEqual(Job.State.rendering, r.stateOf("a").?);
     try std.testing.expectEqualStrings(device, r.hub.queue.jobs.items[0].running_on.?);
     try std.testing.expect(r.hub.queue.jobs.items[0].pid != null);
-    try std.testing.expectEqualStrings("a", r.hub.localJob().?);
+    try std.testing.expect(r.hub.isRendering());
     try r.untilProgress("a");
 
     try std.testing.expect(r.hub.queue.pauseJob("a"));
@@ -385,7 +391,7 @@ test "real ffmpeg renders a clip with progress, pauses, resumes and ends done" {
     try std.testing.expect(std.mem.indexOf(u8, done, "progress=end") != null);
     try std.testing.expect(r.exists("a.mkv"));
     try std.testing.expectEqual(@as(?u32, null), r.hub.queue.jobs.items[0].pid);
-    try std.testing.expectEqual(@as(?[]const u8, null), r.hub.localJob());
+    try std.testing.expect(!r.hub.isRendering());
 }
 
 test "real ffmpeg reads the input file of a job" {

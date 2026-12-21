@@ -53,6 +53,7 @@ pub fn submit(q: *Queue, gpa: Allocator, job: *const Job, at: ?usize) Error!bool
     copy.claimed = null;
     copy.running_on = null;
     copy.pid = null;
+    copy.out_of_reach_ms = null;
     try q.jobs.insert(gpa, @min(at orelse q.jobs.items.len, q.jobs.items.len), copy);
     return true;
 }
@@ -70,6 +71,7 @@ pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
     copy.claimed = null;
     copy.running_on = null;
     copy.pid = null;
+    copy.out_of_reach_ms = null;
     q.jobs.items[index].deinit(gpa);
     q.jobs.items[index] = copy;
     return true;
@@ -160,15 +162,14 @@ pub fn requeueFront(q: *Queue, index: usize) void {
     job.state = .waiting;
     job.running_on = null;
     job.pid = null;
+    job.out_of_reach_ms = null;
     q.jobs.insertAssumeCapacity(0, job);
 }
 
-/// Index of the job that runs on `device`, rendering or paused.
+/// Index of the job `device` has, uploading to downloading.
 pub fn runningOn(q: *const Queue, device: []const u8) ?usize {
     for (q.jobs.items, 0..) |job, i| {
-        if (job.state != .rendering and job.state != .paused) continue;
-        const name = job.running_on orelse continue;
-        if (std.mem.eql(u8, name, device)) return i;
+        if (job.isUnderway() and job.isOn(device)) return i;
     }
     return null;
 }
@@ -221,12 +222,14 @@ pub fn releaseClaims(q: *Queue, alive: []const u32) bool {
     return changed;
 }
 
-/// Fails every unfinished job that was queued with URL headers, which a restart lost.
+/// Fails every unfinished job that was queued with URL headers, which a restart lost. One that another device
+/// has goes on, the device still knows them.
 pub fn failLostHeaders(q: *Queue, gpa: Allocator) Error!bool {
     var changed = false;
     for (q.jobs.items) |*job| {
         if (job.state == .done or job.state == .failed) continue;
-        if (job.input != .url or !job.input.url.had_headers) continue;
+        if (job.isUnderway() and !job.isOn(constants.local_device_name)) continue;
+        if (!job.lostHeaders()) continue;
         try job.setError(gpa, headers_error);
         job.state = .failed;
         job.running_on = null;
@@ -677,4 +680,17 @@ test "replace and submit never keep a pid or a device from the request" {
     try std.testing.expectEqual(Job.State.waiting, q.jobs.items[0].state);
     try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].pid);
     try std.testing.expectEqual(@as(?[]const u8, null), q.jobs.items[0].running_on);
+}
+
+test "a restart leaves a job alone that another device has, though its headers are lost" {
+    const gpa = std.testing.allocator;
+    var q = try parse(gpa,
+        \\{"version":1,"jobs":[
+        \\{"id":"away","owner":1,"args":[],"input":{"url":"u","had_headers":true},"temp":"t","state":"rendering","running_on":"phone"},
+        \\{"id":"here","owner":1,"args":[],"input":{"url":"u","had_headers":true},"temp":"t","state":"waiting"}]}
+    );
+    defer q.deinit(gpa);
+    try std.testing.expect(try q.failLostHeaders(gpa));
+    try std.testing.expectEqual(Job.State.rendering, q.jobs.items[0].state);
+    try std.testing.expectEqual(Job.State.failed, q.jobs.items[1].state);
 }

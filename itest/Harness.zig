@@ -155,6 +155,77 @@ pub fn waitDead(h: *Harness, p: i64) !void {
     }
 }
 
+/// Waits up to 30 s until `jobs/<id>.json` shows more than `bytes` moved in `state`.
+pub fn waitMoved(h: *Harness, id: []const u8, state: []const u8, bytes: i64) !void {
+    var waited: i64 = 0;
+    while (waited < timeout_ms) : (waited += poll_ms) {
+        if (h.jobFile(id)) |parsed| {
+            defer parsed.deinit();
+            const moved = parsed.value.object.get("bytes") orelse .null;
+            if (moved == .integer and moved.integer > bytes and std.mem.eql(u8, stringField(parsed.value, "state") orelse "", state)) return;
+        } else |_| {}
+        try h.sleep(poll_ms);
+    }
+    h.dumpLog();
+    return error.Timeout;
+}
+
+/// Waits up to 30 s until `jobs/<id>.json` has progress.
+pub fn waitProgress(h: *Harness, id: []const u8) !void {
+    var waited: i64 = 0;
+    while (waited < timeout_ms) : (waited += poll_ms) {
+        if (h.jobFileText(id, "progress")) |text| {
+            defer h.gpa.free(text);
+            if (text.len > 0) return;
+        } else |_| {}
+        try h.sleep(poll_ms);
+    }
+    h.dumpLog();
+    return error.Timeout;
+}
+
+/// The pid of the ffmpeg that renders the host's job `id` on this device.
+pub fn guestPid(h: *Harness, id: []const u8) !i64 {
+    const sub = try std.fmt.allocPrint(h.gpa, "work/{s}/job.json", .{id});
+    defer h.gpa.free(sub);
+    const text = try h.readDaemonFile(sub);
+    defer h.gpa.free(text);
+    const parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    defer parsed.deinit();
+    const value = parsed.value.object.get("pid") orelse return error.NoPid;
+    return if (value == .integer) value.integer else error.NoPid;
+}
+
+/// Whether process `p` is stopped by a signal.
+pub fn isStopped(h: *Harness, p: i64) !bool {
+    const sub = try std.fmt.allocPrint(h.gpa, "/proc/{d}/stat", .{p});
+    defer h.gpa.free(sub);
+    var buffer: [1024]u8 = undefined;
+    const text = try std.Io.Dir.cwd().readFile(h.io, sub, &buffer);
+    return std.mem.find(u8, text, ") T ") != null;
+}
+
+/// Waits up to 10 s until this device keeps nothing of job `id`.
+pub fn waitNoGuest(h: *Harness, id: []const u8) !void {
+    const sub = try std.fmt.allocPrint(h.gpa, "{s}/work/{s}", .{ h.daemon_dir, id });
+    defer h.gpa.free(sub);
+    var waited: i64 = 0;
+    while (std.Io.Dir.cwd().access(h.io, sub, .{})) |_| : (waited += poll_ms) {
+        if (waited > 10_000) {
+            h.dumpLog();
+            return error.GuestLeft;
+        }
+        try h.sleep(poll_ms);
+    } else |e| if (e != error.FileNotFound) return e;
+}
+
+/// How often `text` is in the daemon's log.
+pub fn countInLog(h: *Harness, text: []const u8) !usize {
+    const all = try h.readDaemonFile("daemon.log");
+    defer h.gpa.free(all);
+    return std.mem.count(u8, all, text);
+}
+
 /// The JSON text of field `name` of job `id` in `queue.json`, "null" if the job or field is missing, the caller frees it.
 pub fn queueField(h: *Harness, id: []const u8, name: []const u8) ![]u8 {
     const text = try h.readDaemonFile("queue.json");
@@ -208,7 +279,8 @@ fn pid(h: *const Harness) std.posix.pid_t {
     return h.child.id.?;
 }
 
-fn touchClient(h: *Harness) !void {
+/// Marks this client as alive for another 15 s, a claim is lost without it.
+pub fn touchClient(h: *Harness) !void {
     const sub = try std.fmt.allocPrint(h.gpa, "{s}/clients/{d}", .{ h.daemon_dir, h.client });
     defer h.gpa.free(sub);
     try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = sub, .data = "" });
@@ -231,6 +303,16 @@ pub fn makeInputSecs(h: *Harness, name: []const u8, secs: u32) ![]u8 {
     const source = try std.fmt.allocPrint(h.gpa, "testsrc=size=160x90:rate={d}:duration={d}", .{ clip_fps, secs });
     defer h.gpa.free(source);
     try h.run(&.{ "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", source, "-c:v", "libx264", "-preset", "ultrafast", file });
+    return file;
+}
+
+/// Like `makeInputSecs` but with uncompressed video, about 3.5 MB a second, so moving it takes a while.
+pub fn makeBigInput(h: *Harness, name: []const u8, secs: u32) ![]u8 {
+    const file = try h.path(name);
+    errdefer h.gpa.free(file);
+    const source = try std.fmt.allocPrint(h.gpa, "testsrc=size=640x360:rate={d}:duration={d},format=yuv420p", .{ clip_fps, secs });
+    defer h.gpa.free(source);
+    try h.run(&.{ "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", source, "-c:v", "rawvideo", file });
     return file;
 }
 
@@ -384,13 +466,17 @@ fn stringField(obj: std.json.Value, name: []const u8) ?[]const u8 {
     return if (value == .string) value.string else null;
 }
 
-/// The string field `name` of `jobs/<id>.json`, the caller frees it.
-pub fn jobFileText(h: *Harness, id: []const u8, name: []const u8) ![]u8 {
+fn jobFile(h: *Harness, id: []const u8) !std.json.Parsed(std.json.Value) {
     const sub = try std.fmt.allocPrint(h.gpa, "jobs/{s}.json", .{id});
     defer h.gpa.free(sub);
     const text = try h.readDaemonFile(sub);
     defer h.gpa.free(text);
-    var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    return std.json.parseFromSlice(std.json.Value, h.gpa, text, .{ .allocate = .alloc_always });
+}
+
+/// The string field `name` of `jobs/<id>.json`, the caller frees it.
+pub fn jobFileText(h: *Harness, id: []const u8, name: []const u8) ![]u8 {
+    const parsed = try h.jobFile(id);
     defer parsed.deinit();
     return h.gpa.dupe(u8, stringField(parsed.value, name) orelse "");
 }
@@ -487,7 +573,13 @@ pub fn pairWith(h: *Harness, device_port: u16, code: []const u8) !void {
 
 /// Sends a device list of the one device `name`, listening on `device_port` of this machine.
 pub fn listDevice(h: *Harness, name: []const u8, device_port: u16) !void {
-    const fields = try std.fmt.allocPrint(h.gpa, "\"grace\":60,\"unreachable\":\"next\",\"list\":[{{\"name\":\"{s}\",\"address\":\"127.0.0.1:{d}\",\"on\":true}}]", .{ name, device_port });
+    return h.listDevices(name, device_port, 60, false);
+}
+
+/// Like `listDevice`, with a `grace` and, `with_local`, this machine as the second device.
+pub fn listDevices(h: *Harness, name: []const u8, device_port: u16, grace_s: u32, with_local: bool) !void {
+    const local = if (with_local) ",{\"name\":\"local\",\"address\":\"\",\"on\":true}" else "";
+    const fields = try std.fmt.allocPrint(h.gpa, "\"grace\":{d},\"unreachable\":\"next\",\"list\":[{{\"name\":\"{s}\",\"address\":\"127.0.0.1:{d}\",\"on\":true}}{s}]", .{ grace_s, name, device_port, local });
     defer h.gpa.free(fields);
     try h.send("devices", fields);
 }

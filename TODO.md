@@ -67,10 +67,10 @@ Done when: CPace passes the draft's Ristretto255 vectors, two daemons pair over 
 Done when: a loopback test sees a device go `idle`, `offline` after it's killed, `idle` again after a restart.
 
 ## 8. Jobs on devices
-- [ ] Scheduling across devices, busy ones skipped.
-- [ ] Upload with resume and BLAKE3, run with placeholders, progress, cancel, pause.
-- [ ] Download with resume and hash into `temp`, `done`, `ack`, 7 day cleanup.
-- [ ] Back to `waiting` after `grace`, the old copy cancelled on reconnect.
+- [x] Scheduling across devices, busy ones skipped.
+- [x] Upload with resume and BLAKE3, run with placeholders, progress, cancel, pause.
+- [x] Download with resume and hash into `temp`, `done`, `ack`, 7 day cleanup.
+- [x] Back to `waiting` after `grace`, the old copy cancelled on reconnect.
 
 Done when: a loopback test renders a generated clip through two daemons, survives a dropped connection mid upload, mid render and mid download, and a requeued job's old copy is cancelled on reconnect.
 

@@ -6,6 +6,7 @@ const Clients = @import("Clients.zig");
 const constants = @import("constants.zig");
 const Devices = @import("Devices.zig");
 const fields = @import("fields.zig");
+const Guests = @import("Guests.zig");
 const Idle = @import("Idle.zig");
 const Links = @import("Links.zig");
 const log = @import("log.zig");
@@ -29,6 +30,8 @@ list_changed: bool = false,
 pairing: ?*Pairing = null,
 /// Set by the daemon, without it an unpaired device isn't told.
 links: ?*Links = null,
+/// Set by the daemon, without it no host can keep `local` from rendering.
+guests: ?*Guests = null,
 
 /// An empty hub. `exit_when_idle` is what the command line said.
 pub fn init(gpa: Allocator, exit_when_idle: bool) Hub {
@@ -107,17 +110,22 @@ pub fn localProgram(hub: *const Hub) []const u8 {
     return hub.clients.newestFfmpeg() orelse constants.default_ffmpeg;
 }
 
-/// Id of the job `local` renders, for `devices.json`.
-pub fn localJob(hub: *const Hub) ?[]const u8 {
-    const index = hub.queue.runningOn(constants.local_device_name) orelse return null;
-    return hub.queue.jobs.items[index].id;
+/// Whether this machine renders, or is about to, for itself or for a host.
+pub fn isRendering(hub: *const Hub) bool {
+    return hub.queue.runningOn(constants.local_device_name) != null or hub.hasGuest();
 }
 
-/// True while a client is alive, a job is left, a pairing window is open or a pairing runs, which keeps
+/// Whether a host's job takes up this machine.
+pub fn hasGuest(hub: *const Hub) bool {
+    return if (hub.guests) |guests| guests.isBusy() else false;
+}
+
+/// True while a client is alive, a job is left, also one of a host, a pairing window is open or a pairing runs, which keeps
 /// an idle-exit daemon running.
 pub fn isBusy(hub: *const Hub) bool {
     const pairing_busy = if (hub.pairing) |p| p.isBusy() else false;
-    return hub.clients.alive.items.len > 0 or !hub.queue.isEmpty() or pairing_busy;
+    const guests_busy = if (hub.guests) |guests| guests.needsDaemon() else false;
+    return hub.clients.alive.items.len > 0 or !hub.queue.isEmpty() or pairing_busy or guests_busy;
 }
 
 fn pairingFor(hub: *const Hub, req: *const request.Request) ?*Pairing {

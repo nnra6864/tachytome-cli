@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Harness = @import("Harness.zig");
+const Proxy = @import("Proxy.zig");
 
 const frames = 10;
 
@@ -386,6 +387,183 @@ test "a device busy with its own render says so" {
     try pair.host.waitDevice("busy", true);
     try pair.device.waitFor("b1", .{ .state = "done" });
     try pair.host.waitDevice("idle", true);
+}
+
+/// Two paired daemons with a `Proxy` between them, the host lists the device through it.
+const Lab = struct {
+    host: Harness,
+    device: Harness,
+    proxy: *Proxy,
+    name: []u8,
+
+    fn init(grace_s: u32, with_local: bool) !Lab {
+        var pair = try pairedPair();
+        errdefer pair.host.deinit();
+        errdefer pair.device.deinit();
+        const name = try peerName(&pair.host);
+        errdefer pair.host.gpa.free(name);
+        const proxy = try Proxy.start(pair.host.gpa, pair.host.io, device_port);
+        errdefer proxy.stop();
+        try pair.host.listDevices(name, proxy.port(), grace_s, with_local);
+        try pair.host.waitDevice("idle", true);
+        return .{ .host = pair.host, .device = pair.device, .proxy = proxy, .name = name };
+    }
+
+    fn deinit(lab: *Lab) void {
+        lab.host.gpa.free(lab.name);
+        lab.host.deinit();
+        lab.device.deinit();
+        lab.proxy.stop();
+    }
+
+    fn expectOn(lab: *Lab, id: []const u8, device: []const u8) !void {
+        const on = try lab.host.queueField(id, "running_on");
+        defer lab.host.gpa.free(on);
+        try std.testing.expectEqualStrings(device, std.mem.trim(u8, on, "\""));
+    }
+};
+
+test "a job renders on a device, survives a cut mid upload, mid render and mid download, and ack cleans up" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const secs = 4;
+    const input = try h.makeBigInput("in.mkv", secs);
+    defer h.gpa.free(input);
+    const size = (try std.Io.Dir.cwd().statFile(h.io, input, .{})).size;
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+
+    lab.proxy.setRate(5 * 1024 * 1024);
+    try h.submit("d1", &.{ "/not/here/ffmpeg", "-y", "-readrate", "1", "-i", "{input}", "-c", "copy", "{output}" }, input, temp, null);
+    try h.waitMoved("d1", "uploading", 2 * 1024 * 1024);
+    lab.proxy.cut();
+    try h.waitFor("d1", .{ .state = "rendering" });
+    try lab.expectOn("d1", lab.name);
+    // Resumed: starting over would have sent the first part twice.
+    try std.testing.expect(lab.proxy.sent.load(.monotonic) < size + 5 * 1024 * 1024);
+    try h.waitProgress("d1");
+    lab.proxy.cut();
+    try h.waitMoved("d1", "downloading", 2 * 1024 * 1024);
+    lab.proxy.cut();
+    try h.waitFor("d1", .{ .state = "done" });
+    try std.testing.expectEqual(secs * frames, try h.countFrames(temp));
+    try std.testing.expectEqual(1, try lab.device.countInLog("rendering, ffmpeg"));
+    try std.testing.expectEqual(3, try h.countInLog("disconnected from device"));
+
+    try h.touchClient();
+    try h.send("claim", "\"id\":\"d1\"");
+    try h.waitFor("d1", .{ .claimed_by = h.client });
+    // Kept until the ack, only its ffmpeg is over.
+    try std.testing.expectError(error.NoPid, lab.device.guestPid("d1"));
+    try h.send("ack", "\"id\":\"d1\"");
+    try h.waitFor("d1", .gone);
+    try lab.device.waitNoGuest("d1");
+    try h.expectExists(temp);
+}
+
+test "a device out of reach for the grace loses its job, and its old copy is cancelled when it's back" {
+    var lab = try Lab.init(2, true);
+    defer lab.deinit();
+    const h = &lab.host;
+    const input = try h.makeInputSecs("in.mkv", 20);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("g1", &slow, input, temp, null);
+    try h.waitProgress("g1");
+    try lab.expectOn("g1", lab.name);
+    const old = try lab.device.guestPid("g1");
+
+    lab.proxy.block(true);
+    try h.waitFor("g1", .running_pid);
+    try lab.expectOn("g1", "local");
+    try std.testing.expect(lab.device.pidAlive(old));
+
+    lab.proxy.block(false);
+    try lab.device.waitDead(old);
+    try lab.device.waitNoGuest("g1");
+    try h.waitFor("g1", .{ .state = "done" });
+    try std.testing.expectEqual(200, try h.countFrames(temp));
+    try std.testing.expectEqual(1, try h.countJobs("g1"));
+}
+
+test "pause, resume, replace and cancel reach a job on a device" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const input = try h.makeInputSecs("in.mkv", 20);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("p1", &slow, input, temp, null);
+    try h.waitProgress("p1");
+    const first = try lab.device.guestPid("p1");
+    try h.send("pause", "\"id\":\"p1\"");
+    try h.sleep(1500);
+    try std.testing.expect(try lab.device.isStopped(first));
+    lab.proxy.cut();
+    try h.sleep(2500);
+    try std.testing.expect(try lab.device.isStopped(first));
+    try h.waitFor("p1", .{ .state = "paused" });
+    try h.send("resume", "\"id\":\"p1\"");
+    try h.sleep(1500);
+    try std.testing.expect(!try lab.device.isStopped(first));
+
+    try h.replace("p1", &slow, input, temp);
+    try lab.device.waitDead(first);
+    try h.waitProgress("p1");
+    try h.waitFor("p1", .{ .state = "rendering" });
+    const second = try lab.device.guestPid("p1");
+    try std.testing.expect(first != second);
+    try h.send("cancel", "\"id\":\"p1\"");
+    try h.waitFor("p1", .gone);
+    try lab.device.waitDead(second);
+    try lab.device.waitNoGuest("p1");
+    try std.testing.expectError(error.FileNotFound, h.expectExists(temp));
+    try h.waitDevice("idle", true);
+}
+
+test "a job goes on after the host restarts, and is rendered again after the device was killed" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const input = try slowInput(h);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("r1", &slow, input, temp, null);
+    try h.waitProgress("r1");
+    const first = try lab.device.guestPid("r1");
+
+    try h.stop();
+    try h.restart();
+    try h.listDevices(lab.name, lab.proxy.port(), 60, false);
+    try h.waitDevice("busy", true);
+    try h.sleep(500);
+    try std.testing.expectEqual(first, try lab.device.guestPid("r1"));
+
+    try lab.device.restart();
+    try h.waitFor("r1", .{ .state = "done" });
+    try std.testing.expect(!lab.device.pidAlive(first));
+    try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
+    try std.testing.expectEqual(2, try lab.device.countInLog("rendering, ffmpeg"));
+}
+
+test "a job whose ffmpeg fails on a device is failed with that log" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const input = try h.makeInput("in.mkv");
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("f1", &.{ "ffmpeg", "-y", "-i", "{input}", "-no_such_option", "1", "{output}" }, input, temp, null);
+    try h.waitFor("f1", .{ .error_is = "ffmpeg" });
+    const log = try h.jobFileText("f1", "log");
+    defer h.gpa.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "no_such_option") != null);
+    try lab.device.waitNoGuest("f1");
 }
 
 test "tachytome pair starts a daemon, shows the code and exits 0 once a host pairs" {

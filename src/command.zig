@@ -35,14 +35,18 @@ const placeholders = [_]Placeholder{
 /// lives in `arena`. Fails with `error.NoProgram` when `args` is empty.
 pub fn build(arena: Allocator, job: *const Job) (Allocator.Error || error{NoProgram})![]const []const u8 {
     if (job.args.len == 0) return error.NoProgram;
-    const values: Values = switch (job.input) {
+    return fillAll(arena, job.args, switch (job.input) {
         .path => |path| .{ .input = path, .output = job.temp, .headers = "" },
         .url => |url| .{ .input = url.url, .output = job.temp, .headers = try joinHeaders(arena, url.headers) },
-    };
-    const argv = try arena.alloc([]const u8, job.args.len + progress_args.len);
-    argv[0] = try fill(arena, job.args[0], values);
+    });
+}
+
+/// `args`, which has at least the program, with the placeholders filled and the progress options added.
+pub fn fillAll(arena: Allocator, args: []const []const u8, values: Values) Allocator.Error![]const []const u8 {
+    const argv = try arena.alloc([]const u8, args.len + progress_args.len);
+    argv[0] = try fill(arena, args[0], values);
     @memcpy(argv[1..][0..progress_args.len], &progress_args);
-    for (job.args[1..], argv[1 + progress_args.len ..]) |arg, *slot| slot.* = try fill(arena, arg, values);
+    for (args[1..], argv[1 + progress_args.len ..]) |arg, *slot| slot.* = try fill(arena, arg, values);
     return argv;
 }
 

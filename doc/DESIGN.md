@@ -63,7 +63,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.    |
 | `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.             |
 | `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.           |
-| `daemon/work/<id>/`     | daemon | On a device: the job's input and output.                                    |
+| `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.     |
 | `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                  |
 
 Every file written for the other side is written to a temp name in the same folder and renamed, so a reader never sees half a file.
@@ -113,7 +113,7 @@ A job with URL headers can't survive a daemon restart, it comes back `failed` wi
 
 ### queue.json
 
-`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null), `running_on` (device name or null), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`.
+`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`.
 A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty.
 
 | `state`       | Means                                                                |
@@ -126,13 +126,26 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 | `done`        | `temp` holds the finished output, waiting for a client to finish it. |
 | `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file.   |
 
+| `error`       | Means                                                                          |
+|---------------|--------------------------------------------------------------------------------|
+| `ffmpeg`      | ffmpeg failed.                                                                 |
+| `spawn`       | ffmpeg couldn't be started.                                                    |
+| `encoder`     | No device in the list can meet its `needs`.                                    |
+| `args`        | Only other devices could, and `args` names files or URLs of this machine.      |
+| `transfer`    | The input or the output couldn't be moved, `log` says why.                     |
+| `unreachable` | The devices that could render it stayed out of reach for `grace`.              |
+| `headers`     | A restart lost its URL headers.                                                |
+
 ### jobs/<id>.json
 
 `state`, `device`, `bytes`/`total` while moving files, `progress` (the last block of ffmpeg's `-progress` output as text, so Tachytome's `read_progress` reads it unchanged), `error`, `log`.
 
 ### devices.json
 
-`{"version": 1, "devices": [...]}`, each entry: `name`, `address`, `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds).
+`{"version": 1, "devices": [...]}`, each entry: `name`, `address`, `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds), `warning` (`unreachable` or null).
+
+- `job` is the job of this machine's queue the device has. `local` is also `busy`, without a `job`, while it renders for a host.
+- `warning` is `unreachable` when the device is on and the last try to connect failed.
 
 - `unpaired` is a device with no key here, or one that no longer has ours. `paired` only says whether a key is stored here.
 - A device's key is looked up by its `name` in the list, so that has to be the name it paired under.
@@ -141,12 +154,14 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 
 ## Scheduling
 
-- One job per device at a time, `local` included.
+- One job per device at a time, `local` included. A device renders either its own job or one of a host, whichever came first, a host whose job came too late puts it back in line.
 - When a device is free, it takes the first waiting job that isn't held, isn't pinned elsewhere, and whose `needs` it meets. Devices that are on are asked in list order.
-- A job no device in the list can meet, on or off, fails right away with `error: "encoder"`. One only devices that are off meet waits until one is turned on, one only offline devices meet waits for them and fails after `grace`.
+- A job no device in the list can meet, on or off, fails right away with `error: "encoder"`. One only devices that are off meet waits until one is turned on, one only offline devices meet waits for them and fails with `unreachable` after `grace`. That clock stops while the queue is paused.
+- A job whose `args` name other files stays on `local`, see Jobs on devices.
+- A device turned off gets no new job, it finishes the one it has.
 - Until a device's capabilities are known, jobs wait for it.
 - `queue_pause` stops handing out jobs, it doesn't touch running ones.
-- A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop`.
+- A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop`, once each time the device goes away, so resuming goes on with the others.
 
 ## Finishing
 
@@ -159,7 +174,8 @@ The daemon never trashes, renames or counts stats, Tachytome does when it finish
 
 - `queue.json` is read back on start.
 - A job left `rendering` locally goes back to the front as `waiting` and its temp output is deleted. If its ffmpeg still runs (pid and program name match), it is killed first.
-- A job on a device is asked about when that device reconnects.
+- A job on a device is asked about when that device reconnects, and goes back to the front if the device lost it or stays away for `grace`.
+- A device goes on with a job whose whole input it has, rendering it from the start. Half an input, or a URL job with headers, is deleted, the host then gives it out again.
 
 ## Capabilities
 
@@ -199,6 +215,25 @@ Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Chec
 | `1`       | `pong`   | The ping's 8 bytes, the host gets `rtt_ms` from it.                                      |
 | `2`       | `status` | Device to host, on connect and on change: `{busy, ffmpeg, encoders, features}`.          |
 | `3`       | `unpair` | Forget the key. The receiver deletes it and closes, the sender waits up to 5 s for that. |
+
+These move jobs, `H` is the host and `D` the device:
+
+| `u8` type | Name       | Way    | Body                                                                                               |
+|-----------|------------|--------|----------------------------------------------------------------------------------------------------|
+| `4`       | `offer`    | H -> D | `{id, args, size, input_ext, output_ext, grace_s}`, for a URL input `url` and `headers`, no `size`. |
+| `5`       | `drop`     | H -> D | `{id}`: stop it and delete its files.                                                              |
+| `6`       | `pause`    | H -> D | `{id, paused}`                                                                                     |
+| `7`       | `fetch`    | H -> D | `{id, bytes}`: send the output from byte `bytes` on.                                               |
+| `8`       | `received` | both   | `{id, bytes}`: how much of the file is written, after every chunk.                                 |
+| `9`       | `end`      | both   | `{id, hash}`: that was the last chunk, `hash` is the BLAKE3 of the whole file in hex.              |
+| `10`      | `report`   | D -> H | `{id, state, bytes, progress, error, log}`, on connect for every job of this host and on change.   |
+| `11`      | `listed`   | D -> H | Every job was reported, sent once per connection.                                                  |
+| `12`      | `dropped`  | D -> H | `{id}`: it's gone, also when there was none.                                                       |
+| `13`      | `chunk`    | both   | `u8` length + job id, `u64` LE offset, up to 1 MiB of the file.                                    |
+
+- A `report`'s `state` is `uploading` (`bytes` is how much of the input is there), `rendering`, `paused`, `done` (`bytes` is the output's size), `failed`, or `refused` for an offer the device didn't take. `error: "busy"` puts it back in line, any other fails it.
+- A sender has at most 4 MiB on its way that aren't `received` yet.
+- After a `drop` the host ignores reports about that job and offers the device nothing until `dropped`, so an edited job is never mixed up with its old copy.
 
 Unknown types are ignored.
 
@@ -252,15 +287,17 @@ A wrong tag closes the connection: the host reports `wrong_code`, the device clo
 Either side sends a ping after 5 s without traffic. 15 s without any frame counts as dropped and the host redials with backoff (1, 2, 4, then every 5 s).
 A device keeps rendering while dropped. After `grace` seconds (Tachytome option, 60 by default) the host puts its job back at the front as `waiting`.
 On reconnect the device lists its jobs, and the host cancels any it gave to another device, so a job never finishes twice.
+A second connection of the same host replaces the first.
+A device whose host is gone for `grace` drops an unfinished upload or a paused job, so it doesn't stay busy with it.
 
 ## Jobs on devices
 
 1. Tachytome extracts the cut with stream copy, keeping timestamps, so `args` work on it unchanged, and submits that as the input. A URL input is sent as the URL and its headers, and the device fetches it itself.
-2. Upload in 1 MiB chunks. On reconnect the device says how many bytes it has and the host resumes there. The device checks the BLAKE3 hash of the whole file before starting.
-3. The device fills `{input}` and `{output}` with paths inside `work/<id>/`. Arguments with other absolute paths, `..` or a URL other than the input are refused. Pairing a device trusts it to run ffmpeg as its user, nothing more.
+2. Upload in 1 MiB chunks, one has to get through in 15 s. On reconnect the device says how many bytes it has and the host resumes there. The device checks the BLAKE3 hash of the whole file before starting.
+3. The device fills `{input}` and `{output}` with paths inside `work/<id>/`. Arguments with other absolute paths, `..` or a URL other than the input are refused, except as the text after `-metadata`, `-referer` and `-user_agent`. The host checks the same and keeps such a job on `local`. The program is the device's `ffmpeg`, and it runs inside `work/<id>/`. Job ids are up to 48 letters, digits, `-` and `_`. Pairing a device trusts it to run ffmpeg as its user, nothing more.
 4. ffmpeg runs with `-progress pipe:1`, the device forwards each block.
 5. When done the device sends the output's size and BLAKE3 hash, and the host downloads it, resuming on reconnect, into `temp`, checks the hash, then marks the job `done`.
-6. The device deletes the job's files on `ack`, or after 7 days.
+6. The device deletes the input once it rendered, and the rest when the host sends `drop`: on `ack`, on `cancel`, or when the job failed or went elsewhere. Without that, 7 days after it finished.
 
 ## Platforms
 

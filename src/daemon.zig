@@ -5,6 +5,9 @@ const builtin = @import("builtin");
 const atomic_file = @import("atomic_file.zig");
 const cli = @import("cli.zig");
 const constants = @import("constants.zig");
+const dispatch = @import("dispatch.zig");
+const errands = @import("errands.zig");
+const Guests = @import("Guests.zig");
 const Hub = @import("Hub.zig");
 const inbox = @import("inbox.zig");
 const job_file = @import("job_file.zig");
@@ -30,6 +33,7 @@ const Parts = struct {
     local: *Local,
     pairing: *Pairing,
     links: *Links,
+    guests: *Guests,
 };
 
 const Dirs = struct {
@@ -83,9 +87,13 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     var local = Local.init(init.gpa);
     defer local.deinit();
     removePairingFile(io, dir);
+    var guests = try Guests.init(init.gpa, io, dir);
+    defer guests.deinit();
+    hub.guests = &guests;
+    defer hub.guests = null;
     var name_buf: [constants.name_max_bytes]u8 = undefined;
     const name = own_name.read(&name_buf, init.environ_map);
-    var pairing = try Pairing.init(init.gpa, io, dir, name, Pairing.portFrom(init.environ_map.get(constants.port_env)));
+    var pairing = try Pairing.init(init.gpa, io, dir, name, Pairing.portFrom(init.environ_map.get(constants.port_env)), &guests);
     defer pairing.deinit();
     hub.pairing = &pairing;
     defer hub.pairing = null;
@@ -100,8 +108,10 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
         .local = &local,
         .pairing = &pairing,
         .links = &links,
+        .guests = &guests,
     });
     removePairingFile(io, dir);
+    guests.stop();
     local.stop(io, &hub, jobs_dir);
     job_file.sweep(io, jobs_dir, &hub.queue);
     saveChanged(io, dir, &hub);
@@ -145,7 +155,10 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         parts.local.poll(io, hub, dirs.jobs);
         parts.prober.poll(io, now_ms, hub);
         pollDevices(io, dirs.daemon, now_ms, hub, parts);
-        if (first or hub.devices_dirty) parts.pairing.publish(hub.localJob() != null, hub.devices.offered());
+        errands.poll(io, hub, parts.links, dirs.jobs, now_ms);
+        dispatch.run(io, hub, parts.local, parts.links, dirs.jobs, now_ms);
+        if (parts.guests.poll(now_ms, Io.Clock.real.now(io).toSeconds())) hub.devices_dirty = true;
+        if (first or hub.devices_dirty) parts.pairing.publish(hub.isRendering(), hub.devices.offered());
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         saveChanged(io, dirs.daemon, hub);
         if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
@@ -165,7 +178,7 @@ fn pollDevices(io: Io, dir: Io.Dir, now_ms: i64, hub: *Hub, parts: Parts) void {
     const keys_changed = parts.pairing.poll(dir, now_ms);
     if (keys_changed or hub.list_changed) {
         hub.list_changed = false;
-        if (links.sync(&hub.devices)) hub.devices_dirty = true;
+        if (links.sync(&hub.devices, &hub.queue)) hub.devices_dirty = true;
     }
     if (links.poll(&hub.devices)) hub.devices_dirty = true;
     // Only hosts care about the ffmpeg in PATH, and mostly it is the one `local` uses.
@@ -216,7 +229,7 @@ pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     }
     if (hub.devices_dirty) {
         hub.devices_dirty = false;
-        saveFile(io, dir, hub.gpa, constants.devices_name, hub.devices.render(hub.gpa, hub.localJob()));
+        saveFile(io, dir, hub.gpa, constants.devices_name, hub.devices.render(hub.gpa, &hub.queue, hub.hasGuest()));
     }
 }
 

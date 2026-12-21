@@ -47,13 +47,15 @@ tail: StderrTail = .{},
 outcome: Outcome = .{ .term = .{ .unknown = 0 } },
 done: std.atomic.Value(bool) = .init(false),
 
-/// Starts `argv` with stdout and stderr piped and no console window, and its reading thread.
+/// Starts `argv` in the folder `cwd` (null for the daemon's) with stdout and stderr piped and no console
+/// window, and its reading thread.
 /// POSIX puts it in its own process group, so a Ctrl+C meant for the daemon doesn't reach it.
-pub fn start(gpa: Allocator, io: Io, argv: []const []const u8) !*Render {
+pub fn start(gpa: Allocator, io: Io, argv: []const []const u8, cwd: ?[]const u8) !*Render {
     const r = try gpa.create(Render);
     errdefer gpa.destroy(r);
     var child = try std.process.spawn(io, .{
         .argv = argv,
+        .cwd = if (cwd) |path| .{ .path = path } else .inherit,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

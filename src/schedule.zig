@@ -1,15 +1,16 @@
-//! Which job `local` takes next, and which jobs no device can ever render. Only `local` has capabilities
-//! until devices connect, so every other device in the list counts as not known yet.
+//! Which job goes to which device next, and which jobs no device can ever render, see "Scheduling" in
+//! doc/DESIGN.md. Until a device's capabilities are known it might be able to render anything.
 
 const std = @import("std");
 const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
-const Devices = @import("Devices.zig");
 const fields = @import("fields.zig");
 const Job = @import("Job.zig");
 const log = @import("log.zig");
+const portable = @import("portable.zig");
 const Queue = @import("Queue.zig");
 const test_util = @import("test_util.zig");
+const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -22,14 +23,6 @@ pub const Needs = struct {
 
 /// What one device can do for one job.
 pub const Fit = enum { meets, misses, unknown };
-
-/// What a pass over the queue decided.
-pub const Plan = struct {
-    /// Index of the job `local` starts now.
-    start: ?usize = null,
-    /// True when jobs were failed, the queue changed.
-    failed: bool = false,
-};
 
 /// Reads the `needs` JSON text of a job, null is no needs. Strings point into `arena`.
 pub fn parseNeeds(arena: Allocator, raw: ?[]const u8) (Allocator.Error || error{InvalidNeeds})!Needs {
@@ -64,71 +57,120 @@ pub fn fit(caps: Capabilities, needs: Needs) Fit {
     return .meets;
 }
 
-/// One pass over the queue. Fails, with `error: "encoder"`, every waiting job that no device in the list can
-/// render, on or off. Picks the first waiting job `local` can take when `can_start`: not held, not pinned
-/// elsewhere, `needs` met, `local` on. No `devices` request yet means a list of just `local`, on.
-pub fn plan(gpa: Allocator, q: *Queue, config: Devices.Config, local: Capabilities, can_start: bool) Allocator.Error!Plan {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var result: Plan = .{};
+/// One device a pass can hand jobs to.
+pub const Slot = struct {
+    name: []const u8,
+    caps: Capabilities,
+    /// Turned on and paired.
+    on: bool = true,
+    /// Can take a job right now.
+    free: bool = true,
+    is_unreachable: bool = false,
+
+    fn isLocal(slot: Slot) bool {
+        return std.mem.eql(u8, slot.name, constants.local_device_name);
+    }
+};
+
+/// A pass over the queue: job `job` starts on slot `slot`.
+pub const Start = struct { slot: usize, job: usize };
+
+/// What a pass decided.
+pub const Plan = struct {
+    starts: []const Start,
+    /// True when jobs were failed, the queue changed.
+    failed: bool,
+};
+
+/// One pass over the queue. Fails every waiting job no slot can ever render, and those only unreachable ones
+/// could for `grace_s`. Then every free slot, in order, takes the first waiting job it can render that isn't
+/// held or pinned elsewhere, unless the queue is paused. `list_known` is false until Tachytome sent its
+/// devices, a pinned job waits for that. The starts live in `arena`.
+pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, list_known: bool, grace_s: u32, now_ms: i64) Allocator.Error!Plan {
+    var starts: std.ArrayList(Start) = .empty;
+    var failed = false;
+    var waiting: std.ArrayList(Candidate) = .empty;
     for (q.jobs.items, 0..) |*job, i| {
         if (job.state != .waiting or job.held) continue;
-        _ = arena.reset(.retain_capacity);
-        switch (try judge(arena.allocator(), job, config, local)) {
-            .wait => {},
-            .fail => {
-                log.warn("job {s}: no device can render it", .{job.id});
-                try job.setError(gpa, constants.encoder_error);
-                job.state = .failed;
-                result.failed = true;
-            },
-            .local => if (can_start and result.start == null) {
-                result.start = i;
-            },
+        if (!list_known and job.device != null and !isLocal(job.device.?)) continue;
+        const needs: ?Needs = parseNeeds(arena, job.needs) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidNeeds => null,
+        };
+        const candidate: Candidate = .{ .index = i, .job = job, .needs = needs orelse .{}, .is_portable = wire.validId(job.id) and portable.check(job.args) };
+        const error_text = if (needs == null) constants.encoder_error else judge(candidate, slots, q.paused, grace_s, now_ms) orelse {
+            try waiting.append(arena, candidate);
+            continue;
+        };
+        log.warn("job {s}: no device can render it, {s}", .{ job.id, error_text });
+        try job.setError(gpa, error_text);
+        job.state = .failed;
+        job.out_of_reach_ms = null;
+        failed = true;
+    }
+    if (q.paused) return .{ .starts = &.{}, .failed = failed };
+    for (slots, 0..) |slot, slot_index| {
+        if (!slot.on or !slot.free) continue;
+        for (waiting.items, 0..) |candidate, i| {
+            if (candidate.fitOn(slot) != .meets) continue;
+            try starts.append(arena, .{ .slot = slot_index, .job = candidate.index });
+            _ = waiting.orderedRemove(i);
+            break;
         }
     }
-    return result;
+    return .{ .starts = starts.items, .failed = failed };
 }
 
-const Verdict = enum { local, wait, fail };
-
-fn judge(arena: Allocator, job: *const Job, config: Devices.Config, local: Capabilities) Allocator.Error!Verdict {
-    const pinned = job.device;
-    if (pinned) |name| {
-        if (!isLocal(name)) return .wait;
-    }
-    const needs = parseNeeds(arena, job.needs) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidNeeds => {
-            log.warn("job {s}: needs cannot be read", .{job.id});
-            return .fail;
-        },
-    };
-    const listed = config.list.len == 0 or hasLocal(config, false);
-    if (!listed) return .wait;
-    return switch (fit(local, needs)) {
-        .unknown => .wait,
-        .meets => if (config.list.len == 0 or hasLocal(config, true)) .local else .wait,
-        .misses => if (pinned != null or onlyLocal(config)) .fail else .wait,
-    };
-}
-
-fn isLocal(name: []const u8) bool {
-    return std.mem.eql(u8, name, constants.local_device_name);
-}
-
-fn hasLocal(config: Devices.Config, must_be_on: bool) bool {
-    for (config.list) |entry| {
-        if (isLocal(entry.name) and (entry.on or !must_be_on)) return true;
+/// Whether a waiting job is there that isn't held.
+pub fn anyWaiting(q: *const Queue) bool {
+    for (q.jobs.items) |job| {
+        if (job.state == .waiting and !job.held) return true;
     }
     return false;
 }
 
-fn onlyLocal(config: Devices.Config) bool {
-    for (config.list) |entry| {
-        if (!isLocal(entry.name)) return false;
+const Candidate = struct {
+    index: usize,
+    job: *Job,
+    needs: Needs,
+    is_portable: bool,
+
+    fn isFor(c: Candidate, slot: Slot) bool {
+        return if (c.job.device) |pinned| std.mem.eql(u8, pinned, slot.name) else true;
     }
-    return true;
+
+    fn fitOn(c: Candidate, slot: Slot) Fit {
+        if (!c.isFor(slot) or !(slot.isLocal() or c.is_portable)) return .misses;
+        return fit(slot.caps, c.needs);
+    }
+};
+
+/// The `error` of a job that can't go anywhere, null while it can wait.
+fn judge(c: Candidate, slots: []const Slot, paused: bool, grace_s: u32, now_ms: i64) ?[]const u8 {
+    var any = false;
+    var only_args = false;
+    var in_reach = false;
+    var out_of_reach = false;
+    for (slots) |slot| {
+        if (c.fitOn(slot) == .misses) {
+            only_args = only_args or (!c.is_portable and c.isFor(slot) and !slot.isLocal() and fit(slot.caps, c.needs) != .misses);
+            continue;
+        }
+        any = true;
+        if (!slot.on) continue;
+        if (slot.is_unreachable) out_of_reach = true else in_reach = true;
+    }
+    if (!any) return if (only_args) constants.args_error else constants.encoder_error;
+    // A paused queue waits for the user, not for a device.
+    if (paused or in_reach or !out_of_reach) {
+        c.job.out_of_reach_ms = null;
+        return null;
+    }
+    return if (c.job.isOutOfReachFor(grace_s, now_ms)) constants.unreachable_error else null;
+}
+
+fn isLocal(name: []const u8) bool {
+    return std.mem.eql(u8, name, constants.local_device_name);
 }
 
 fn contains(list: []const []const u8, name: []const u8) bool {
@@ -153,14 +195,6 @@ fn testJob(gpa: Allocator, q: *Queue, id: []const u8, extra: []const u8) !void {
     defer job.deinit(gpa);
     _ = try q.submit(gpa, &job, null);
 }
-
-const local_on = [_]Devices.Entry{.{ .name = "local", .address = "", .on = true }};
-const local_off = [_]Devices.Entry{.{ .name = "local", .address = "", .on = false }};
-const local_and_phone = [_]Devices.Entry{
-    .{ .name = "local", .address = "", .on = true },
-    .{ .name = "phone", .address = "p", .on = false },
-};
-const only_phone = [_]Devices.Entry{.{ .name = "phone", .address = "p", .on = true }};
 
 test "needs are read from their JSON text, missing parts need nothing" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -190,95 +224,168 @@ test "capabilities meet needs only with the encoder and every feature" {
     try std.testing.expectEqual(Fit.unknown, fit(.{}, .{}));
 }
 
-test "local takes the first waiting job it can render, skipping held, pinned and running ones" {
-    const gpa = std.testing.allocator;
-    var caps = try testCaps(gpa);
-    defer caps.deinit(gpa);
-    var q: Queue = .{};
-    defer q.deinit(gpa);
-    try testJob(gpa, &q, "running", "");
-    try testJob(gpa, &q, "held", "");
-    try testJob(gpa, &q, "pinned", ",\"device\":\"phone\"");
-    try testJob(gpa, &q, "av1", ",\"needs\":{\"encoder\":\"libsvtav1\"}");
-    try testJob(gpa, &q, "ok", ",\"needs\":{\"encoder\":\"libx264\",\"features\":[\"setts\"]},\"device\":\"local\"");
-    try testJob(gpa, &q, "later", "");
-    q.jobs.items[0].state = .rendering;
-    q.jobs.items[1].held = true;
-    const result = try plan(gpa, &q, .{ .list = &local_and_phone }, caps, true);
-    try std.testing.expectEqual(@as(?usize, 4), result.start);
-    try std.testing.expect(!result.failed);
-    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[3].state);
+/// A queue, one device with every test capability and the passes over them.
+const TestQueue = struct {
+    q: Queue = .{},
+    caps: Capabilities,
+    arena: std.heap.ArenaAllocator,
+
+    fn init() !TestQueue {
+        return .{ .caps = try testCaps(std.testing.allocator), .arena = .init(std.testing.allocator) };
+    }
+
+    fn deinit(t: *TestQueue) void {
+        t.q.deinit(std.testing.allocator);
+        t.caps.deinit(std.testing.allocator);
+        t.arena.deinit();
+    }
+
+    fn add(t: *TestQueue, id: []const u8, extra: []const u8) !void {
+        try testJob(std.testing.allocator, &t.q, id, extra);
+    }
+
+    fn local(t: *const TestQueue) Slot {
+        return .{ .name = "local", .caps = t.caps };
+    }
+
+    fn phone(t: *const TestQueue) Slot {
+        return .{ .name = "phone", .caps = t.caps };
+    }
+
+    fn pass(t: *TestQueue, slots: []const Slot, now_ms: i64) !Plan {
+        return plan(t.arena.allocator(), std.testing.allocator, &t.q, slots, true, 60, now_ms);
+    }
+
+    fn expectStarts(t: *TestQueue, slots: []const Slot, expected: []const Start) !void {
+        try std.testing.expectEqualSlices(Start, expected, (try t.pass(slots, 0)).starts);
+    }
+
+    fn expectFailed(t: *TestQueue, slots: []const Slot, error_text: []const u8) !void {
+        try std.testing.expect((try t.pass(slots, 0)).failed);
+        try std.testing.expectEqual(Job.State.failed, t.q.jobs.items[0].state);
+        try std.testing.expectEqualStrings(error_text, t.q.jobs.items[0].error_text.?);
+    }
+};
+
+const needs_av1 = ",\"needs\":{\"encoder\":\"libsvtav1\"}";
+
+test "a slot takes the first waiting job it can render, skipping held, pinned and running ones" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("running", "");
+    try t.add("held", "");
+    try t.add("pinned", ",\"device\":\"phone\"");
+    try t.add("av1", needs_av1);
+    try t.add("ok", ",\"needs\":{\"encoder\":\"libx264\",\"features\":[\"setts\"]},\"device\":\"local\"");
+    try t.add("later", "");
+    t.q.jobs.items[0].state = .rendering;
+    t.q.jobs.items[1].held = true;
+    const unknown: Slot = .{ .name = "phone", .caps = .{} };
+    try t.expectStarts(&.{ t.local(), unknown }, &.{.{ .slot = 0, .job = 4 }});
+    try std.testing.expectEqual(Job.State.waiting, t.q.jobs.items[3].state);
 }
 
-test "nothing starts while local is busy, the queue is paused, local is off, or capabilities are unknown" {
-    const gpa = std.testing.allocator;
-    var caps = try testCaps(gpa);
-    defer caps.deinit(gpa);
-    var q: Queue = .{};
-    defer q.deinit(gpa);
-    try testJob(gpa, &q, "a", "");
-    try std.testing.expectEqual(@as(?usize, 0), (try plan(gpa, &q, .{}, caps, true)).start);
-    try std.testing.expectEqual(@as(?usize, 0), (try plan(gpa, &q, .{ .list = &local_on }, caps, true)).start);
-    try std.testing.expectEqual(@as(?usize, null), (try plan(gpa, &q, .{}, caps, false)).start);
-    try std.testing.expectEqual(@as(?usize, null), (try plan(gpa, &q, .{ .list = &local_off }, caps, true)).start);
-    try std.testing.expectEqual(@as(?usize, null), (try plan(gpa, &q, .{ .list = &only_phone }, caps, true)).start);
-    try std.testing.expectEqual(@as(?usize, null), (try plan(gpa, &q, .{}, .{}, true)).start);
-    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[0].state);
+test "free slots take jobs in list order, busy ones are skipped, and no job goes twice" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", "");
+    try t.add("b", "");
+    try t.expectStarts(&.{ t.phone(), t.local() }, &.{ .{ .slot = 0, .job = 0 }, .{ .slot = 1, .job = 1 } });
+    var busy = t.phone();
+    busy.free = false;
+    try t.expectStarts(&.{ busy, t.local() }, &.{.{ .slot = 1, .job = 0 }});
+    try t.expectStarts(&.{ busy, t.local(), t.local() }, &.{ .{ .slot = 1, .job = 0 }, .{ .slot = 2, .job = 1 } });
 }
 
-test "a job no device in the list can meet fails, also with local off" {
-    const gpa = std.testing.allocator;
-    var caps = try testCaps(gpa);
-    defer caps.deinit(gpa);
-    const configs = [_]Devices.Config{ .{}, .{ .list = &local_on }, .{ .list = &local_off } };
-    for (configs) |config| {
-        var q: Queue = .{};
-        defer q.deinit(gpa);
-        try testJob(gpa, &q, "av1", ",\"needs\":{\"encoder\":\"libsvtav1\"}");
-        try testJob(gpa, &q, "ok", "");
-        const result = try plan(gpa, &q, config, caps, false);
-        try std.testing.expect(result.failed);
-        try std.testing.expectEqual(Job.State.failed, q.jobs.items[0].state);
-        try std.testing.expectEqualStrings(constants.encoder_error, q.jobs.items[0].error_text.?);
-        try std.testing.expectEqual(Job.State.waiting, q.jobs.items[1].state);
+test "nothing starts while the slot is busy, the queue is paused, the slot is off, or capabilities are unknown" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", "");
+    var busy = t.local();
+    busy.free = false;
+    var off = t.local();
+    off.on = false;
+    try t.expectStarts(&.{busy}, &.{});
+    try t.expectStarts(&.{off}, &.{});
+    try t.expectStarts(&.{.{ .name = "local", .caps = .{} }}, &.{});
+    t.q.paused = true;
+    try t.expectStarts(&.{t.local()}, &.{});
+    t.q.paused = false;
+    try std.testing.expectEqual(Job.State.waiting, t.q.jobs.items[0].state);
+    try t.expectStarts(&.{t.local()}, &.{.{ .slot = 0, .job = 0 }});
+}
+
+test "a job no device can meet fails, also with the device off or the queue paused" {
+    for ([_]bool{ true, false }) |on| {
+        var t = try TestQueue.init();
+        defer t.deinit();
+        try t.add("av1", needs_av1);
+        try t.add("ok", "");
+        t.q.paused = true;
+        var slot = t.local();
+        slot.on = on;
+        try t.expectFailed(&.{slot}, constants.encoder_error);
+        try std.testing.expectEqual(Job.State.waiting, t.q.jobs.items[1].state);
     }
 }
 
-test "a job waits while another device might meet it or capabilities are unknown" {
-    const gpa = std.testing.allocator;
-    var caps = try testCaps(gpa);
-    defer caps.deinit(gpa);
-    var q: Queue = .{};
-    defer q.deinit(gpa);
-    try testJob(gpa, &q, "av1", ",\"needs\":{\"encoder\":\"libsvtav1\"}");
-    try testJob(gpa, &q, "held", ",\"needs\":{\"encoder\":\"libsvtav1\"}");
-    q.jobs.items[1].held = true;
-    try std.testing.expect(!(try plan(gpa, &q, .{ .list = &local_and_phone }, caps, true)).failed);
-    try std.testing.expect(!(try plan(gpa, &q, .{ .list = &only_phone }, caps, true)).failed);
-    try std.testing.expect(!(try plan(gpa, &q, .{}, .{}, true)).failed);
-    try std.testing.expect((try plan(gpa, &q, .{}, caps, true)).failed);
-    try std.testing.expectEqual(Job.State.failed, q.jobs.items[0].state);
-    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[1].state);
+test "a job waits while a device that is off or not known yet might meet it, a held one always" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("held", needs_av1);
+    t.q.jobs.items[0].held = true;
+    try t.add("av1", needs_av1);
+    const unknown: Slot = .{ .name = "phone", .caps = .{}, .on = false };
+    try std.testing.expect(!(try t.pass(&.{ t.local(), unknown }, 0)).failed);
+    try std.testing.expect(!(try t.pass(&.{ t.local(), unknown }, 1_000_000)).failed);
+    try std.testing.expect((try t.pass(&.{t.local()}, 0)).failed);
+    try std.testing.expectEqual(Job.State.waiting, t.q.jobs.items[0].state);
 }
 
-test "a job pinned to local fails when local misses its needs, whatever else is listed" {
+test "a pinned job fails when its device misses its needs or isn't listed, but not before the list is known" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", needs_av1 ++ ",\"device\":\"local\"");
+    try t.expectFailed(&.{ t.local(), .{ .name = "phone", .caps = .{} } }, constants.encoder_error);
+    try t.add("b", ",\"device\":\"phone\"");
+    const early = try plan(t.arena.allocator(), std.testing.allocator, &t.q, &.{t.local()}, false, 60, 0);
+    try std.testing.expect(!early.failed);
+    try std.testing.expect((try t.pass(&.{t.local()}, 0)).failed);
+}
+
+test "a job only unreachable devices meet fails after the grace, which a paused queue stops" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", "");
+    var away = t.phone();
+    away.free = false;
+    away.is_unreachable = true;
+    try std.testing.expect(!(try t.pass(&.{away}, 1000)).failed);
+    try std.testing.expect(!(try t.pass(&.{away}, 60_999)).failed);
+    t.q.paused = true;
+    try std.testing.expect(!(try t.pass(&.{away}, 61_000)).failed);
+    t.q.paused = false;
+    try std.testing.expect(!(try t.pass(&.{away}, 61_000)).failed);
+    try std.testing.expect((try t.pass(&.{away}, 121_000)).failed);
+    try std.testing.expectEqualStrings(constants.unreachable_error, t.q.jobs.items[0].error_text.?);
+}
+
+test "a job that names other files stays on this machine" {
     const gpa = std.testing.allocator;
-    var caps = try testCaps(gpa);
-    defer caps.deinit(gpa);
-    var q: Queue = .{};
-    defer q.deinit(gpa);
-    try testJob(gpa, &q, "a", ",\"needs\":{\"features\":[\"teleport\"]},\"device\":\"local\"");
-    try testJob(gpa, &q, "b", ",\"needs\":{\"features\":[\"teleport\"]},\"device\":\"phone\"");
-    try std.testing.expect((try plan(gpa, &q, .{ .list = &local_and_phone }, caps, true)).failed);
-    try std.testing.expectEqual(Job.State.failed, q.jobs.items[0].state);
-    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[1].state);
+    var t = try TestQueue.init();
+    defer t.deinit();
+    var job = try test_util.job(gpa,
+        \\{"id":"a","owner":1,"args":["ffmpeg","-vf","subtitles=/a.ass"],"input":{"path":"p"},"temp":"t"}
+    );
+    defer job.deinit(gpa);
+    _ = try t.q.submit(gpa, &job, null);
+    try t.expectStarts(&.{ t.phone(), t.local() }, &.{.{ .slot = 1, .job = 0 }});
+    try t.expectFailed(&.{t.phone()}, constants.args_error);
 }
 
 test "a job whose needs cannot be read fails" {
-    const gpa = std.testing.allocator;
-    var q: Queue = .{};
-    defer q.deinit(gpa);
-    try testJob(gpa, &q, "a", ",\"needs\":{\"encoder\":[1]}");
-    try std.testing.expect((try plan(gpa, &q, .{}, .{}, true)).failed);
-    try std.testing.expectEqual(Job.State.failed, q.jobs.items[0].state);
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", ",\"needs\":{\"encoder\":[1]}");
+    try t.expectFailed(&.{t.local()}, constants.encoder_error);
 }

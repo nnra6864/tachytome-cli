@@ -7,25 +7,36 @@ const Channel = @import("Channel.zig");
 const constants = @import("constants.zig");
 const keys = @import("keys.zig");
 const pairing = @import("pairing.zig");
+const wire = @import("wire.zig");
 
 const Session = @This();
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// First byte of every frame's plaintext.
-const Type = enum(u8) { ping = 0, pong = 1, status = 2, unpair = 3, _ };
+/// First byte of every frame's plaintext. 4 to 12 are the ones of `wire.Kind`.
+const Type = enum(u8) { ping = 0, pong = 1, status = 2, unpair = 3, chunk = 13, _ };
 
 /// The device's answer to the key id.
 const Answer = enum(u8) { go_on = 0, unknown_key = 1, _ };
 
-/// What a peer sent, apart from pings, which are answered here.
+/// Part of a job's input or output.
+pub const Chunk = struct {
+    id: []const u8,
+    offset: u64,
+    data: []const u8,
+};
+
+/// What a peer sent, apart from pings, which are answered here. Slices are valid until the next message.
 pub const Message = union(enum) {
-    /// JSON of `device_status`, valid until the next message.
+    /// JSON of `device_status`.
     status: []const u8,
     /// The answer to a ping of ours took this long.
     rtt_ms: u32,
     /// The peer forgot the key and wants this side to do the same.
     unpair,
+    /// About a job, `body` is the JSON `wire` describes.
+    job: struct { kind: wire.Kind, body: []const u8 },
+    chunk: Chunk,
 };
 
 /// `UnknownKey` is a device that no longer has this key, `Dropped` a peer that went silent.
@@ -40,7 +51,14 @@ pub const Timing = struct {
 };
 
 const ping_length = 8;
-const memory_length = Channel.scratch_length + 2 * constants.control_max_bytes;
+const never: i64 = std.math.minInt(i64);
+const memory_length = Channel.scratch_length + 2 * constants.frame_max_bytes;
+/// Type, length of the job id, the id, offset.
+const chunk_header_max = 1 + 1 + constants.job_id_max_bytes + 8;
+
+comptime {
+    std.debug.assert(chunk_header_max + constants.chunk_max_bytes <= constants.frame_max_bytes);
+}
 
 gpa: Allocator,
 io: Io,
@@ -51,7 +69,12 @@ send_buffer: []u8,
 send_mutex: Io.Mutex = .init,
 last_received_ms: std.atomic.Value(i64),
 last_ping_ms: ?i64 = null,
-unpair_sent_ms: ?i64 = null,
+unpair_sent_ms: std.atomic.Value(i64) = .init(never),
+/// Set by `wakePump`.
+pump_wake: Io.Event = .unset,
+/// Only `chunkBuffer` touches it.
+chunk_buffer: []u8 = &.{},
+closing: std.atomic.Value(bool) = .init(false),
 timing: Timing = .{},
 
 /// The host's side: version hello, kind and key id, then the handshake. `reader` and `writer` must outlive
@@ -97,38 +120,98 @@ pub fn accept(gpa: Allocator, io: Io, reader: *Io.Reader, writer: *Io.Writer, ow
 pub fn deinit(s: *Session) void {
     s.channel.deinit();
     s.gpa.free(s.memory);
+    s.gpa.free(s.chunk_buffer);
     s.* = undefined;
 }
 
-/// Runs the session until it ends and returns why. `owner.handle(Message) !void` gets every message, and
-/// `owner.tick(*Session) !void` runs about every `timing.tick_ms` on another task, to send what is due.
-/// An error from either ends the session. The first ping goes out right away, so the round trip time is known early.
+/// Runs the session until it ends and returns why. Calls `owner`, an error from any of these ends the session:
+/// - `handle(*Session, Message) !void` for every message.
+/// - `tick(*Session) !void` about every `timing.tick_ms`, on another task, to send what is due.
+/// - `pump(*Session) !void` after `wakePump`, on a third task, to send files, which may take long.
+/// The first ping goes out right away, so the round trip time is known early.
 pub fn run(s: *Session, owner: anytype) anyerror {
     const Loops = struct {
         fn listen(session: *Session, o: @TypeOf(owner)) anyerror {
             while (true) {
                 const message = session.receive() catch |e| return e;
-                o.handle(message) catch |e| return e;
+                o.handle(session, message) catch |e| return e;
             }
         }
 
         fn tend(session: *Session, o: @TypeOf(owner)) anyerror {
             while (true) {
-                session.keepAlive() catch |e| return e;
+                session.ping() catch |e| return e;
                 o.tick(session) catch |e| return e;
                 session.io.sleep(.fromMilliseconds(session.timing.tick_ms), .awake) catch |e| return e;
             }
         }
+
+        fn pump(session: *Session, o: @TypeOf(owner)) anyerror {
+            while (true) {
+                session.pump_wake.wait(session.io) catch |e| return e;
+                session.pump_wake.reset();
+                o.pump(session) catch |e| return e;
+            }
+        }
+
+        // Sends nothing itself: a peer that vanished can leave every other task stuck in a send.
+        fn watch(session: *Session) anyerror {
+            while (true) {
+                if (session.closing.load(.acquire)) return error.Closed;
+                if (session.isSilent()) return error.Dropped;
+                session.io.sleep(.fromMilliseconds(session.timing.tick_ms), .awake) catch |e| return e;
+            }
+        }
     };
-    const Outcome = union(enum) { listen: anyerror, tend: anyerror };
-    var buffer: [2]Outcome = undefined;
+    const Outcome = union(enum) { listen: anyerror, tend: anyerror, pump: anyerror, watch: anyerror };
+    var buffer: [4]Outcome = undefined;
     var select: Io.Select(Outcome) = .init(s.io, &buffer);
     defer select.cancelDiscard();
     select.concurrent(.listen, Loops.listen, .{ s, owner }) catch |e| return e;
     select.concurrent(.tend, Loops.tend, .{ s, owner }) catch |e| return e;
+    select.concurrent(.pump, Loops.pump, .{ s, owner }) catch |e| return e;
+    select.concurrent(.watch, Loops.watch, .{s}) catch |e| return e;
     return switch (select.await() catch |e| return e) {
         inline else => |reason| reason,
     };
+}
+
+/// Makes `run` return `error.Closed` soon, from any task.
+pub fn close(s: *Session) void {
+    s.closing.store(true, .release);
+}
+
+/// Has `owner.pump` called soon, from any task.
+pub fn wakePump(s: *Session) void {
+    s.pump_wake.set(s.io);
+}
+
+/// Room for a chunk read from a file. Only for `owner.pump`.
+pub fn chunkBuffer(s: *Session) Allocator.Error![]u8 {
+    if (s.chunk_buffer.len == 0) s.chunk_buffer = try s.gpa.alloc(u8, constants.chunk_max_bytes);
+    return s.chunk_buffer;
+}
+
+/// Sends a message of `wire` as JSON.
+pub fn sendJob(s: *Session, kind: wire.Kind, message: anytype) !void {
+    const text = try wire.render(s.gpa, message);
+    defer s.gpa.free(text);
+    return s.sendJobText(kind, text);
+}
+
+/// Sends JSON of `wire` that is rendered already, empty for the kinds without a body.
+pub fn sendJobText(s: *Session, kind: wire.Kind, text: []const u8) !void {
+    return s.send(@fromBackingInt(@backingInt(kind)), text);
+}
+
+/// Sends part of a file of the job `id`, at most `constants.chunk_max_bytes`.
+pub fn sendChunk(s: *Session, id: []const u8, offset: u64, data: []const u8) !void {
+    var header: [chunk_header_max - 1]u8 = undefined;
+    var writer: Io.Writer = .fixed(&header);
+    try writer.writeByte(@intCast(id.len));
+    try writer.writeAll(id);
+    try writer.writeInt(u64, offset, .little);
+    try s.sendParts(.chunk, writer.buffered(), data);
 }
 
 /// Sends the JSON of a status.
@@ -139,8 +222,8 @@ pub fn sendStatus(s: *Session, text: []const u8) !void {
 /// Tells the peer to forget the key, once. It closes the connection when it did, `run` gives up waiting for
 /// that after `timing.unpair_wait_ms`. Only call it from `tick`.
 pub fn sendUnpair(s: *Session) !void {
-    if (s.unpair_sent_ms != null) return;
-    s.unpair_sent_ms = s.nowMs();
+    if (s.unpair_sent_ms.load(.monotonic) != never) return;
+    s.unpair_sent_ms.store(s.nowMs(), .monotonic);
     try s.send(.unpair, "");
 }
 
@@ -153,8 +236,8 @@ fn open(gpa: Allocator, io: Io, reader: *Io.Reader, writer: *Io.Writer, bound: [
         .io = io,
         .channel = try handshake(io, reader, writer, memory[0..Channel.scratch_length], bound, psk),
         .memory = memory,
-        .receive_buffer = buffers[0..constants.control_max_bytes],
-        .send_buffer = buffers[constants.control_max_bytes..],
+        .receive_buffer = buffers[0..constants.frame_max_bytes],
+        .send_buffer = buffers[constants.frame_max_bytes..],
         .last_received_ms = .init(Io.Clock.awake.now(io).toMilliseconds()),
     };
 }
@@ -177,17 +260,32 @@ fn receive(s: *Session) !Message {
             },
             .status => return .{ .status = body },
             .unpair => return .unpair,
+            .chunk => return .{ .chunk = try readChunk(body) },
             // A newer peer may know more messages.
-            _ => {},
+            _ => |other| if (std.enums.fromInt(wire.Kind, @backingInt(other))) |kind| {
+                return .{ .job = .{ .kind = kind, .body = body } };
+            },
         }
     }
 }
 
-fn keepAlive(s: *Session) !void {
+fn readChunk(body: []const u8) !Chunk {
+    var reader: Io.Reader = .fixed(body);
+    const id = reader.take(reader.takeByte() catch return error.BadMessage) catch return error.BadMessage;
+    const offset = reader.takeInt(u64, .little) catch return error.BadMessage;
+    return .{ .id = id, .offset = offset, .data = reader.buffered() };
+}
+
+fn isSilent(s: *const Session) bool {
     const now_ms = s.nowMs();
-    if (s.unpair_sent_ms) |sent_ms| if (now_ms - sent_ms >= s.timing.unpair_wait_ms) return error.Dropped;
+    const unpair_sent_ms = s.unpair_sent_ms.load(.monotonic);
+    if (unpair_sent_ms != never and now_ms - unpair_sent_ms >= s.timing.unpair_wait_ms) return true;
+    return now_ms - s.last_received_ms.load(.monotonic) >= s.timing.drop_after_ms;
+}
+
+fn ping(s: *Session) !void {
+    const now_ms = s.nowMs();
     const last_received_ms = s.last_received_ms.load(.monotonic);
-    if (now_ms - last_received_ms >= s.timing.drop_after_ms) return error.Dropped;
     if (s.last_ping_ms) |last_ping_ms| {
         if (now_ms - @max(last_received_ms, last_ping_ms) < s.timing.ping_after_ms) return;
     }
@@ -197,14 +295,20 @@ fn keepAlive(s: *Session) !void {
     try s.send(.ping, &body);
 }
 
-/// Both tasks of `run` send: pongs come from the one that receives.
 fn send(s: *Session, kind: Type, body: []const u8) !void {
-    if (body.len >= s.send_buffer.len) return error.FrameTooLarge;
+    return s.sendParts(kind, "", body);
+}
+
+/// All tasks of `run` send: pongs come from the one that receives.
+fn sendParts(s: *Session, kind: Type, header: []const u8, body: []const u8) !void {
+    const length = 1 + header.len + body.len;
+    if (length > s.send_buffer.len) return error.FrameTooLarge;
     try s.send_mutex.lock(s.io);
     defer s.send_mutex.unlock(s.io);
     s.send_buffer[0] = @backingInt(kind);
-    @memcpy(s.send_buffer[1..][0..body.len], body);
-    try s.channel.send(s.send_buffer[0 .. 1 + body.len]);
+    @memcpy(s.send_buffer[1..][0..header.len], header);
+    @memcpy(s.send_buffer[1 + header.len ..][0..body.len], body);
+    try s.channel.send(s.send_buffer[0..length]);
 }
 
 fn nowMs(s: *const Session) i64 {
@@ -238,6 +342,8 @@ fn readName(reader: *Io.Reader, buffer: *[constants.name_max_bytes]u8) ![]const 
 
 const test_psk: [keys.psk_length]u8 = @splat(7);
 
+const test_chunk_offset: u64 = 1 << 40;
+
 const quick: Timing = .{ .ping_after_ms = 50, .drop_after_ms = 300, .unpair_wait_ms = 200, .tick_ms = 5 };
 
 /// One end of a loopback connection with the owner a session needs.
@@ -249,6 +355,9 @@ const TestEnd = struct {
     session: Session,
     status: ?[]const u8 = null,
     leave: bool = false,
+    send_chunk: bool = false,
+    /// Keep sending chunks nobody reads.
+    flood: bool = false,
     pongs: std.atomic.Value(u32) = .init(0),
     got_status: std.atomic.Value(bool) = .init(false),
     end_after_pongs: u32 = std.math.maxInt(u32),
@@ -260,7 +369,7 @@ const TestEnd = struct {
         end.writer = stream.writer(io, &end.buffers[1]);
     }
 
-    pub fn handle(end: *TestEnd, message: Message) !void {
+    pub fn handle(end: *TestEnd, _: *Session, message: Message) !void {
         switch (message) {
             .status => |text| {
                 try std.testing.expectEqualStrings("{}", text);
@@ -268,10 +377,34 @@ const TestEnd = struct {
             },
             .rtt_ms => if (end.pongs.fetchAdd(1, .monotonic) + 1 >= end.end_after_pongs) return error.Enough,
             .unpair => return error.Unpaired,
+            .job => |job| {
+                try std.testing.expectEqual(wire.Kind.listed, job.kind);
+                try std.testing.expectEqual(0, job.body.len);
+            },
+            .chunk => |chunk| {
+                try std.testing.expectEqualStrings("job", chunk.id);
+                try std.testing.expectEqual(test_chunk_offset, chunk.offset);
+                try std.testing.expectEqual(constants.chunk_max_bytes, chunk.data.len);
+                return error.GotChunk;
+            },
+        }
+    }
+
+    pub fn pump(end: *TestEnd, s: *Session) !void {
+        const buffer = try s.chunkBuffer();
+        @memset(buffer, 1);
+        while (true) {
+            try s.sendChunk("job", test_chunk_offset, buffer);
+            if (!end.flood) return;
         }
     }
 
     pub fn tick(end: *TestEnd, s: *Session) !void {
+        if (end.send_chunk) {
+            try s.sendJobText(.listed, "");
+            s.wakePump();
+        }
+        end.send_chunk = false;
         if (end.leave) try s.sendUnpair();
         if (end.status) |text| try s.sendStatus(text);
         end.status = null;
@@ -360,6 +493,36 @@ test "a peer that goes silent is dropped" {
     defer link.device.session.deinit();
     defer link.host.close();
     defer link.device.close();
+    try std.testing.expectEqual(error.Dropped, link.host.session.run(&link.host));
+}
+
+test "a whole chunk arrives with its job and offset" {
+    const io = std.testing.io;
+    var link: TestLink = undefined;
+    try link.init();
+    defer link.deinit();
+    try link.open();
+    defer link.host.session.deinit();
+    defer link.device.session.deinit();
+    defer link.host.close();
+    link.host.send_chunk = true;
+    var host = try io.concurrent(TestEnd.runSession, .{&link.host});
+    try std.testing.expectEqual(error.GotChunk, link.device.session.run(&link.device));
+    link.device.close();
+    try std.testing.expect(host.await(io) != error.Dropped);
+}
+
+test "a peer that goes silent is dropped, also while a send to it is stuck" {
+    var link: TestLink = undefined;
+    try link.init();
+    defer link.deinit();
+    try link.open();
+    defer link.host.session.deinit();
+    defer link.device.session.deinit();
+    defer link.host.close();
+    defer link.device.close();
+    link.host.send_chunk = true;
+    link.host.flood = true;
     try std.testing.expectEqual(error.Dropped, link.host.session.run(&link.host));
 }
 
