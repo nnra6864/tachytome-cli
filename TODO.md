@@ -81,3 +81,9 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [ ] `rename` request: a device's key and entry take a new name, e.g. two Termux phones both called `localhost`.
 - [ ] Pairing a name that already has a key never overwrites it: the host keeps the new key in memory, `pairing.json` says so, and Tachytome asks to overwrite, rename or cancel.
 - [?] The same on the device's side, which may be headless with no one to ask.
+
+## Loose ends
+- [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.
+- [ ] A device with no key closes its port after a wrong code, so the host's retry says `unreachable` instead of `wrong_code` or `not_open`.
+- [ ] A pairing `last` from the same unix second as the daemon's start counts as fresh.
+- [ ] One `zig build test` run failed right after the port change, the last test running was the log rotation test. 38 runs since passed, find it if it fails again.
