@@ -33,6 +33,15 @@ pub const status_name = "daemon.json";
 /// Pairing file read by Tachytome.
 pub const pairing_name = "pairing.json";
 
+/// This install's id, see `peer_id_length`.
+pub const id_name = "id.json";
+
+/// Version of the id file format.
+pub const id_version: u32 = 1;
+
+/// Length of the random id an install tells its peers when pairing.
+pub const peer_id_length = 16;
+
 /// Folder of the paired devices' key files inside the daemon folder.
 pub const keys_dir_name = "keys";
 

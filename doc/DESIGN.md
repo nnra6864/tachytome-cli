@@ -61,6 +61,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.  |
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                           |
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.    |
+| `daemon/id.json`        | daemon | This install's random id, see Ids.                                          |
 | `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.             |
 | `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.           |
 | `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.     |
@@ -245,30 +246,38 @@ Unknown types are ignored.
 1. The device opens pairing (`tachytome pair`, or Tachytome's device list sending `pair_code`), and shows a 6 digit code, valid for 2 minutes.
 2. On the host the user enters the device's address and the code.
 3. The daemons run CPace over Ristretto255 (`CPACE-RISTRETTO255-SHA512`, initiator-responder, the host initiates), with the code as the password, then confirm with a MAC both ways.
-4. The host sends a fresh 32 byte PSK under the CPace key, the device stores it and answers, then the host stores it, unless that name has a key already, see pairing.json.
+4. The host sends a fresh 32 byte PSK and its id under the CPace key, the device stores them and answers with its own id, then the host stores the key, unless another device has that name, see pairing.json.
 
 A wrong code closes the pairing window, so a code can be guessed once, not a million times. Checked against the CPace draft's Ristretto255 test vectors.
 
 A device's name is its hostname, letters, digits, `.`, `_` and `-` kept, anything else becomes `-`, at most 63 bytes, `device` if empty. `local` is refused.
 The daemon listens on `TACHYTOME_PORT`, else `23800`, while a pairing window is open or it has a key.
 
-| Step           | Bytes                                                                                                              |
-|----------------|--------------------------------------------------------------------------------------------------------------------|
-| host -> device | The version hello, then `u8` kind: `1` pair (`0` is a session, see Handshake).                                     |
-| device -> host | `u8`: `0` go on, `1` pairing isn't open, `2` another pairing runs. Anything but `0`, both close.                   |
-| host -> device | `sid` (16 random bytes), `Ya`, `ADa` (the host's name).                                                            |
-| device -> host | `Yb`, `ADb` (the device's name), `Tb`. The window is used up from here, whatever comes next.                       |
-| host -> device | `Ta`, then the PSK sealed with ChaCha20-Poly1305, key `SHA-512("tachytome psk" ++ ISK)[0..32]`, nonce 0, AD `sid`. |
-| device -> host | The empty string sealed with the same key, nonce 1, AD `sid`, once the key is stored.                              |
+| Step           | Bytes                                                                                                                              |
+|----------------|------------------------------------------------------------------------------------------------------------------------------------|
+| host -> device | The version hello, then `u8` kind: `1` pair (`0` is a session, see Handshake).                                                     |
+| device -> host | `u8`: `0` go on, `1` pairing isn't open, `2` another pairing runs. Anything but `0`, both close.                                   |
+| host -> device | `sid` (16 random bytes), `Ya`, `ADa` (the host's name).                                                                            |
+| device -> host | `Yb`, `ADb` (the device's name), `Tb`. The window is used up from here, whatever comes next.                                       |
+| host -> device | `Ta`, then the PSK + the host's id sealed with ChaCha20-Poly1305, key `SHA-512("tachytome psk" ++ ISK)[0..32]`, nonce 0, AD `sid`. |
+| device -> host | The device's id sealed with the same key, nonce 1, AD `sid`, once the key is stored.                                               |
 
 CPace inputs: `CI` is `"tachytome pair"`, `sid`, `ADa` and `ADb` as above. Fields are `u16` LE length + bytes. Each side gives up after 10 s.
 A wrong tag closes the connection: the host reports `wrong_code`, the device closes the window.
 
+### Ids
+
+`daemon/id.json`, `{"version": 1, "id": "<32 hex>"}`, 16 random bytes made on the first start. Peers learn it when pairing, inside the sealed messages, and keep it with the key.
+- A peer that pairs again under an id that has a key gets the new key and keeps the name it has here, whatever its hostname or address is now. Nobody is asked.
+- It says which install a peer is, it proves nothing, the code and the key do that.
+- Without the file an install is a new one to everybody. A copy of the state dir has the same id, delete the file there.
+
 ### Keys
 
-`daemon/keys/<name>.json`, `{"version": 1, "name": "<what the peer paired as>", "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed.
+`daemon/keys/<name>.json`, `{"version": 1, "name": "<what the peer paired as>", "id": "<its id>", "psk": "<64 hex>"}`, mode `0600` in a `0700` folder, written to a temp name and renamed.
 
 The name is only this machine's name for the peer, `rename` changes it here and the peer never learns. The key, the entry in `devices.json`, and the jobs on the device or pinned to it all take the new name.
+- `name` and `id` are missing in files from before they were added, such a peer isn't recognized until it pairs again.
 - An empty `to` resets it to the name the peer paired under, which the key file keeps.
 - `to` has to be a name a device can have, see Pairing. One that is in the list or has a key already is refused, and nothing changes.
 - It worked once `devices.json` shows `to`. Tachytome sends `rename` before a `devices` with the new name, otherwise that one is a new device without a key.
@@ -286,16 +295,17 @@ The name is only this machine's name for the peer, `rename` changes it here and 
 | `not_open`    | No pairing window open on the device.     |
 | `busy`        | The device is pairing with another host.  |
 | `wrong_code`  | The code or the tag didn't match.         |
-| `name_taken`  | Paired, but that name has another key.    |
+| `name_taken`  | Paired, but another device has that name. |
 | `failed`      | Anything else, the reason is in the log.  |
 
-On the host, pairing never overwrites a key. When the device's name has one, the new key stays in memory, `taken` shows the device, and Tachytome asks:
+On the host, pairing never overwrites another device's key. When the name is taken by one, the new key stays in memory, `taken` shows the device, and Tachytome asks:
 - Overwrite: `pair_keep` with `to` the same name.
 - Rename: `pair_keep` with another `to`, or `rename` the first device and then `pair_keep` with the same name. A `to` that has a key too is refused with `name_taken` in `last`, and the device still waits.
 - Cancel: `pair_drop`. Another `pair` does the same.
 
 Once stored, `last` is `ok` with the new name. A daemon that stops forgets a waiting key, the device then has to be paired again.
-On the device's side a host that pairs under a taken name still replaces its key.
+On the device's side nobody is asked: a host whose name another one has is called by its id in hex, until it's renamed. The log says so, `last` has the host's own name.
+A taken name whose key has no id is replaced there, it may be the same host from before ids.
 
 `tachytome pair` sends `pair_code` to the running daemon, starting a plain `tachytome` in the background if none runs, prints the code, and waits for `last` to say paired (exit 0) or the window to close (exit 1).
 `unpair` deletes the key here and tells the other side, whichever of the two is the host. A device in the list that isn't connected is dialed once for it, so Tachytome sends `unpair` before a `devices` without it.

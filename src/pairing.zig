@@ -1,12 +1,13 @@
 //! The pairing exchange of "Pairing" in doc/DESIGN.md over any reader and writer pair: CPace with
-//! the device's code, then the host sends a fresh PSK sealed under the CPace key and the device
-//! acks once it stored it. Every error means the connection must be closed, timeouts are the caller's.
+//! the device's code, then the host sends a fresh PSK and its id sealed under the CPace key and the device
+//! answers with its own id once it stored them. Every error means the connection must be closed, timeouts are the caller's.
 
 const std = @import("std");
 const constants = @import("constants.zig");
 const Channel = @import("Channel.zig");
 const CPace = @import("CPace.zig");
 const Noise = @import("Noise.zig");
+const peer_id = @import("peer_id.zig");
 
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const ChaChaPoly = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
@@ -18,8 +19,9 @@ pub const psk_length = Noise.psk_length;
 pub const name_max_length = constants.name_max_bytes;
 
 const sid_length = constants.pair_sid_length;
-const sealed_psk_length = psk_length + ChaChaPoly.tag_length;
-const sealed_ack_length = ChaChaPoly.tag_length;
+const secrets_length = psk_length + constants.peer_id_length;
+const sealed_secrets_length = secrets_length + ChaChaPoly.tag_length;
+const sealed_ack_length = constants.peer_id_length + ChaChaPoly.tag_length;
 const field_length = u16;
 
 /// The device's answer to the host's kind byte.
@@ -37,9 +39,10 @@ pub const Error = error{
     BadLength,
 } || Channel.Error || CPace.Error || Noise.Error || std.Io.Reader.Error || std.Io.Writer.Error;
 
-/// The result of a pairing: the peer's name and the key. The caller stores the key, then `deinit`.
+/// The result of a pairing: the peer's name and id, and the key. The caller stores the key, then `deinit`.
 pub const Paired = struct {
     psk: [psk_length]u8,
+    id: peer_id.Id,
     name_buffer: [name_max_length]u8,
     name_length: u8,
 
@@ -71,10 +74,11 @@ pub const Accepted = struct {
     cipher: Noise.CipherState,
     sid: [sid_length]u8,
 
-    /// Sends the sealed ack the host waits for before it stores the key. Call it only once the key is stored.
-    pub fn confirm(accepted: *Accepted) Error!void {
+    /// Sends `own_id` sealed, the ack the host waits for before it stores the key. Call it only once the key is
+    /// stored.
+    pub fn confirm(accepted: *Accepted, own_id: peer_id.Id) Error!void {
         var sealed: [sealed_ack_length]u8 = undefined;
-        _ = try accepted.cipher.encrypt(&accepted.sid, "", &sealed);
+        _ = try accepted.cipher.encrypt(&accepted.sid, &own_id, &sealed);
         accepted.cipher.deinit();
         try writeField(accepted.writer, &sealed);
         try accepted.writer.flush();
@@ -87,10 +91,10 @@ pub const Accepted = struct {
     }
 };
 
-/// The host's side: version hello, kind, CPace with `code` as initiator, then sends a fresh PSK and
-/// returns once the device acked it, so the caller stores the key only then.
-pub fn dial(io: std.Io, reader: *std.Io.Reader, writer: *std.Io.Writer, code: []const u8, own_name: []const u8) Error!Paired {
-    return dialFlipping(io, reader, writer, code, own_name, null);
+/// The host's side: version hello, kind, CPace with `code` as initiator, then sends a fresh PSK with
+/// `own_id` and returns once the device acked it, so the caller stores the key only then.
+pub fn dial(io: std.Io, reader: *std.Io.Reader, writer: *std.Io.Writer, code: []const u8, own_name: []const u8, own_id: peer_id.Id) Error!Paired {
+    return dialFlipping(io, reader, writer, code, own_name, own_id, null);
 }
 
 /// The device's side, called once the listener ran `Channel.acceptHello` and read `constants.pair_kind`.
@@ -134,11 +138,15 @@ pub fn accept(
     session.verifyPeer(try readFixed(reader, CPace.tag_length)) catch return error.WrongCode;
     var cipher: Noise.CipherState = .{ .k = sealKey(&session.isk) };
     defer cipher.deinit();
-    const sealed = try readFixed(reader, sealed_psk_length);
-    _ = cipher.decrypt(&sid, &sealed, &paired.psk) catch |err| return switch (err) {
+    const sealed = try readFixed(reader, sealed_secrets_length);
+    var secrets: [secrets_length]u8 = undefined;
+    defer secureZero(u8, &secrets);
+    _ = cipher.decrypt(&sid, &sealed, &secrets) catch |err| return switch (err) {
         error.AuthenticationFailed => error.BadSeal,
         else => err,
     };
+    paired.psk = secrets[0..psk_length].*;
+    paired.id = secrets[psk_length..].*;
     return .{ .paired = paired, .writer = writer, .cipher = cipher, .sid = sid };
 }
 
@@ -158,6 +166,7 @@ fn dialFlipping(
     writer: *std.Io.Writer,
     code: []const u8,
     own_name: []const u8,
+    own_id: peer_id.Id,
     flip: ?usize,
 ) Error!Paired {
     if (!validName(own_name)) return error.BadName;
@@ -192,16 +201,17 @@ fn dialFlipping(
     io.random(&paired.psk);
     var cipher: Noise.CipherState = .{ .k = sealKey(&session.isk) };
     defer cipher.deinit();
-    var sealed: [sealed_psk_length]u8 = undefined;
-    _ = try cipher.encrypt(&sid, &paired.psk, &sealed);
+    var secrets = paired.psk ++ own_id;
+    defer secureZero(u8, &secrets);
+    var sealed: [sealed_secrets_length]u8 = undefined;
+    _ = try cipher.encrypt(&sid, &secrets, &sealed);
     if (flip) |i| sealed[i] ^= 1;
     try writeField(writer, &session.tag);
     try writeField(writer, &sealed);
     try writer.flush();
 
     const ack = try readFixed(reader, sealed_ack_length);
-    var empty: [0]u8 = .{};
-    _ = cipher.decrypt(&sid, &ack, &empty) catch |err| return switch (err) {
+    _ = cipher.decrypt(&sid, &ack, &paired.id) catch |err| return switch (err) {
         error.AuthenticationFailed => error.BadSeal,
         else => err,
     };
@@ -246,6 +256,8 @@ fn readName(reader: *std.Io.Reader, buffer: *[name_max_length]u8) Error!u8 {
 }
 
 const test_code = "123456";
+const test_host_id: peer_id.Id = @splat(1);
+const test_device_id: peer_id.Id = @splat(2);
 
 const Link = struct {
     io: std.Io,
@@ -296,7 +308,7 @@ const Link = struct {
     }
 
     fn dialWith(link: *Link, code: []const u8, flip: ?usize) Error!Paired {
-        return dialFlipping(link.io, &link.client_reader.interface, &link.client_writer.interface, code, "host", flip);
+        return dialFlipping(link.io, &link.client_reader.interface, &link.client_writer.interface, code, "host", test_host_id, flip);
     }
 };
 
@@ -322,7 +334,7 @@ const Device = struct {
         var accepted = try accept(device.link.io, reader, writer, device.window, "device", &device.used);
         defer accepted.deinit();
         device.paired = accepted.paired;
-        try accepted.confirm();
+        try accepted.confirm(test_device_id);
     }
 };
 
@@ -331,7 +343,7 @@ fn startDevice(link: *Link, device: *Device, window: Window) !std.Thread {
     return std.Thread.spawn(.{}, Device.run, .{device});
 }
 
-test "a pairing gives both sides the same fresh key and each other's names" {
+test "a pairing gives both sides the same fresh key and each other's names and ids" {
     var link: Link = undefined;
     try link.start();
     defer link.deinit();
@@ -348,6 +360,8 @@ test "a pairing gives both sides the same fresh key and each other's names" {
     try std.testing.expect(!std.mem.allEqual(u8, &paired.psk, 0));
     try std.testing.expectEqualStrings("device", paired.name());
     try std.testing.expectEqualStrings("host", device_paired.name());
+    try std.testing.expectEqual(test_device_id, paired.id);
+    try std.testing.expectEqual(test_host_id, device_paired.id);
 }
 
 test "a wrong code fails the host with wrong_code and uses up the device's window" {
@@ -427,14 +441,14 @@ test "the host refuses a device name it may not store" {
     var reader: std.Io.Reader = .fixed(in.buffered());
     var output: [256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&output);
-    try std.testing.expectError(error.BadName, dial(std.testing.io, &reader, &writer, test_code, "host"));
+    try std.testing.expectError(error.BadName, dial(std.testing.io, &reader, &writer, test_code, "host", test_host_id));
 }
 
 test "an own name that may not be sent fails before anything is written" {
     var reader: std.Io.Reader = .fixed("");
     var output: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&output);
-    try std.testing.expectError(error.BadName, dial(std.testing.io, &reader, &writer, test_code, "local"));
+    try std.testing.expectError(error.BadName, dial(std.testing.io, &reader, &writer, test_code, "local", test_host_id));
     try std.testing.expectEqual(0, writer.buffered().len);
 }
 

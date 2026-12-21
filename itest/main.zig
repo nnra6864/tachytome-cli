@@ -636,6 +636,19 @@ test "a second device with a taken name waits until it's dropped, kept under ano
     defer h.gpa.free(kept);
     try expectSameKey(kept, h, "phone-2");
 
+    // Pairing it again asks nothing, it stays phone-2.
+    try second.send("pair_code", "");
+    const code = try second.pairingCode();
+    try h.pairWith(pair_command_port, &code);
+    try second.waitPairing(.closed);
+    try h.waitPairing(.paired);
+    const again = try expectOneKey(&second);
+    defer h.gpa.free(again);
+    try std.testing.expect(!std.mem.eql(u8, kept, again));
+    try waitSameKey(again, h, "phone-2");
+    try expectSameKey(first, h, hostname);
+
+    try h.send("unpair", "\"name\":\"phone-2\"");
     try pairTaken(h, &second);
     const replace = try std.fmt.allocPrint(h.gpa, "\"to\":\"{s}\"", .{hostname});
     defer h.gpa.free(replace);
@@ -655,6 +668,18 @@ fn pairTaken(h: *Harness, device: *Harness) !void {
     try h.waitPairing(.taken);
     try h.waitPairing(.{ .error_is = "name_taken" });
     try device.waitPairing(.closed);
+}
+
+/// Like `expectSameKey`, the host stores a key a moment after the device.
+fn waitSameKey(psk: []const u8, h: *Harness, name: []const u8) !void {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        return expectSameKey(psk, h, name) catch |e| {
+            if (tries >= 50) return e;
+            try h.sleep(100);
+            continue;
+        };
+    }
 }
 
 fn expectSameKey(psk: []const u8, h: *Harness, name: []const u8) !void {

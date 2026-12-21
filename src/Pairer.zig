@@ -1,6 +1,6 @@
 //! The host's side of pairing: pairs with one device at a time on its own task, connecting and the exchange
-//! each with their own time limit, and stores the key once the device acked it, unless its name has another one. `poll`
-//! from the main loop takes the outcome. Must not move while a pairing runs.
+//! each with their own time limit, and stores the key once the device acked it, unless another device has its name.
+//! A device that is paired already keeps the name it has here. `poll` from the main loop takes the outcome. Must not move while a pairing runs.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -8,6 +8,7 @@ const deadline = @import("deadline.zig");
 const keys = @import("keys.zig");
 const pairing = @import("pairing.zig");
 const pairing_file = @import("pairing_file.zig");
+const peer_id = @import("peer_id.zig");
 const tcp = @import("tcp.zig");
 const Window = @import("Window.zig");
 
@@ -32,16 +33,17 @@ task: ?Io.Future(void) = null,
 done: std.atomic.Value(bool) = .init(false),
 keys_dir: Io.Dir = undefined,
 own_name: []const u8 = "",
+own_id: peer_id.Id = undefined,
 address_buffer: [constants.address_max_bytes]u8 = undefined,
 address_length: usize = 0,
 code: [Window.code_length]u8 = @splat(0),
-/// The new key when the outcome is `name_taken`, whoever polls that takes it with `takeKept`.
-kept: ?[keys.psk_length]u8 = null,
+/// The device and its new key when the outcome is `name_taken`, whoever polls that takes it with `takeKept`.
+kept: ?pairing.Paired = null,
 result: Result = .{ .outcome = .{ .error_kind = null }, .reason = null },
 
 /// Starts pairing with the device at `device_address` (`host`, `host:port` or `[ipv6]:port`) under `own_name`,
-/// which must outlive the pairing, and stores the key in `keys_dir`.
-pub fn start(p: *Pairer, io: Io, keys_dir: Io.Dir, own_name: []const u8, device_address: []const u8, code: []const u8) StartError!void {
+/// which must outlive the pairing, and `own_id`, and stores the key in `keys_dir`.
+pub fn start(p: *Pairer, io: Io, keys_dir: Io.Dir, own_name: []const u8, own_id: peer_id.Id, device_address: []const u8, code: []const u8) StartError!void {
     if (p.task != null) return error.Busy;
     if (device_address.len > p.address_buffer.len) return error.BadAddress;
     if (code.len != Window.code_length) return error.BadCode;
@@ -51,6 +53,7 @@ pub fn start(p: *Pairer, io: Io, keys_dir: Io.Dir, own_name: []const u8, device_
     @memcpy(&p.code, code);
     p.keys_dir = keys_dir;
     p.own_name = own_name;
+    p.own_id = own_id;
     p.done.store(false, .monotonic);
     p.task = io.concurrent(work, .{ p, io }) catch |e| {
         secureZero(u8, &p.code);
@@ -76,11 +79,11 @@ pub fn poll(p: *Pairer, io: Io) ?Result {
     return p.result;
 }
 
-/// The key that wasn't stored because its name has one, null if there is none. The caller zeroes it.
-pub fn takeKept(p: *Pairer) ?[keys.psk_length]u8 {
-    const psk = p.kept;
+/// The device whose key wasn't stored because its name has one, null if there is none. The caller calls `deinit`.
+pub fn takeKept(p: *Pairer) ?pairing.Paired {
+    const paired = p.kept;
     p.zeroKept();
-    return psk;
+    return paired;
 }
 
 /// Cancels a running pairing, which ends it at once, and zeroes the code.
@@ -92,7 +95,7 @@ pub fn deinit(p: *Pairer, io: Io) void {
 }
 
 fn zeroKept(p: *Pairer) void {
-    if (p.kept) |*psk| secureZero(u8, psk);
+    if (p.kept) |*paired| paired.deinit();
     p.kept = null;
 }
 
@@ -122,15 +125,21 @@ fn exchange(p: *Pairer, io: Io, stream: Io.net.Stream, peer: *Window.Outcome) !v
     defer secureZero(u8, std.mem.asBytes(&buffers));
     var stream_reader = stream.reader(io, &buffers[0]);
     var stream_writer = stream.writer(io, &buffers[1]);
-    var paired = try pairing.dial(io, &stream_reader.interface, &stream_writer.interface, &p.code, p.own_name);
+    var paired = try pairing.dial(io, &stream_reader.interface, &stream_writer.interface, &p.code, p.own_name, p.own_id);
     defer paired.deinit();
+    if (try keys.findPeer(io, p.keys_dir, paired.id)) |found| {
+        var known = found;
+        defer known.deinit();
+        peer.* = .ok(known.name());
+        return keys.savePaired(io, p.keys_dir, known.name(), &paired);
+    }
     peer.* = .ok(paired.name());
     if (try hasKey(io, p.keys_dir, paired.name())) {
-        p.kept = paired.psk;
+        p.kept = paired;
         peer.error_kind = .name_taken;
         return;
     }
-    try keys.save(io, p.keys_dir, paired.name(), paired.psk);
+    try keys.savePaired(io, p.keys_dir, paired.name(), &paired);
 }
 
 /// A key file that can't be used doesn't count.
@@ -171,8 +180,8 @@ test "a refused connection is unreachable at once" {
     var address_buf: [32]u8 = undefined;
     const target = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port_number});
     const started = Io.Clock.awake.now(io).toMilliseconds();
-    try p.start(io, tmp.dir, "host", target, "123456");
-    try std.testing.expectError(error.Busy, p.start(io, tmp.dir, "host", target, "123456"));
+    try p.start(io, tmp.dir, "host", @splat(1), target, "123456");
+    try std.testing.expectError(error.Busy, p.start(io, tmp.dir, "host", @splat(1), target, "123456"));
     const result = while (true) {
         if (p.poll(io)) |r| break r;
         try io.sleep(.fromMilliseconds(5), .awake);
@@ -185,6 +194,6 @@ test "a refused connection is unreachable at once" {
 test "a code that cannot match is refused before dialing" {
     var p: Pairer = .{};
     defer p.deinit(std.testing.io);
-    try std.testing.expectError(error.BadCode, p.start(std.testing.io, undefined, "host", "nas", "12345"));
-    try std.testing.expectError(error.BadCode, p.start(std.testing.io, undefined, "host", "nas", "12345a"));
+    try std.testing.expectError(error.BadCode, p.start(std.testing.io, undefined, "host", @splat(1), "nas", "12345"));
+    try std.testing.expectError(error.BadCode, p.start(std.testing.io, undefined, "host", @splat(1), "nas", "12345a"));
 }

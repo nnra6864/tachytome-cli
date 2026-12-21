@@ -12,6 +12,7 @@ const Hosts = @import("Hosts.zig");
 const keys = @import("keys.zig");
 const log = @import("log.zig");
 const pairing = @import("pairing.zig");
+const peer_id = @import("peer_id.zig");
 const Session = @import("Session.zig");
 const tcp = @import("tcp.zig");
 const Window = @import("Window.zig");
@@ -29,14 +30,15 @@ window: *Window,
 hosts: *Hosts,
 keys_dir: Io.Dir,
 own_name: []const u8,
+own_id: peer_id.Id,
 
 /// Without it a restart within a minute of a pairing cannot bind, the old connections sit in TIME_WAIT.
 /// On Windows SO_REUSEADDR would let another process share the port, so it stays off there.
 const reuse_address = builtin.os.tag != .windows;
 
 /// Opens `port_number` (0 picks a free one) and starts accepting. Connections that pair claim `window`, store the
-/// key in `keys_dir` and pair under `own_name`, which must outlive the listener. Sessions go to `hosts`.
-pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, hosts: *Hosts, keys_dir: Io.Dir, own_name: []const u8) !void {
+/// key in `keys_dir` and pair under `own_name`, which must outlive the listener, and `own_id`. Sessions go to `hosts`.
+pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, hosts: *Hosts, keys_dir: Io.Dir, own_name: []const u8, own_id: peer_id.Id) !void {
     const address: Io.net.IpAddress = .{ .ip4 = .unspecified(port_number) };
     listener.* = .{
         .server = try address.listen(io, .{ .reuse_address = reuse_address }),
@@ -46,6 +48,7 @@ pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, hos
         .hosts = hosts,
         .keys_dir = keys_dir,
         .own_name = own_name,
+        .own_id = own_id,
     };
     errdefer listener.server.deinit(io);
     listener.accept_task = try io.concurrent(acceptLoop, .{ listener, io });
@@ -132,18 +135,47 @@ fn pair(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer) !vo
         return e;
     };
     defer accepted.deinit();
-    const peer = accepted.paired.name();
-    keys.save(io, listener.keys_dir, peer, accepted.paired.psk) catch |e| {
+    listener.store(io, &accepted) catch |e| {
         listener.window.release(io, taken, used, failure(e));
         return e;
     };
-    accepted.confirm() catch |e| {
-        // The host stores the key only after this ack, so it has none: drop ours to match.
-        _ = keys.remove(io, listener.keys_dir, peer) catch |re| log.warn("cannot drop the key of {s}: {t}", .{ peer, re });
-        listener.window.release(io, taken, used, failure(e));
+    listener.window.release(io, taken, used, .ok(accepted.paired.name()));
+}
+
+/// Stores the key of the host that paired, then acks it.
+fn store(listener: *Listener, io: Io, accepted: *pairing.Accepted) !void {
+    const host = &accepted.paired;
+    const id_name = peer_id.toHex(host.id);
+    var known = try keys.findPeer(io, listener.keys_dir, host.id);
+    defer if (known) |*found| found.deinit();
+    const name = if (known) |*found| found.name() else if (try listener.isTaken(io, host.name())) &id_name else host.name();
+    var before = keys.read(io, listener.keys_dir, name) catch |e| switch (e) {
+        error.BadKey => null,
+        else => return e,
+    };
+    defer if (before) |*found| found.deinit();
+    try keys.savePaired(io, listener.keys_dir, name, host);
+    accepted.confirm(listener.own_id) catch |e| {
+        // The host stores the key only after this ack, so it still has the earlier one, if any: go back to match.
+        listener.undo(io, name, if (before) |*found| found else null) catch |ue| log.warn("cannot drop the key of {s}: {t}", .{ name, ue });
         return e;
     };
-    listener.window.release(io, taken, used, .ok(peer));
+    if (!std.mem.eql(u8, name, host.name())) log.info("host {s} is called {s} here", .{ host.name(), name });
+}
+
+fn undo(listener: *Listener, io: Io, name: []const u8, before: ?*const keys.Found) !void {
+    if (before) |found| return keys.restore(io, listener.keys_dir, name, found);
+    _ = try keys.remove(io, listener.keys_dir, name);
+}
+
+/// Whether another install has `name`. A key without an id may be an old one of the same host, so that doesn't count.
+fn isTaken(listener: *Listener, io: Io, name: []const u8) !bool {
+    var found = (keys.read(io, listener.keys_dir, name) catch |e| switch (e) {
+        error.BadKey => return false,
+        else => return e,
+    }) orelse return false;
+    defer found.deinit();
+    return found.peer != null;
 }
 
 fn failure(err: anyerror) Window.Outcome {

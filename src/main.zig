@@ -77,6 +77,7 @@ test {
     std.testing.refAllDecls(@import("pair_command.zig"));
     std.testing.refAllDecls(@import("pairing.zig"));
     std.testing.refAllDecls(@import("pairing_file.zig"));
+    std.testing.refAllDecls(@import("peer_id.zig"));
     std.testing.refAllDecls(@import("portable.zig"));
     std.testing.refAllDecls(@import("probe.zig"));
     std.testing.refAllDecls(@import("Prober.zig"));

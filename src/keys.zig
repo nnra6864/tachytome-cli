@@ -4,6 +4,7 @@ const std = @import("std");
 const atomic_file = @import("atomic_file.zig");
 const constants = @import("constants.zig");
 const pairing = @import("pairing.zig");
+const peer_id = @import("peer_id.zig");
 
 const Io = std.Io;
 
@@ -23,6 +24,8 @@ pub const Id = [constants.key_id_length]u8;
 /// A key and the peer it is for. `deinit` zeroes the key.
 pub const Found = struct {
     psk: [psk_length]u8,
+    /// Null for a key from before peers had one.
+    peer: ?peer_id.Id = null,
     name_buffer: [constants.name_max_bytes]u8 = undefined,
     name_length: u8 = 0,
 
@@ -49,6 +52,7 @@ const KeyFile = struct {
     version: u32,
     /// What the peer called itself when it paired.
     name: ?[]const u8 = null,
+    id: ?[]const u8 = null,
     psk: []const u8,
 };
 
@@ -60,26 +64,45 @@ pub fn openDir(io: Io, daemon_dir: Io.Dir) !Io.Dir {
     });
 }
 
-/// Writes the key of `name`, which is what the peer called itself, through a temp file and a rename, replacing
-/// an earlier one.
+/// Writes the key of a peer without an id that calls itself `name`, replacing an earlier one.
 pub fn save(io: Io, keys_dir: Io.Dir, name: []const u8, psk: [psk_length]u8) !void {
-    return saveAs(io, keys_dir, name, name, psk);
+    return write(io, keys_dir, name, name, null, psk);
 }
 
-/// Like `save` for a peer that called itself `own_name` and is called `name` here.
-pub fn saveAs(io: Io, keys_dir: Io.Dir, name: []const u8, own_name: []const u8, psk: [psk_length]u8) !void {
+/// Writes the key of a peer that is called `name` here, through a temp file and a rename, replacing an earlier one.
+pub fn savePaired(io: Io, keys_dir: Io.Dir, name: []const u8, paired: *const pairing.Paired) !void {
+    return write(io, keys_dir, name, paired.name(), paired.id, paired.psk);
+}
+
+/// Puts back what `read` gave for `name`.
+pub fn restore(io: Io, keys_dir: Io.Dir, name: []const u8, found: *const Found) !void {
+    return write(io, keys_dir, name, if (found.name_length > 0) found.name() else null, found.peer, found.psk);
+}
+
+fn write(io: Io, keys_dir: Io.Dir, name: []const u8, own_name: ?[]const u8, peer: ?peer_id.Id, psk: [psk_length]u8) !void {
     var file_name_buf: [file_name_max]u8 = undefined;
     const file_name = try fileName(&file_name_buf, name);
     var hex = std.fmt.bytesToHex(psk, .lower);
     defer secureZero(u8, &hex);
     var buf: [file_buffer_size]u8 = undefined;
     defer secureZero(u8, &buf);
-    const json = std.fmt.bufPrint(&buf, "{{\"version\":{d},\"name\":\"{s}\",\"psk\":\"{s}\"}}\n", .{ constants.key_version, own_name, hex }) catch unreachable;
-    try atomic_file.writeWithPermissions(io, keys_dir, file_name, json, private_file);
+    const peer_hex: ?peer_id.Hex = if (peer) |p| peer_id.toHex(p) else null;
+    const key: KeyFile = .{ .version = constants.key_version, .name = own_name, .id = if (peer_hex) |*h| h else null, .psk = &hex };
+    var writer: Io.Writer = .fixed(&buf);
+    std.json.Stringify.value(key, .{ .emit_null_optional_fields = false }, &writer) catch unreachable;
+    writer.writeByte('\n') catch unreachable;
+    try atomic_file.writeWithPermissions(io, keys_dir, file_name, writer.buffered(), private_file);
 }
 
 /// Reads the key of `name`, null if there is none. A file that is not a valid key is `error.BadKey`.
 pub fn load(io: Io, keys_dir: Io.Dir, name: []const u8) !?[psk_length]u8 {
+    var found = try read(io, keys_dir, name) orelse return null;
+    defer found.deinit();
+    return found.psk;
+}
+
+/// Like `load`, with the peer's id and the name it called itself, empty when the file has none.
+pub fn read(io: Io, keys_dir: Io.Dir, name: []const u8) !?Found {
     var file_name_buf: [file_name_max]u8 = undefined;
     const file_name = try fileName(&file_name_buf, name);
     var buf: [file_buffer_size]u8 = undefined;
@@ -88,24 +111,16 @@ pub fn load(io: Io, keys_dir: Io.Dir, name: []const u8) !?[psk_length]u8 {
         error.FileNotFound => return null,
         else => return e,
     };
-    return (try parse(content)).psk;
+    return try parse(content);
 }
 
 /// What the peer now called `name` called itself when it paired. Null without a key, or one from before that
 /// was stored.
 pub fn ownNameOf(io: Io, keys_dir: Io.Dir, name: []const u8, out: *[constants.name_max_bytes]u8) !?[]const u8 {
-    var file_name_buf: [file_name_max]u8 = undefined;
-    const file_name = try fileName(&file_name_buf, name);
-    var buf: [file_buffer_size]u8 = undefined;
-    defer secureZero(u8, &buf);
-    const content = keys_dir.readFile(io, file_name, &buf) catch |e| switch (e) {
-        error.FileNotFound => return null,
-        else => return e,
-    };
-    var parsed = try parse(content);
-    defer secureZero(u8, &parsed.psk);
-    @memcpy(out[0..parsed.name_length], parsed.name_buffer[0..parsed.name_length]);
-    return if (parsed.name_length > 0) out[0..parsed.name_length] else null;
+    var found = try read(io, keys_dir, name) orelse return null;
+    defer found.deinit();
+    @memcpy(out[0..found.name_length], found.name());
+    return if (found.name_length > 0) out[0..found.name_length] else null;
 }
 
 /// Deletes the key of `name`, true if there was one.
@@ -156,6 +171,24 @@ pub fn id(psk: [psk_length]u8) Id {
 
 /// Finds the key `wanted` names, null if no stored key has that id. Unreadable key files are skipped.
 pub fn find(io: Io, keys_dir: Io.Dir, wanted: Id) !?Found {
+    return findWhere(io, keys_dir, wanted, hasKeyId);
+}
+
+/// Finds the key of the install `wanted`, whatever it is called here. Null if it isn't paired.
+pub fn findPeer(io: Io, keys_dir: Io.Dir, wanted: peer_id.Id) !?Found {
+    return findWhere(io, keys_dir, wanted, isPeer);
+}
+
+fn hasKeyId(found: *const Found, wanted: Id) bool {
+    return std.mem.eql(u8, &id(found.psk), &wanted);
+}
+
+fn isPeer(found: *const Found, wanted: peer_id.Id) bool {
+    return std.mem.eql(u8, &(found.peer orelse return false), &wanted);
+}
+
+/// The first key `matches` takes, with the name the peer has here.
+fn findWhere(io: Io, keys_dir: Io.Dir, wanted: anytype, comptime matches: fn (*const Found, @TypeOf(wanted)) bool) !?Found {
     // Connections look at the same time, and listing moves the position of a shared handle.
     var dir = try keys_dir.openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
@@ -163,8 +196,8 @@ pub fn find(io: Io, keys_dir: Io.Dir, wanted: Id) !?Found {
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         const name = std.mem.cutSuffix(u8, entry.name, constants.key_extension) orelse continue;
-        var found: Found = .{ .psk = (load(io, keys_dir, name) catch continue) orelse continue };
-        if (!std.mem.eql(u8, &id(found.psk), &wanted)) {
+        var found = (read(io, keys_dir, name) catch continue) orelse continue;
+        if (!matches(&found, wanted)) {
             found.deinit();
             continue;
         }
@@ -199,6 +232,10 @@ fn parse(content: []const u8) !Found {
     if (key.version != constants.key_version or key.psk.len != hex_length) return error.BadKey;
     var found: Found = .{ .psk = undefined };
     _ = std.fmt.hexToBytes(&found.psk, key.psk) catch {
+        found.deinit();
+        return error.BadKey;
+    };
+    if (key.id) |text| found.peer = peer_id.fromHex(text) orelse {
         found.deinit();
         return error.BadKey;
     };
@@ -337,6 +374,31 @@ test "find gives the key with that id and its name" {
     try std.testing.expect(try find(io, dir, id(@splat(1))) == null);
 }
 
+test "findPeer gives the key of an install under the name it has here, and restore puts one back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir = try testDir(&tmp);
+    defer dir.close(io);
+    var paired: pairing.Paired = .{ .psk = test_psk, .id = @splat(3), .name_buffer = @splat('n'), .name_length = constants.name_max_bytes };
+    try save(io, dir, "old", @splat(9));
+    try savePaired(io, dir, "localhost", &paired);
+    _ = try rename(io, dir, "localhost", "phone");
+    const found = (try findPeer(io, dir, @splat(3))).?;
+    try std.testing.expectEqualStrings("phone", found.name());
+    try std.testing.expectEqualSlices(u8, &test_psk, &found.psk);
+    try std.testing.expect(try findPeer(io, dir, @splat(4)) == null);
+
+    const before = (try read(io, dir, "phone")).?;
+    paired.psk = @splat(8);
+    try savePaired(io, dir, "phone", &paired);
+    try restore(io, dir, "phone", &before);
+    const after = (try read(io, dir, "phone")).?;
+    try std.testing.expectEqualStrings(paired.name(), after.name());
+    try std.testing.expectEqual(paired.id, after.peer.?);
+    try std.testing.expectEqualSlices(u8, &test_psk, &after.psk);
+}
+
 test "removeIfSame leaves a key a newer pairing stored" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -376,6 +438,7 @@ test "a tampered key file is an error, not null" {
         "{\"version\":2,\"psk\":\"" ++ good_hex ++ "\"}\n",
         "{\"version\":1,\"psk\":\"" ++ good_hex[2..] ++ "\"}\n",
         "{\"version\":1,\"psk\":\"zz" ++ good_hex[2..] ++ "\"}\n",
+        "{\"version\":1,\"id\":\"12\",\"psk\":\"" ++ good_hex ++ "\"}\n",
         "{\"version\":1}\n",
         "not json",
         "",

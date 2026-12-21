@@ -117,7 +117,7 @@ fn dropKept(hub: *Hub, p: *Pairing) void {
     var kept = p.takeKept() orelse return;
     defer kept.deinit();
     log.info("not keeping device {s} at {s}", .{ kept.name(), kept.address() });
-    if (hub.links) |links| links.disown(kept.name(), kept.address(), kept.psk);
+    if (hub.links) |links| links.disown(kept.name(), kept.address(), kept.paired.psk);
 }
 
 /// An empty `wanted` gives back the name it paired under. Returns true when the queue changed. A refused rename changes nothing anywhere.

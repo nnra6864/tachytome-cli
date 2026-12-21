@@ -14,6 +14,7 @@ const log = @import("log.zig");
 const Pairer = @import("Pairer.zig");
 const pairing_file = @import("pairing_file.zig");
 const pairing_rules = @import("pairing.zig");
+const peer_id = @import("peer_id.zig");
 const tcp = @import("tcp.zig");
 const Window = @import("Window.zig");
 
@@ -36,14 +37,13 @@ const Last = struct {
 
 /// A finished pairing whose name has another key, waiting for `keep` or `takeKept`.
 pub const Kept = struct {
-    psk: [keys.psk_length]u8,
-    outcome: Window.Outcome,
+    paired: pairing_rules.Paired,
     address_buffer: [constants.address_max_bytes]u8 = undefined,
     address_length: usize,
 
     /// What the device called itself.
     pub fn name(kept: *const Kept) []const u8 {
-        return kept.outcome.name();
+        return kept.paired.name();
     }
 
     /// Where it was paired.
@@ -53,7 +53,7 @@ pub const Kept = struct {
 
     /// Zeroes the key.
     pub fn deinit(kept: *Kept) void {
-        secureZero(u8, &kept.psk);
+        kept.paired.deinit();
     }
 };
 
@@ -61,6 +61,7 @@ io: Io,
 keys_dir: Io.Dir,
 own_name_buffer: [constants.name_max_bytes]u8,
 own_name_length: u8,
+own_id: peer_id.Id,
 port: u16,
 has_keys: bool,
 /// Keys were stored or deleted since the last `poll`.
@@ -75,7 +76,7 @@ last: ?Last = null,
 kept: ?Kept = null,
 dirty: bool = false,
 
-/// Opens the keys folder in `daemon_dir`. `own_name` is copied, `port` 0 picks a free one (for tests).
+/// Opens the keys folder in `daemon_dir` and reads this install's id, or makes one. `own_name` is copied, `port` 0 picks a free one (for tests).
 /// Paired hosts leave their jobs with `guests`, which must outlive it.
 pub fn init(gpa: std.mem.Allocator, io: Io, daemon_dir: Io.Dir, own_name: []const u8, port: u16, guests: *Guests) !Pairing {
     var keys_dir = try keys.openDir(io, daemon_dir);
@@ -85,6 +86,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, daemon_dir: Io.Dir, own_name: []cons
         .keys_dir = keys_dir,
         .own_name_buffer = undefined,
         .own_name_length = @intCast(own_name.len),
+        .own_id = try peer_id.own(io, daemon_dir),
         .port = port,
         .has_keys = try keys.any(io, keys_dir),
         .hosts = .init(gpa, io, keys_dir, guests),
@@ -129,7 +131,7 @@ pub fn openWindow(p: *Pairing) void {
 
 /// `pair`: starts pairing with the device at `device_address`. Refused while another pairing runs.
 pub fn pair(p: *Pairing, device_address: []const u8, code: []const u8) void {
-    p.pairer.start(p.io, p.keys_dir, p.ownName(), device_address, code) catch |e| {
+    p.pairer.start(p.io, p.keys_dir, p.ownName(), p.own_id, device_address, code) catch |e| {
         log.info("not pairing with {s}: {t}", .{ device_address, e });
         const kind: pairing_file.Error = switch (e) {
             error.Busy => .busy,
@@ -168,7 +170,7 @@ fn store(p: *Pairing, kept: *const Kept, to: []const u8) !void {
             return error.NameTaken;
         }
     }
-    try keys.saveAs(p.io, p.keys_dir, to, kept.name(), kept.psk);
+    try keys.savePaired(p.io, p.keys_dir, to, &kept.paired);
 }
 
 /// `pair_drop`: gives up the key whose name was taken, null if there is none. The device still has it and should
@@ -250,10 +252,10 @@ pub fn poll(p: *Pairing, dir: Io.Dir, now_ms: i64) bool {
     if (p.pairer.poll(p.io)) |result| {
         const device_address = p.pairer.address();
         if (p.pairer.takeKept()) |found| {
-            var psk = found;
-            defer secureZero(u8, &psk);
+            var paired = found;
+            defer paired.deinit();
             log.info("device {s} at {s} paired, but another one has that name", .{ result.outcome.name(), device_address });
-            p.kept = .{ .psk = psk, .outcome = result.outcome, .address_length = device_address.len };
+            p.kept = .{ .paired = paired, .address_length = device_address.len };
             @memcpy(p.kept.?.address_buffer[0..device_address.len], device_address);
         } else if (result.outcome.error_kind) |kind| {
             log.info("pairing with {s} failed: {t}, {t}", .{ device_address, kind, result.reason orelse error.Unknown });
@@ -301,7 +303,7 @@ fn updateListener(p: *Pairing, now_ms: i64) void {
 
 fn listen(p: *Pairing) !void {
     p.listener = @as(Listener, undefined);
-    p.listener.?.start(p.io, p.port, &p.window, &p.hosts, p.keys_dir, p.ownName()) catch |e| {
+    p.listener.?.start(p.io, p.port, &p.window, &p.hosts, p.keys_dir, p.ownName(), p.own_id) catch |e| {
         p.listener = null;
         return e;
     };
@@ -463,6 +465,78 @@ test "a name that has a key is never overwritten without asking" {
     try std.testing.expectEqualStrings("localhost", host.pairing.ownNameOf("phone", &name_buf).?);
     host.pairing.keep("again");
     try std.testing.expectEqual(null, try keys.load(io, dir, "again"));
+}
+
+/// Pairs `host` with `device` and waits for both.
+fn pairSides(device: *TestSide, host: *TestSide) !void {
+    device.pairing.last = null;
+    host.pairing.last = null;
+    device.pairing.openWindow();
+    var address_buf: [32]u8 = undefined;
+    var code = device.code();
+    host.pairing.pair(try device.address(&address_buf), &code);
+    try pollUntilDone(device, host);
+}
+
+fn expectSharedKey(a: *TestSide, a_name: []const u8, b: *TestSide, b_name: []const u8) !void {
+    const one = (try keys.load(std.testing.io, a.pairing.keys_dir, a_name)).?;
+    const two = (try keys.load(std.testing.io, b.pairing.keys_dir, b_name)).?;
+    try std.testing.expectEqualSlices(u8, &one, &two);
+}
+
+fn countKeys(side: *TestSide) !usize {
+    var it = side.pairing.keys_dir.iterate();
+    var count: usize = 0;
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "the same two pairing again get a new key under the names they have, in either direction" {
+    const io = std.testing.io;
+    var device: TestSide = undefined;
+    try device.init("localhost", 0);
+    defer device.deinit();
+    var host: TestSide = undefined;
+    try host.init("host", 0);
+    defer host.deinit();
+    try pairSides(&device, &host);
+    const first = (try keys.load(io, host.pairing.keys_dir, "localhost")).?;
+    try std.testing.expect(host.pairing.rename("localhost", "phone"));
+    try std.testing.expect(device.pairing.rename("host", "desktop"));
+
+    try pairSides(&device, &host);
+    try std.testing.expect(host.pairing.last.?.outcome.error_kind == null);
+    try std.testing.expectEqualStrings("phone", host.pairing.last.?.outcome.name());
+    try expectSharedKey(&host, "phone", &device, "desktop");
+    try std.testing.expect(!std.mem.eql(u8, &first, &(try keys.load(io, host.pairing.keys_dir, "phone")).?));
+
+    try pairSides(&host, &device);
+    try std.testing.expectEqualStrings("desktop", device.pairing.last.?.outcome.name());
+    try expectSharedKey(&host, "phone", &device, "desktop");
+    try std.testing.expectEqual(1, try countKeys(&host));
+    try std.testing.expectEqual(1, try countKeys(&device));
+}
+
+test "two hosts with the same name both pair with a device, the second is called by its id there" {
+    var device: TestSide = undefined;
+    try device.init("phone", 0);
+    defer device.deinit();
+    var hosts: [2]TestSide = undefined;
+    try hosts[0].init("desktop", 0);
+    defer hosts[0].deinit();
+    try hosts[1].init("desktop", 0);
+    defer hosts[1].deinit();
+    for (&hosts) |*host| {
+        try pairSides(&device, host);
+        try std.testing.expectEqualStrings("desktop", device.pairing.last.?.outcome.name());
+    }
+    const second = peer_id.toHex(hosts[1].pairing.own_id);
+    for (0..2) |_| {
+        try expectSharedKey(&hosts[0], "phone", &device, "desktop");
+        try expectSharedKey(&hosts[1], "phone", &device, &second);
+        try std.testing.expectEqual(2, try countKeys(&device));
+        try pairSides(&device, &hosts[1]);
+    }
 }
 
 test "a wrong code closes the device's window and the host hears wrong_code" {
