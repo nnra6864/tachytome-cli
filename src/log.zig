@@ -15,10 +15,12 @@ var log_dir: ?Io.Dir = null;
 var file: ?Io.File = null;
 var file_len: u64 = 0;
 var mutex: Io.Mutex = .init;
+var to_stderr = true;
 
-/// Starts logging to stderr.
-pub fn init(io: Io) void {
+/// Starts logging, to stderr too when `stderr` is set; a daemon Tachytome started would write into mpv's terminal.
+pub fn init(io: Io, stderr: bool) void {
     io_handle = io;
+    to_stderr = stderr;
 }
 
 /// Appends to `daemon.log` in `dir`, rotating it to `daemon.log.1` whenever it passes the cap.
@@ -81,7 +83,7 @@ fn write(level: Level, comptime fmt: []const u8, args: anytype) void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     // A logger that cannot write has nowhere to report it, so write errors are dropped.
-    Io.File.stderr().writeStreamingAll(io, line) catch {};
+    if (to_stderr) Io.File.stderr().writeStreamingAll(io, line) catch {};
     if (file) |f| {
         f.writePositionalAll(io, line, file_len) catch return;
         file_len += line.len;
@@ -135,7 +137,7 @@ test "the log rotates once it passes the cap while running" {
     defer gpa.free(full);
     @memset(full, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = constants.log_name, .data = full });
-    init(io);
+    init(io, true);
     defer io_handle = null;
     try attachFile(tmp.dir);
     defer deinit();

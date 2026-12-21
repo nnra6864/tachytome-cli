@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         },
         .daemon => |options| {
-            log.init(init.io);
+            log.init(init.io, !options.exit_when_idle);
             return daemon.run(init, options) catch |e| {
                 log.err("cannot start: {t}", .{e});
                 return 1;
