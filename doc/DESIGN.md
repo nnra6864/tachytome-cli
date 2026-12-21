@@ -118,7 +118,7 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 | `waiting`     | In line.                                                             |
 | `uploading`   | Sending the input to a device.                                       |
 | `rendering`   | ffmpeg runs.                                                         |
-| `paused`      | ffmpeg is paused                                                     |
+| `paused`      | ffmpeg is paused.                                                    |
 | `downloading` | Fetching the output from a device.                                   |
 | `done`        | `temp` holds the finished output, waiting for a client to finish it. |
 | `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file.   |
