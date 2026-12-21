@@ -12,7 +12,7 @@ pub const beat_interval_s: i64 = 2;
 /// How often the main loop wakes up to check for work and for a stop request.
 pub const tick_ms: i64 = 250;
 
-/// The log is rotated to `daemon.log.1` at startup when it is larger than this.
+/// The log is rotated to `daemon.log.1` when it grows past this.
 pub const log_max_bytes: u64 = 1024 * 1024;
 
 /// Folder name inside the state dir.

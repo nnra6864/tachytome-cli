@@ -30,6 +30,7 @@ Done when: tests cover parsing `-version` and `-encoders` output from real ffmpe
 ## 4. Wire format and handshake
 - [ ] Version exchange, frames, ChaCha20-Poly1305 with counter nonces.
 - [ ] `Noise_NNpsk0_25519_ChaChaPoly_SHA256`.
+- [ ] A peer closing mid write can't kill the daemon with SIGPIPE.
 
 Done when: the handshake passes the Noise test vectors, frames round trip, a tampered or replayed frame closes the connection, a counter never repeats.
 

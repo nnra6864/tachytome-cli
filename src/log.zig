@@ -11,6 +11,7 @@ pub const Level = enum { info, warn, err };
 const line_max = 1024;
 
 var io_handle: ?Io = null;
+var log_dir: ?Io.Dir = null;
 var file: ?Io.File = null;
 var file_len: u64 = 0;
 var mutex: Io.Mutex = .init;
@@ -20,8 +21,8 @@ pub fn init(io: Io) void {
     io_handle = io;
 }
 
-/// Rotates `daemon.log` when it is over the cap, then appends to it.
-/// Call only while holding the daemon lock, so two daemons never rotate at once.
+/// Appends to `daemon.log` in `dir`, rotating it to `daemon.log.1` whenever it passes the cap.
+/// Call only while holding the daemon lock, so two daemons never rotate at once. `dir` must outlive the logger.
 pub fn attachFile(dir: Io.Dir) !void {
     const io = io_handle.?;
     if (dir.statFile(io, constants.log_name, .{})) |stat| {
@@ -30,10 +31,23 @@ pub fn attachFile(dir: Io.Dir) !void {
         error.FileNotFound => {},
         else => return e,
     }
+    try open(io, dir);
+    log_dir = dir;
+}
+
+fn open(io: Io, dir: Io.Dir) !void {
     const log_file = try dir.createFile(io, constants.log_name, .{ .truncate = false });
     errdefer log_file.close(io);
     file_len = try log_file.length(io);
     file = log_file;
+}
+
+fn rotate(io: Io) void {
+    const dir = log_dir orelse return;
+    if (file) |f| f.close(io);
+    file = null;
+    dir.rename(constants.log_name, dir, constants.log_old_name, io) catch {};
+    open(io, dir) catch {};
 }
 
 /// Closes the log file.
@@ -41,6 +55,7 @@ pub fn deinit() void {
     const io = io_handle orelse return;
     if (file) |f| f.close(io);
     file = null;
+    log_dir = null;
 }
 
 /// Logs a line at info level.
@@ -70,6 +85,7 @@ fn write(level: Level, comptime fmt: []const u8, args: anytype) void {
     if (file) |f| {
         f.writePositionalAll(io, line, file_len) catch return;
         file_len += line.len;
+        if (file_len > constants.log_max_bytes) rotate(io);
     }
 }
 
@@ -108,4 +124,25 @@ test "formatLine cuts a line that is too long and keeps the newline" {
     try std.testing.expectEqual(@as(usize, 40), line.len);
     try std.testing.expectEqual(@as(u8, '\n'), line[39]);
     try std.testing.expectEqualStrings("1970-01-01 00:00:00 info ", line[0..25]);
+}
+
+test "the log rotates once it passes the cap while running" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const full = try gpa.alloc(u8, constants.log_max_bytes);
+    defer gpa.free(full);
+    @memset(full, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = constants.log_name, .data = full });
+    init(io);
+    try attachFile(tmp.dir);
+    defer deinit();
+    info("over the cap", .{});
+    info("fresh", .{});
+    const old = try tmp.dir.readFileAlloc(io, constants.log_old_name, gpa, .limited(2 * constants.log_max_bytes));
+    defer gpa.free(old);
+    try std.testing.expect(std.mem.endsWith(u8, old, "info over the cap\n"));
+    var buf: [256]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, try tmp.dir.readFile(io, constants.log_name, &buf), "info fresh\n"));
 }
