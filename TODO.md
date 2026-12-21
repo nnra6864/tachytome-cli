@@ -4,13 +4,13 @@ Steps in order, one at a time. `[?]` marks a question for the human before that 
 Each builds a part of `doc/DESIGN.md`.
 
 ## 1. Daemon skeleton
-- [ ] `build.zig` with the `tachytome` executable, a `test` step, Windows subsystem on Windows targets.
-- [ ] No arguments starts the daemon, any argument prints usage and exits 2.
-- [ ] Finds Tachytome's state dir like `platform.get_state_dir()` does, creates `daemon/`.
-- [ ] Holds `daemon/lock`, a second daemon logs that one is running and exits 0.
-- [ ] Writes `daemon/daemon.json` and rewrites `beat` every 2 s.
-- [ ] Logs to stderr and to `daemon/daemon.log`, capped.
-- [ ] Exits cleanly on SIGINT/SIGTERM, Ctrl+C on Windows.
+- [x] `build.zig` with the `tachytome` executable, a `test` step, Windows subsystem on Windows targets.
+- [x] No arguments starts the daemon, any argument prints usage and exits 2.
+- [x] Finds Tachytome's state dir like `platform.get_state_dir()` does, creates `daemon/`.
+- [x] Holds `daemon/lock`, a second daemon logs that one is running and exits 0.
+- [x] Writes `daemon/daemon.json` and rewrites `beat` every 2 s.
+- [x] Logs to stderr and to `daemon/daemon.log`, capped.
+- [x] Exits cleanly on SIGINT/SIGTERM, Ctrl+C on Windows.
 
 Done when: `zig build test` passes, a second instance exits, `beat` moves, and it builds for
 `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-windows`, `aarch64-macos`.
