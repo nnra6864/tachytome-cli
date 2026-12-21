@@ -15,43 +15,60 @@ Each builds a part of `doc/DESIGN.md`.
 Done when: `zig build test` passes, a second instance exits, `beat` moves, and it builds for
 `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-windows`, `aarch64-macos`.
 
-## 2. Requests
-- [ ] Reads `daemon/in/` every 250 ms, parses each request, deletes it, logs and skips bad ones.
-- [ ] `devices` is stored in `daemon/devices.json` with every device `offline` for now.
+## 2. Requests and clients
+- [ ] `--exit-when-idle` and `pair` parsed, `pair` only prints "not yet" for now. Other arguments print usage and exit 2.
+- [ ] Reads `daemon/in/` every 250 ms in file name order, parses every request type in DESIGN, deletes each file, logs and skips bad ones. Temp names are never read.
+- [ ] Clients: `hello` and `clients/<pid>` files, a client is gone after 15 s.
+- [ ] `queue.json` kept and written atomically on change, read back on start: `submit`, `replace`, `cancel`, `move`, `hold`, `unhold`, `retry`, `queue_pause`, `queue_resume`, `claim`, `ack` change it, nothing runs yet.
+- [ ] Claims released when their client goes away.
+- [ ] URL headers live only in memory, a restart turns such jobs `failed` with `error: "headers"`.
+- [ ] `devices` stored in `devices.json`, every device `offline` but `local`, `idle`.
+- [ ] `--exit-when-idle` exits after 60 s with no client and no job, `stay` turns it off, a plain `tachytome` sends `stay` when the lock is taken.
 
-Done when: tests cover parsing every request type, a half written temp file is never read, bad JSON is skipped.
+Done when: tests cover parsing every request type and bad input, every queue change, file name order, `queue.json` round trips without headers, claim release, idle exit and `stay`.
 
 ## 3. Capabilities
-- [ ] ffmpeg version and encoder list, hardware encoders self tested, see Capabilities.
-- [ ] Rerun when the ffmpeg binary's mtime changes.
+- [ ] ffmpeg version, `-encoders` and `-bsfs`, hardware encoders self tested, see Capabilities.
+- [ ] `local` uses the program from `hello`, rerun when its mtime changes.
+- [ ] Shown in `devices.json`.
 
-Done when: tests cover parsing `-version` and `-encoders` output from real ffmpeg 7, 8 and 9 samples.
+Done when: tests cover parsing `-version`, `-encoders` and `-bsfs` output from real ffmpeg 7, 8 and 9 samples.
 
-## 4. Wire format and handshake
+## 4. Local renders
+- [ ] Scheduling on `local` as in DESIGN, `needs` checked against its capabilities.
+- [ ] Runs `args` with `{input}`, `{output}`, `{headers}` filled, `-progress pipe:1`, progress to `jobs/<id>.json`, stderr tail kept for `log`.
+- [ ] `pause`, `resume` (signals, `NtSuspendProcess` on Windows), `cancel` kills and deletes `temp`, `replace` restarts.
+- [ ] Exit code 0 and `temp` exists is `done`, anything else `failed`.
+- [ ] Restarts as in DESIGN: a `rendering` job back to the front, its ffmpeg killed if still alive.
+
+Done when: a test renders a generated clip with real ffmpeg (skipped without ffmpeg) through submit, pause, resume and done, cancel deletes `temp`, a killed daemon's job restarts on the next start.
+
+## 5. Wire format and handshake
 - [ ] Version exchange, frames, ChaCha20-Poly1305 with counter nonces.
 - [ ] `Noise_NNpsk0_25519_ChaChaPoly_SHA256`.
 - [ ] A peer closing mid write can't kill the daemon with SIGPIPE.
 
 Done when: the handshake passes the Noise test vectors, frames round trip, a tampered or replayed frame closes the connection, a counter never repeats.
 
-## 5. Pairing
+## 6. Pairing
 - [ ] CPace over Ristretto255, MAC confirm, PSK exchange, keys stored in `daemon/keys/`.
-- [ ] `pair_code` and `pair` requests, `unpair`.
+- [ ] `pair_code`, `pair` and `unpair` requests.
 - [ ] `tachytome pair` prints the code and waits, for testing and headless devices. Tachytome's device list shows it too, built in Tachytome.
 
 Done when: CPace passes the draft's Ristretto255 vectors, two daemons pair over loopback, a wrong code closes the window, keys survive a restart.
 
-## 6. Device status
+## 7. Device status
 - [ ] The host dials every device that's on, pings, redials with backoff, fills `devices.json`.
 
 Done when: a loopback test sees a device go `idle`, `offline` after it's killed, `idle` again after a restart.
 
-## 7. Jobs
-- [ ] Submit, busy, upload with resume and BLAKE3, ffmpeg run with placeholders, progress, cancel, pause.
-- [ ] Download with resume and hash, `done`, `ack`, 7 day cleanup.
-- [ ] `lost` after `grace`, cancel on reconnect.
+## 8. Jobs on devices
+- [ ] Scheduling across devices, busy ones skipped.
+- [ ] Upload with resume and BLAKE3, run with placeholders, progress, cancel, pause.
+- [ ] Download with resume and hash into `temp`, `done`, `ack`, 7 day cleanup.
+- [ ] Back to `waiting` after `grace`, the old copy cancelled on reconnect.
 
-Done when: a loopback test renders a generated clip through two daemons, survives a dropped connection mid upload, mid render and mid download, and a `lost` job is cancelled on reconnect.
+Done when: a loopback test renders a generated clip through two daemons, survives a dropped connection mid upload, mid render and mid download, and a requeued job's old copy is cancelled on reconnect.
 
-## 8. Releases
+## 9. Releases
 - [ ] A Forgejo workflow on git.nnstdios.com builds every target in DESIGN's Platforms on a tag push and attaches them to the release, like Tachytome's `.forgejo/workflows/`.

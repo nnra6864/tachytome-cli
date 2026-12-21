@@ -1,30 +1,45 @@
 # Design
 
-`tachytome` is a daemon that renders Tachytome's cuts on other devices.
-The same binary runs on every machine: on the host it sends jobs and fetches results, on a device it renders them.
-Running it with no arguments starts the daemon.
+`tachytome` is a daemon that runs Tachytome's renders.
+It owns one queue for every mpv on the machine, keeps rendering when mpv closes or crashes, and can send jobs to other devices.
+The same binary runs on every machine: on the host it queues and sends jobs, on a device it renders them.
 
-Local renders do not use it. Tachytome still spawns ffmpeg itself for the `local` device, so the daemon only matters once other devices are in the list.
+Tachytome works without it and keeps its own renderer, the daemon is a layer on top.
+Tachytome still builds every ffmpeg command, the daemon runs them and knows nothing about render settings, so features added to Tachytome need no daemon change.
 
 ## Words
 
-| Word   | Means                                                                         |
-|--------|-------------------------------------------------------------------------------|
-| host   | The machine whose Tachytome queued the job. Owns the device list.             |
-| device | A paired machine that renders jobs for the host. Any machine can be both.     |
-| job    | One render: an input, an ffmpeg command, an output. Has a UUID from the host. |
-| peer   | The daemon on the other end of a connection.                                  |
+| Word   | Means                                                                           |
+|--------|---------------------------------------------------------------------------------|
+| host   | The machine whose Tachytome queued the job.                                     |
+| client | One mpv running Tachytome on the host, known by its pid.                        |
+| device | A machine that renders jobs: `local`, or a paired one. Any machine can be both. |
+| job    | One render: an input, an ffmpeg command, a temp output. Has a UUID from Lua.    |
+| peer   | The daemon on the other end of a connection.                                    |
 
 ## Pieces
 
 ```
-mpv + Tachytome (Lua)  --files-->  host daemon  ==TCP, encrypted==>  device daemon  -->  ffmpeg
-                       <--files--               <==================                 <--
+mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
+                       <--files--       ||
+                                        ++==TCP, encrypted==>  device daemon  -->  ffmpeg
 ```
 
 - Lua cannot open sockets, so Lua and the local daemon talk through files (below). No process is spawned per check.
 - Daemons talk over one TCP connection per pair, encrypted and authenticated with keys from pairing.
 - Discovery is not planned: the user enters an address. Default port `47231`, `host:port` overrides it.
+
+## Running
+
+| Command                      | Does                                                                                   |
+|------------------------------|----------------------------------------------------------------------------------------|
+| `tachytome`                  | Runs the daemon until stopped. What autostart and users run.                           |
+| `tachytome --exit-when-idle` | Same, but exits after 60 s with no live client and no job left. What Tachytome starts. |
+| `tachytome pair`             | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.         |
+
+Tachytome starts `tachytome --exit-when-idle` in the background when no daemon runs.
+A plain `tachytome` started while an idle-exit one runs sends it `stay` and exits, so it stops exiting when idle.
+Any other argument prints usage and exits 2.
 
 ## Files (Lua <-> local daemon)
 
@@ -40,42 +55,104 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 |-------------------------|--------|-----------------------------------------------------------------------------|
 | `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                               |
 | `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, rewritten every 2 s).       |
-| `daemon/devices.json`   | daemon | One entry per device in the list, see below, rewritten on change.           |
+| `daemon/clients/<pid>`  | Lua    | Touched every 5 s while that mpv runs, deleted on quit.                     |
 | `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes. |
-| `daemon/jobs/<id>.json` | daemon | A job's status, rewritten on change.                                        |
+| `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.  |
+| `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                           |
+| `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.    |
 | `daemon/keys/`          | daemon | Own identity key and pinned peer keys. Never in Tachytome's config.         |
 | `daemon/work/<id>/`     | daemon | On a device: the job's input and output.                                    |
+| `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                  |
 
 Every file written for the other side is written to a temp name in the same folder and renamed, so a reader never sees half a file.
-The daemon reads `in/` every 250 ms. Lua reads status files on its existing 0.5 s timer.
-A daemon whose `beat` is older than 10 s counts as not running.
+The daemon reads `in/` every 250 ms and handles requests in file name order, Lua names them `<unix ms>-<pid>-<n>.json`.
+Lua reads `queue.json` and status files on its existing 0.5 s timer, only when their mtime changed.
+A daemon whose `beat` is older than 10 s counts as not running, a client whose file is older than 15 s as gone.
 
 ### Requests
 
-| `type`            | Fields                                               | Does                                                      |
-|-------------------|------------------------------------------------------|-----------------------------------------------------------|
-| `devices`         | `list: [{name, address, on}]`, `grace`               | The device list from Tachytome's config, in order.        |
-| `pair`            | `address`, `code`                                    | Pairs with the device at `address`.                       |
-| `pair_code`       |                                                      | Opens pairing on this machine for 2 minutes, see Pairing. |
-| `unpair`          | `name`                                               | Forgets the device's key on both ends if reachable.       |
-| `submit`          | `id`, `device`, `input`, `args`, `output`, `encoder` | Sends a job, see Jobs.                                    |
-| `cancel`          | `id`                                                 | Stops the job wherever it is and deletes its files there. |
-| `pause`, `resume` | `id`                                                 | Pauses or resumes ffmpeg on the device.                   |
-| `ack`             | `id`                                                 | Tachytome took the result, the job's files can go.        |
+Every request has `type`, `version` (1) and `client` (the mpv's pid).
 
-### devices.json entry
+| `type`                        | Fields                                 | Does                                                                        |
+|-------------------------------|----------------------------------------|-----------------------------------------------------------------------------|
+| `hello`                       | `ffmpeg`                               | A client started, `ffmpeg` is the program it builds commands for.           |
+| `submit`                      | a Job, `at` (index, end if missing)    | Queues a job.                                                               |
+| `replace`                     | a Job                                  | Swaps a job for an edited one with the same `id`, restarting it if it runs. |
+| `cancel`                      | `id`                                   | Stops the job wherever it is, deletes its temp output, drops it.            |
+| `move`                        | `id`, `at`                             | Moves a waiting job.                                                        |
+| `hold`, `unhold`              | `id`                                   | A held job is never started, Tachytome holds one while editing it.          |
+| `pause`, `resume`             | `id`                                   | Pauses or resumes a running job's ffmpeg.                                   |
+| `queue_pause`, `queue_resume` |                                        | Stops or starts handing out new jobs, running ones go on.                   |
+| `retry`                       | `id`                                   | A `failed` job goes back to the end of the queue.                           |
+| `claim`                       | `id`                                   | This client finishes a `done` job, see Finishing.                           |
+| `ack`                         | `id`                                   | The client finished the job, the daemon drops it.                           |
+| `devices`                     | `list: [{name, address, on}]`, `grace` | The device list from Tachytome's config, in order, `local` included.        |
+| `pair`                        | `address`, `code`                      | Pairs with the device at `address`.                                         |
+| `pair_code`                   |                                        | Opens pairing on this machine for 2 minutes, see Pairing.                   |
+| `unpair`                      | `name`                                 | Forgets the device's key on both ends if reachable.                         |
+| `stay`                        |                                        | Stop exiting when idle.                                                     |
 
-`name`, `address`, `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `rtt_ms`, `last_seen` (unix seconds).
+### Job
+
+| Field      | What                                                                                             |
+|------------|--------------------------------------------------------------------------------------------------|
+| `id`       | UUID.                                                                                            |
+| `owner`    | Pid of the client that queued it.                                                                |
+| `args`     | The ffmpeg command, `args[1]` the program, `{input}`, `{output}` and `{headers}` where those go. |
+| `input`    | `{path}`, or `{url, headers}`. Headers stay in memory, never in `queue.json` or a log.           |
+| `temp`     | Host path the output is written to, Tachytome renames it when finishing.                         |
+| `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, ...) `args` rely on.            |
+| `device`   | Pinned device name, or missing for any.                                                          |
+| `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                 |
+
+A job with URL headers can't survive a daemon restart, it comes back `failed` with `error: "headers"`, Tachytome queues it again.
+
+### queue.json
+
+`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null), `device` it runs on, `error`.
+
+| `state`       | Means                                                                |
+|---------------|----------------------------------------------------------------------|
+| `waiting`     | In line.                                                             |
+| `uploading`   | Sending the input to a device.                                       |
+| `rendering`   | ffmpeg runs, `paused` too while paused.                              |
+| `downloading` | Fetching the output from a device.                                   |
+| `done`        | `temp` holds the finished output, waiting for a client to finish it. |
+| `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file.   |
 
 ### jobs/<id>.json
 
-`state`: `uploading`, `rendering`, `downloading`, `done`, `failed`, `lost`.
-Also `device`, `bytes`/`total` while moving files, `progress` (the last block of ffmpeg's `-progress` output, as text, so Tachytome's `read_progress` reads it unchanged), `error`, `log` (the tail of ffmpeg's stderr on failure), `hash` once done.
+`state`, `device`, `bytes`/`total` while moving files, `progress` (the last block of ffmpeg's `-progress` output as text, so Tachytome's `read_progress` reads it unchanged), `error`, `log`.
+
+### devices.json entry
+
+`name`, `address`, `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds).
+
+## Scheduling
+
+- One job per device at a time, `local` included.
+- When a device is free, it takes the first waiting job that isn't held, isn't pinned elsewhere, and whose `needs` it meets. Devices that are on are asked in list order.
+- A job no device that's on can meet fails right away with `error: "encoder"`. One only offline devices meet waits for them, and fails after `grace`.
+- `queue_pause` stops handing out jobs, it doesn't touch running ones.
+
+## Finishing
+
+The daemon never trashes, renames or counts stats, Tachytome does when it finishes a `done` job:
+1. The owner claims it if it's alive, otherwise the first client to see it.
+2. A claimed job whose client goes away before `ack` is unclaimed.
+3. `ack` drops it from the queue, and on a device deletes its files.
+
+## Restarts
+
+- `queue.json` is read back on start.
+- A job left `rendering` locally goes back to the front as `waiting` and its temp output is deleted. If its ffmpeg still runs (pid and program name match), it is killed first.
+- A job on a device is asked about when that device reconnects.
 
 ## Capabilities
 
-At start, and when the ffmpeg binary's mtime changes, the daemon runs `ffmpeg -hide_banner -version` and `-encoders`.
+At start, and when the ffmpeg program's mtime changes, the daemon runs `ffmpeg -hide_banner -version`, `-encoders` and `-bsfs`.
 Hardware encoders (`*_nvenc`, `*_qsv`, `*_vaapi`, `*_amf`, `*_videotoolbox`, `*_mediacodec`) are listed even without the hardware, so each one is tested with a one frame encode of `-f lavfi -i color=s=256x256` to `-f null -`, and only those that pass are reported.
+`local` uses the program from `hello`, devices use `ffmpeg` from their `PATH`.
 A device reports these to its host on connect and when they change.
 
 ## Wire format
@@ -93,7 +170,7 @@ Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Chec
 
 ### Pairing
 
-1. The device opens pairing (Tachytome's device list, or `tachytome pair`), its daemon shows a 6 digit code, valid for 2 minutes.
+1. The device opens pairing (`tachytome pair`, or Tachytome's device list sending `pair_code`), and shows a 6 digit code, valid for 2 minutes.
 2. On the host the user enters the device's address and the code.
 3. The daemons run CPace over Ristretto255 (`std.crypto.ecc.Ristretto255.fromUniform` as the map), with the code as the password, then confirm with a MAC both ways.
 4. Under the CPace key they exchange names and a fresh 32 byte PSK, each side stores it in `daemon/keys/`.
@@ -103,20 +180,17 @@ A wrong code closes the pairing window, so a code can be guessed once, not a mil
 ### Liveness
 
 Either side sends a ping after 5 s without traffic. 15 s without any frame counts as dropped and the host redials with backoff (1, 2, 4, then every 5 s).
-A device keeps rendering while dropped. After `grace` seconds (Tachytome option, 60 by default) the host marks its job `lost` and Tachytome requeues it.
-On reconnect the device lists its jobs, and the host cancels any the host marked `lost`, so a job never finishes twice.
+A device keeps rendering while dropped. After `grace` seconds (Tachytome option, 60 by default) the host puts its job back at the front as `waiting`.
+On reconnect the device lists its jobs, and the host cancels any it gave to another device, so a job never finishes twice.
 
-## Jobs
+## Jobs on devices
 
-1. Tachytome extracts the cut with stream copy, keeping timestamps, so `args` work on it unchanged. A URL input is sent as the URL and its headers instead, and the device fetches it itself. Headers are never written to disk on either end.
-2. `submit` names the device. A device renders one job at a time and answers `busy` if it has one, Tachytome then tries the next device.
-3. Upload in 1 MiB chunks. On reconnect the device says how many bytes it has and the host resumes there. The device checks the BLAKE3 hash of the whole file before starting.
-4. `args` use the placeholders `{input}` and `{output}`, the device fills in paths inside `work/<id>/`. Arguments with other absolute paths, `..` or a URL other than the input are refused. Pairing a device trusts it to run ffmpeg as its user, nothing more.
-5. ffmpeg runs with `-progress pipe:1`, the device forwards each block.
-6. When done the device sends the output's size and BLAKE3 hash, and the host downloads it, resuming on reconnect, into a temp file next to `output`, checks the hash, then renames it.
-7. `done` in the job file, Tachytome trashes the source and records stats only after that, then sends `ack`. The device deletes the job's files on `ack`, or after 7 days.
-
-If every mpv is closed, the host daemon still finishes downloads. Tachytome picks up `done` jobs when it starts next.
+1. Tachytome extracts the cut with stream copy, keeping timestamps, so `args` work on it unchanged, and submits that as the input. A URL input is sent as the URL and its headers, and the device fetches it itself.
+2. Upload in 1 MiB chunks. On reconnect the device says how many bytes it has and the host resumes there. The device checks the BLAKE3 hash of the whole file before starting.
+3. The device fills `{input}` and `{output}` with paths inside `work/<id>/`. Arguments with other absolute paths, `..` or a URL other than the input are refused. Pairing a device trusts it to run ffmpeg as its user, nothing more.
+4. ffmpeg runs with `-progress pipe:1`, the device forwards each block.
+5. When done the device sends the output's size and BLAKE3 hash, and the host downloads it, resuming on reconnect, into `temp`, checks the hash, then marks the job `done`.
+6. The device deletes the job's files on `ack`, or after 7 days.
 
 ## Platforms
 
@@ -126,4 +200,4 @@ If every mpv is closed, the host daemon still finishes downloads. Tachytome pick
 | x86_64 and aarch64 Windows             | Windows subsystem, no console window. |
 | x86_64 and aarch64 macOS               |                                       |
 
-Pause uses `SIGSTOP`/`SIGCONT` where there are signals, Windows has no pause for now, like local renders.
+Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Windows.
