@@ -236,6 +236,16 @@ pub fn waitNoGuest(h: *Harness, id: []const u8) !void {
     } else |e| if (e != error.FileNotFound) return e;
 }
 
+/// Waits until `text` is in the daemon's log.
+pub fn waitLogged(h: *Harness, text: []const u8) !void {
+    for (0..100) |_| {
+        if (try h.countInLog(text) > 0) return;
+        try h.sleep(poll_ms);
+    }
+    h.dumpLog();
+    return error.NotLogged;
+}
+
 /// How often `text` is in the daemon's log.
 pub fn countInLog(h: *Harness, text: []const u8) !usize {
     const all = try h.readDaemonFile("daemon.log");

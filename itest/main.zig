@@ -548,6 +548,7 @@ test "a device gets the whole input when no client is there or the cut can't be 
     try h.waitFor("c2", .{ .state = "cutting" });
     try h.claimCut("c2", cut);
     try h.sendCut("c2", cut, false);
+    try h.waitLogged("job c2: its cut can't be made");
     try h.waitFor("c2", .{ .state = "done" });
     try std.testing.expectEqual(secs * frames, try h.countFrames(second));
 
@@ -589,6 +590,13 @@ test "a device out of reach for the grace loses its job, and its old copy is can
     try std.testing.expectEqual(1, try h.countJobs("g1"));
 }
 
+fn expectLogged(h: *Harness, comptime fmt: []const u8, what: []const u8) !void {
+    var buf: [64]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, fmt, .{what});
+    errdefer std.debug.print("not once in the log: {s}\n", .{text});
+    try std.testing.expectEqual(1, try h.countInLog(text));
+}
+
 test "pause, resume, replace and cancel reach a job on a device" {
     var lab = try Lab.init(60, false);
     defer lab.deinit();
@@ -610,6 +618,10 @@ test "pause, resume, replace and cancel reach a job on a device" {
     try h.send("resume", "\"id\":\"p1\"");
     try h.sleep(1500);
     try std.testing.expect(!try lab.device.isStopped(first));
+    for ([_][]const u8{ "paused", "resumed" }) |what| {
+        try expectLogged(h, "job p1: {s} on ", what);
+        try expectLogged(&lab.device, ": {s}\n", what);
+    }
 
     try h.replace("p1", &slow, input, temp);
     try lab.device.waitDead(first);

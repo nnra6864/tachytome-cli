@@ -130,7 +130,9 @@ const News = struct {
 
     fn take(news: *News, errand: *Errand) void {
         const job = news.job;
-        errand.want_paused = job.state == .paused;
+        const paused = job.state == .paused;
+        if (paused != errand.want_paused) log.info("job {s}: {s} on {s}", .{ job.id, if (paused) "paused" else "resumed", job.running_on.? });
+        errand.want_paused = paused;
         news.phase = errand.phase;
         if (!errand.changed) return;
         errand.changed = false;

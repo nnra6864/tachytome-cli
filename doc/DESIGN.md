@@ -114,7 +114,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `claim`                       | `id`                                                    | This client finishes a `done` job, see Finishing.                           |
 | `ack`                         | `id`                                                    | The client finished the job, the daemon drops it.                           |
 | `cut_claim`                   | `id`, `path`                                            | This client makes the cut of a `cutting` job, see Cutting.                  |
-| `cut`                         | `id`, `path`, `ok`                                      | That cut is finished, or can't be made.                                     |
+| `cut`                         | `id`, `path`, `ok`, `reason`                            | That cut is finished, or can't be made, the log says the optional `reason`. |
 | `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | Tachytome's device list, in order, `local` included.                        |
 | `pair`                        | `address`, `code`                                       | Pairs with the device at `address`.                                         |
 | `pair_code`                   |                                                         | Opens pairing on this machine for 2 minutes, see Pairing.                   |

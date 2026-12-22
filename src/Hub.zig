@@ -57,6 +57,12 @@ pub fn deinit(hub: *Hub) void {
     hub.* = undefined;
 }
 
+fn pauseQueue(q: *Queue, paused: bool) bool {
+    if (!q.setPaused(paused)) return false;
+    log.info("queue {s}", .{if (paused) "paused" else "resumed"});
+    return true;
+}
+
 /// Applies one request. A request that names nothing that exists is logged and changes nothing.
 pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
     const gpa = hub.gpa;
@@ -77,15 +83,19 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .move => |m| q.move(m.id, m.at),
         .hold => |id| q.hold(client, id),
         .unhold => |id| q.unhold(id),
-        .queue_pause => q.setPaused(true),
-        .queue_resume => q.setPaused(false),
+        .queue_pause => pauseQueue(q, true),
+        .queue_resume => pauseQueue(q, false),
         .pause => |id| q.pauseJob(id),
         .@"resume" => |id| q.resumeJob(id),
         .retry => |id| q.retry(id),
         .claim => |id| q.claim(client, id),
         .ack => |id| q.ack(gpa, client, id),
         .cut_claim => |c| try q.claimCut(gpa, client, c.id, c.path),
-        .cut => |c| q.finishCut(client, c.id, c.path, c.ok),
+        .cut => |c| blk: {
+            const is_known = q.finishCut(client, c.id, c.path, c.ok);
+            if (is_known and !c.ok) log.warn("job {s}: its cut can't be made ({s}), sending the whole input", .{ c.id, c.reason orelse "no reason given" });
+            break :blk is_known;
+        },
         .devices => |config| blk: {
             if (try hub.devices.set(gpa, config)) {
                 hub.devices_dirty = true;

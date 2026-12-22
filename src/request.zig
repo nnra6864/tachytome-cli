@@ -73,6 +73,8 @@ pub const Cut = struct {
     id: []const u8,
     path: []const u8,
     ok: bool,
+    /// Why it couldn't be made, only for the log.
+    reason: ?[]const u8 = null,
 };
 
 /// Pairing with the device at `address`.
@@ -203,6 +205,7 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .id = try fields.string(obj, "id", diag),
             .path = try fields.string(obj, "path", diag),
             .ok = try fields.boolean(obj, "ok", diag),
+            .reason = try fields.optionalString(obj, "reason", diag),
         } },
         .devices => .{ .devices = try parseDevices(arena, obj, diag) },
         .pair => .{ .pair = .{
@@ -337,10 +340,11 @@ test "cut requests carry an id, a path and whether it worked" {
     var claim = try expectParsed("{\"type\":\"cut_claim\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"/t/c.mkv\"}");
     defer claim.deinit();
     try std.testing.expectEqualStrings("/t/c.mkv", claim.body.cut_claim.path);
-    var cut = try expectParsed("{\"type\":\"cut\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"/t/c.mkv\",\"ok\":false}");
+    var cut = try expectParsed("{\"type\":\"cut\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"/t/c.mkv\",\"ok\":false,\"reason\":\"tags\"}");
     defer cut.deinit();
     try std.testing.expectEqualStrings("abc", cut.body.cut.id);
     try std.testing.expect(!cut.body.cut.ok);
+    try std.testing.expectEqualStrings("tags", cut.body.cut.reason.?);
     try expectFailure(error.MissingField, "ok", "{\"type\":\"cut\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"p\"}");
 }
 

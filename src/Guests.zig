@@ -341,7 +341,10 @@ fn follow(g: *Guests, guest: *Guest, unix_s: i64) void {
             log.warn("job {s}: cannot pause or resume ffmpeg: {t}", .{ guest.offer.id, e });
             break :failed false;
         };
-        if (acted) g.changed(guest);
+        if (acted) {
+            log.info("job {s} of {s}: {s}", .{ guest.offer.id, guest.host, if (guest.want_paused) "paused" else "resumed" });
+            g.changed(guest);
+        }
     }
     const ended = render.isDone();
     if (render.takeProgress(&guest.progress)) |block| {
@@ -366,7 +369,10 @@ fn finish(g: *Guests, guest: *Guest, unix_s: i64) void {
         // Only the output is of use now.
         if (guest.offer.url == null) Io.Dir.cwd().deleteFile(g.io, guest.input) catch |e| log.warn("cannot delete {s}: {t}", .{ guest.input, e });
     } else {
-        log.warn("job {s} of {s}: ffmpeg failed", .{ guest.offer.id, guest.host });
+        switch (render.outcome) {
+            .term => |term| log.warn("job {s} of {s}: failed, ffmpeg {f}", .{ guest.offer.id, guest.host, term }),
+            .lost => |e| log.warn("job {s} of {s}: failed, cannot wait for ffmpeg: {t}", .{ guest.offer.id, guest.host, e }),
+        }
         var arena: std.heap.ArenaAllocator = .init(g.gpa);
         defer arena.deinit();
         guest.fail(g.gpa, constants.ffmpeg_error, job_file.validUtf8(arena.allocator(), render.tail.text()) catch "");
