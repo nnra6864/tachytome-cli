@@ -59,6 +59,7 @@ The keys stay on the last line, under the log.
 - Autostart, a job in a shell's background and redirected output are no terminal, the daemon runs right there.
 - If none can be started in the background it runs right there too, which prints why.
 - It ends when the daemon does, by itself or because something else stopped it.
+- A daemon that still runs 10 s after `stop` hangs or is older than 0.0.4, which refuses `stop`. It gives up then and prints the command that kills it.
 - The Windows build isn't a console program, so a shell doesn't wait for it and keeps the keyboard. There it opens a window of its own, if a shell started it.
 
 ## Files (Lua <-> local daemon)

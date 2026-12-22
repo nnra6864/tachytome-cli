@@ -142,6 +142,9 @@ pub const attach_again_ms: i64 = 10 * 1000;
 /// A daemon whose `beat` is old for this long is gone.
 pub const attach_gone_ms: i64 = 5 * 1000;
 
+/// An attached terminal stops waiting for a daemon that didn't stop this long after it was asked to.
+pub const attach_stop_ms: i64 = 10 * 1000;
+
 /// Default of the `grace` option of Tachytome, until a `devices` request says otherwise.
 pub const default_grace_s: u32 = 60;
 

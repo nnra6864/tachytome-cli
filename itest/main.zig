@@ -927,6 +927,22 @@ test "tachytome in a terminal starts a daemon, d leaves it running, and Ctrl+C i
     try h.waitDead(daemon);
 }
 
+test "Ctrl+C in a terminal gives up on a daemon that doesn't stop" {
+    var h = try Harness.startInTerminal();
+    defer h.deinit();
+    errdefer h.dumpLog();
+    try h.waitOutput("remote is on");
+    const daemon: std.posix.pid_t = @intCast(try h.daemonPid());
+    try std.posix.kill(daemon, .STOP);
+    defer std.posix.kill(daemon, .CONT) catch {};
+    try h.press(ctrl_c);
+    try h.waitOutput("Stopping");
+    try h.sleep(8000);
+    var buf: [64]u8 = undefined;
+    try h.waitOutput(try std.fmt.bufPrint(&buf, "It didn't stop, this does it: kill {d}", .{daemon}));
+    try std.testing.expectEqual(1, try h.waitExit());
+}
+
 test "a closed terminal leaves the daemon running" {
     var h = try Harness.startInTerminal();
     defer h.deinit();

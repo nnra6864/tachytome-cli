@@ -22,7 +22,7 @@ const Action = enum { none, detach, leave, stop };
 /// Remembers what Ctrl+C was already pressed for.
 const Presses = struct {
     asked_ms: ?i64 = null,
-    is_stopping: bool = false,
+    stopping_ms: ?i64 = null,
 
     /// `now_ms` is the awake clock, `is_rendering` only matters for Ctrl+C.
     fn next(presses: *Presses, event: Terminal.Event, now_ms: i64, is_rendering: bool) Action {
@@ -33,19 +33,25 @@ const Presses = struct {
             .interrupt => {},
         }
         // It takes too long, the daemon goes on stopping without us.
-        if (presses.is_stopping) return .leave;
+        if (presses.stopping_ms != null) return .leave;
         if (is_rendering and !presses.isAsking(now_ms)) {
             presses.asked_ms = now_ms;
             return .none;
         }
-        presses.is_stopping = true;
+        presses.stopping_ms = now_ms;
         return .stop;
     }
 
     /// What the bottom line says.
     fn text(presses: *const Presses, now_ms: i64) []const u8 {
-        if (presses.is_stopping) return "Stopping";
+        if (presses.stopping_ms != null) return "Stopping";
         return if (presses.isAsking(now_ms)) "Rendering, Ctrl+C again to stop it" else "d detach, Ctrl+C stop";
+    }
+
+    /// Whether it was asked to stop so long ago that it won't.
+    fn isStuck(presses: *const Presses, now_ms: i64) bool {
+        const at = presses.stopping_ms orelse return false;
+        return now_ms - at > constants.attach_stop_ms;
     }
 
     fn isAsking(presses: *const Presses, now_ms: i64) bool {
@@ -132,7 +138,7 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
             },
             // Right after the machine slept the beat is old until the daemon writes the next one.
             .stale => if (now_ms - seen_ms > constants.attach_gone_ms) {
-                try screen.show("The daemon is gone\n", "");
+                try end(&screen, terminal, "The daemon is gone\n");
                 return 1;
             },
             .stopped => {
@@ -143,6 +149,12 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
                 try screen.show(lines.written(), "");
                 return 0;
             },
+        }
+        if (presses.isStuck(now_ms)) {
+            var text_buf: [128]u8 = undefined;
+            const command = if (builtin.os.tag == .windows) "taskkill /F /PID" else "kill";
+            try end(&screen, terminal, try std.fmt.bufPrint(&text_buf, "It didn't stop, this does it: {s} {d}\n", .{ command, daemon.pid }));
+            return 1;
         }
         switch (presses.next(event, now_ms, daemon.is_rendering)) {
             .none => {},
@@ -157,6 +169,13 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
             .stop => try inbox.writeStop(io, in_dir, unixMs(io), pair_command.ownPid(), daemon.pid),
         }
     }
+}
+
+/// Shows `text` as the last line. Windows closes the window with the program, so there it stays until Ctrl+C.
+fn end(screen: *Screen, terminal: *const Terminal, text: []const u8) !void {
+    if (builtin.os.tag != .windows) return screen.show(text, "");
+    try screen.show(text, "Ctrl+C close");
+    while (try terminal.read(constants.tick_ms) == .none) {}
 }
 
 const Seen = union(enum) { running: status.Running, stale, stopped };
@@ -197,8 +216,16 @@ test "Ctrl+C while rendering asks first, again if the last one was long ago" {
     try std.testing.expectEqualStrings("Stopping", presses.text(later + 1));
 }
 
+test "a daemon that doesn't stop is given up on, one that nobody stopped never is" {
+    var presses: Presses = .{};
+    try std.testing.expect(!presses.isStuck(constants.attach_stop_ms * 2));
+    try std.testing.expectEqual(.stop, presses.next(.interrupt, 5, false));
+    try std.testing.expect(!presses.isStuck(5 + constants.attach_stop_ms));
+    try std.testing.expect(presses.isStuck(6 + constants.attach_stop_ms));
+}
+
 test "d detaches also while it stops" {
-    var presses: Presses = .{ .is_stopping = true };
+    var presses: Presses = .{ .stopping_ms = 0 };
     try std.testing.expectEqual(.detach, presses.next(.detach, 0, true));
 }
 
