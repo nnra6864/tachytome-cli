@@ -5,13 +5,24 @@ Cut on your gaming PC, render on your server, laptop or old phone, play without 
 
 ## Usage
 
-Run it on every machine that renders or sends renders:
+Tachytome's installer gets it for you. On a machine without mpv, take it from the releases, it only needs FFmpeg, Android works in Termux.
+
+Turn remote on and keep it running on every machine that renders for others:
 
 ```sh
+tachytome remote on
 tachytome
 ```
 
-Then add the device in Tachytome's device list and say yes on both, or run `tachytome pair` on it where mpv isn't open.
+Then add the machine in Tachytome's Devices, `s-s` `D`, and say yes on both. Where mpv isn't open, `tachytome pair` asks in the terminal.
+
+| Command                    | Does                                                              |
+|----------------------------|-------------------------------------------------------------------|
+| `tachytome`                | Runs until you stop it.                                           |
+| `tachytome remote on\|off` | Lets paired machines connect, off by default.                     |
+| `tachytome pair`           | Shows a code to pair with, or asks about a machine that wants to. |
+
+Addresses, firewall and everything else are in the [wiki](https://wiki.tachytome.nnstdios.com/master/en/devices/).
 
 ## Info
 

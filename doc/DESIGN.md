@@ -12,7 +12,7 @@ Tachytome still builds every ffmpeg command, the daemon runs them and knows noth
 | Word   | Means                                                                           |
 |--------|---------------------------------------------------------------------------------|
 | host   | The machine whose Tachytome queued the job.                                     |
-| client | One mpv running Tachytome on the host, known by its pid.                        |
+| client | One player running Tachytome on the host, known by its number, see Requests.    |
 | device | A machine that renders jobs: `local`, or a paired one. Any machine can be both. |
 | job    | One render: an input, an ffmpeg command, a temp output. Has a UUID from Lua.    |
 | peer   | The daemon on the other end of a connection.                                    |
