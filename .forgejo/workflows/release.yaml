@@ -7,6 +7,7 @@ jobs:
     runs-on: alpine
     env:
       TAG: ${{ github.ref_name }}
+      COMMIT: ${{ github.sha }}
       REPO: ${{ github.repository }}
       SERVER: ${{ github.server_url }}
       ZIG: zig-x86_64-linux-0.17.1
@@ -34,7 +35,14 @@ jobs:
           cd zig-out/release
           sha256sum tachytome-* > SHA256SUMS
 
-      - name: Attach to the release
+      - name: Attach to the release on Forgejo
         env:
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
           TOKEN: ${{ github.token }}
+        run: sh source/.forgejo/publish.sh source/zig-out/release/*
+
+      - name: Attach to the release on GitHub
+        env:
+          API: https://api.github.com/repos/nnra6864/tachytome-cli
+          TOKEN: ${{ secrets.GH_TOKEN }}
         run: sh source/.forgejo/publish.sh source/zig-out/release/*
