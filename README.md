@@ -11,7 +11,7 @@ Run it on every machine that renders or sends renders:
 tachytome
 ```
 
-Then add the device in Tachytome's device list and pair it with the code it shows.
+Then add the device in Tachytome's device list and say yes on both, or run `tachytome pair` on it where mpv isn't open.
 
 ## Info
 
