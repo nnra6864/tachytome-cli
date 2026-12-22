@@ -222,6 +222,9 @@ pub const pair_start_wait_ms: i64 = 5 * 1000;
 /// Connecting to a device gets this long, and so does opening the session after it.
 pub const dial_timeout_s: i64 = 10;
 
+/// The same for a device with several addresses, where the next one is waiting.
+pub const dial_next_timeout_s: i64 = 4;
+
 /// Waits between attempts to reach a device, the last one repeats.
 pub const redial_backoff_ms = [_]i64{ 1000, 2000, 4000, 5000 };
 

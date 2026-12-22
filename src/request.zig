@@ -176,6 +176,16 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
     };
 }
 
+fn parseAddresses(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error![]const []const u8 {
+    const items = try fields.array(obj, "addresses", diag);
+    const list = try arena.alloc([]const u8, items.len);
+    for (items, list) |item, *slot| {
+        if (item != .string) return fields.fail(diag, "addresses", error.WrongType);
+        slot.* = item.string;
+    }
+    return list;
+}
+
 fn parseDevices(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Devices.Config {
     const items = try fields.array(obj, "list", diag);
     const list = try arena.alloc(Devices.Entry, items.len);
@@ -183,7 +193,7 @@ fn parseDevices(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fiel
         if (item != .object) return fields.fail(diag, "list", error.WrongType);
         slot.* = .{
             .name = try fields.string(item.object, "name", diag),
-            .address = try fields.string(item.object, "address", diag),
+            .addresses = try parseAddresses(arena, item.object, diag),
             .on = try fields.boolean(item.object, "on", diag),
         };
     }
@@ -272,13 +282,14 @@ test "requests with no fields" {
 test "devices carries the list, grace and unreachable" {
     var req = try expectParsed(
         \\{"type":"devices","version":1,"client":3,"grace":45,"unreachable":"stop","list":[
-        \\{"name":"local","address":"","on":true},{"name":"phone","address":"10.0.0.2:5000","on":false}]}
+        \\{"name":"local","addresses":[],"on":true},{"name":"phone","addresses":["10.0.0.2:5000","phone.lan"],"on":false}]}
     );
     defer req.deinit();
     const config = req.body.devices;
     try std.testing.expectEqual(@as(usize, 2), config.list.len);
     try std.testing.expectEqualStrings("phone", config.list[1].name);
-    try std.testing.expectEqualStrings("10.0.0.2:5000", config.list[1].address);
+    try std.testing.expectEqualStrings("10.0.0.2:5000", config.list[1].addresses[0]);
+    try std.testing.expectEqualStrings("phone.lan", config.list[1].addresses[1]);
     try std.testing.expect(!config.list[1].on);
     try std.testing.expectEqual(@as(u32, 45), config.grace_s);
     try std.testing.expectEqual(Devices.OnUnreachable.stop, config.on_unreachable);
@@ -337,6 +348,7 @@ test "bad requests are refused with a reason" {
     try expectFailure(error.MissingField, "ffmpeg", "{\"type\":\"hello\",\"version\":1,\"client\":1}");
     try expectFailure(error.MissingField, "temp", "{\"type\":\"replace\",\"version\":1,\"client\":1,\"id\":\"j\",\"owner\":1,\"args\":[],\"input\":{\"path\":\"p\"}}");
     try expectFailure(error.WrongType, "unreachable", "{\"type\":\"devices\",\"version\":1,\"client\":1,\"list\":[],\"grace\":1,\"unreachable\":\"maybe\"}");
-    try expectFailure(error.MissingField, "on", "{\"type\":\"devices\",\"version\":1,\"client\":1,\"list\":[{\"name\":\"a\",\"address\":\"b\"}],\"grace\":1,\"unreachable\":\"next\"}");
+    try expectFailure(error.MissingField, "on", "{\"type\":\"devices\",\"version\":1,\"client\":1,\"list\":[{\"name\":\"a\",\"addresses\":[\"b\"]}],\"grace\":1,\"unreachable\":\"next\"}");
+    try expectFailure(error.WrongType, "addresses", "{\"type\":\"devices\",\"version\":1,\"client\":1,\"list\":[{\"name\":\"a\",\"addresses\":[1],\"on\":true}],\"grace\":1,\"unreachable\":\"next\"}");
     try expectFailure(error.MissingField, "code", "{\"type\":\"pair\",\"version\":1,\"client\":1,\"address\":\"a\"}");
 }

@@ -1,5 +1,5 @@
-//! The host's connection to one device: dials it, keeps the session up and redials with backoff, on its own
-//! task, and moves the one job the device has, its `Errand`. The main loop takes what changed with `take`, and
+//! The host's connection to one device: dials its addresses in order, keeps the session up and redials with
+//! backoff, on its own task, and moves the one job the device has, its `Errand`. The main loop takes what changed with `take`, and
 //! gives, follows and ends jobs. Lives on the heap, the task holds a pointer to it.
 
 const std = @import("std");
@@ -38,7 +38,10 @@ pub const Shared = struct {
 shared: *Shared,
 /// Only `rename` changes it, under `mutex`. The task reads it with `copyName`, the main loop as it is.
 name: []u8,
-address: []u8,
+/// Changes under `mutex` too, see `setAddresses`.
+addresses: []const []const u8,
+/// Set when the addresses changed, ends the wait for the next dial.
+redial: Io.Event = .unset,
 psk: [keys.psk_length]u8,
 task: Io.Future(void),
 done: std.atomic.Value(bool) = .init(false),
@@ -49,6 +52,8 @@ update: Devices.Update = .{},
 changed: bool = false,
 /// Open while the device can be told something.
 session: ?*Session = null,
+/// Where the session is connected, only valid while there is one.
+connected_at: []const u8 = "",
 /// The device told all the jobs of ours it has, they are in `held`.
 listed: bool = false,
 held: std.ArrayList(Held) = .empty,
@@ -66,19 +71,19 @@ const Held = struct {
     told: bool = false,
 };
 
-/// Starts dialing. A `leaving` link connects once, only to tell the device to forget the key.
-pub fn create(shared: *Shared, name: []const u8, address: []const u8, psk: [keys.psk_length]u8, leaving: bool) !*Link {
+/// Starts dialing `addresses`. A `leaving` link connects once, only to tell the device to forget the key.
+pub fn create(shared: *Shared, name: []const u8, addresses: []const []const u8, psk: [keys.psk_length]u8, leaving: bool) !*Link {
     const gpa = shared.gpa;
     const link = try gpa.create(Link);
     errdefer gpa.destroy(link);
     const own_copy = try gpa.dupe(u8, name);
     errdefer gpa.free(own_copy);
-    const address_copy = try gpa.dupe(u8, address);
-    errdefer gpa.free(address_copy);
+    const addresses_copy = try copyAddresses(gpa, addresses);
+    errdefer freeAddresses(gpa, addresses_copy);
     link.* = .{
         .shared = shared,
         .name = own_copy,
-        .address = address_copy,
+        .addresses = addresses_copy,
         .psk = psk,
         .task = undefined,
         .leaving = .init(leaving),
@@ -92,13 +97,13 @@ pub fn create(shared: *Shared, name: []const u8, address: []const u8, psk: [keys
 pub fn destroy(link: *Link) void {
     const gpa = link.shared.gpa;
     link.task.cancel(link.shared.io);
-    if (link.update.caps) |*caps| caps.deinit(gpa);
+    link.update.deinit(gpa);
     if (link.errand) |*errand| errand.deinit();
     link.forgetHeld();
     link.held.deinit(gpa);
     secureZero(u8, &link.psk);
     gpa.free(link.name);
-    gpa.free(link.address);
+    freeAddresses(gpa, link.addresses);
     gpa.destroy(link);
 }
 
@@ -111,6 +116,48 @@ pub fn rename(link: *Link, to: []const u8) Allocator.Error!void {
     link.name = copy;
     // `jobs/<id>.json` has the name too.
     if (link.errand) |*errand| errand.changed = true;
+}
+
+/// Uses `addresses` from now on. A connection to one of them stays, another one ends and the device is dialed
+/// again, its job goes on.
+pub fn setAddresses(link: *Link, addresses: []const []const u8) Allocator.Error!void {
+    if (Devices.sameAddresses(link.addresses, addresses)) return;
+    const gpa = link.shared.gpa;
+    const copy = try copyAddresses(gpa, addresses);
+    link.lock();
+    defer link.unlock();
+    freeAddresses(gpa, link.addresses);
+    link.addresses = copy;
+    if (link.session) |session| {
+        if (!link.hasAddress(link.connected_at)) session.close();
+    }
+    link.redial.set(link.shared.io);
+}
+
+fn copyAddresses(gpa: Allocator, addresses: []const []const u8) Allocator.Error![]const []const u8 {
+    const copy = try gpa.alloc([]const u8, addresses.len);
+    var count: usize = 0;
+    errdefer {
+        for (copy[0..count]) |address| gpa.free(address);
+        gpa.free(copy);
+    }
+    for (addresses, copy) |from, *to| {
+        to.* = try gpa.dupe(u8, from);
+        count += 1;
+    }
+    return copy;
+}
+
+fn freeAddresses(gpa: Allocator, addresses: []const []const u8) void {
+    for (addresses) |address| gpa.free(address);
+    gpa.free(addresses);
+}
+
+fn hasAddress(link: *const Link, wanted: []const u8) bool {
+    for (link.addresses) |address| {
+        if (std.mem.eql(u8, address, wanted)) return true;
+    }
+    return false;
 }
 
 /// Tells the device to forget the key if it can be reached, then the link is `isDone`.
@@ -128,14 +175,17 @@ pub fn isDone(link: *const Link) bool {
     return link.done.load(.acquire);
 }
 
-/// What changed since the last call, null if nothing did. The caller owns its `caps`.
+/// What changed since the last call, null if nothing did. The caller owns its `caps` and `address`.
 pub fn take(link: *Link) ?Devices.Update {
     const io = link.shared.io;
     link.mutex.lockUncancelable(io);
     defer link.mutex.unlock(io);
     if (!link.changed) return null;
     link.changed = false;
-    defer link.update.caps = null;
+    defer {
+        link.update.caps = null;
+        link.update.address = null;
+    }
     return link.update;
 }
 
@@ -219,6 +269,7 @@ fn work(link: *Link) void {
     while (true) {
         const last = link.isLeaving();
         link.opened = false;
+        link.redial.reset();
         const reason = link.connect();
         if (reason == error.Canceled) return;
         link.lost(reason);
@@ -226,27 +277,50 @@ fn work(link: *Link) void {
         if (link.opened) failures = 0;
         const wait_ms = constants.redial_backoff_ms[@min(failures, constants.redial_backoff_ms.len - 1)];
         failures += 1;
-        link.shared.io.sleep(.fromMilliseconds(wait_ms), .awake) catch return;
+        link.redial.waitTimeout(link.shared.io, .{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } }) catch |e| switch (e) {
+            error.Timeout => continue,
+            error.Canceled => return,
+        };
+        failures = 0;
     }
 }
 
-/// Connects and stays connected, returns why that ended.
+/// Tries the addresses in order and stays connected to the first where the device answers. Returns why that
+/// ended, or why there was none.
 fn connect(link: *Link) anyerror {
+    const gpa = link.shared.gpa;
+    link.lock();
+    const copied = copyAddresses(gpa, link.addresses);
+    link.unlock();
+    const addresses = copied catch |e| return e;
+    defer freeAddresses(gpa, addresses);
+    const limit: Io.Duration = .fromSeconds(if (addresses.len > 1) constants.dial_next_timeout_s else constants.dial_timeout_s);
+    var result: anyerror = error.NoAddress;
+    for (addresses) |address| {
+        const reason = link.connectTo(address, limit);
+        if (link.opened or reason == error.Canceled) return reason;
+        // A device that lost the key says more than an address that doesn't answer.
+        if (result != error.UnknownKey) result = reason;
+    }
+    return result;
+}
+
+fn connectTo(link: *Link, address: []const u8, limit: Io.Duration) anyerror {
     const io = link.shared.io;
     var stream: ?Io.net.Stream = null;
     defer if (stream) |s| s.close(io);
-    deadline.run(io, .fromSeconds(constants.dial_timeout_s), tcp.connect, .{ io, link.address, &stream }) catch |e| return e;
+    deadline.run(io, limit, tcp.connect, .{ io, address, &stream }) catch |e| return e;
     var buffers: [2][stream_buffer_size]u8 = undefined;
     var reader = stream.?.reader(io, &buffers[0]);
     var writer = stream.?.writer(io, &buffers[1]);
     var session: ?Session = null;
     defer if (session) |*s| s.deinit();
-    deadline.run(io, .fromSeconds(constants.dial_timeout_s), open, .{ link, &reader.interface, &writer.interface, &session }) catch |e| return e;
+    deadline.run(io, limit, open, .{ link, &reader.interface, &writer.interface, &session }) catch |e| return e;
     link.opened = true;
     link.last_reason = null;
     var name_buffer: NameBuffer = undefined;
-    log.info("connected to device {s}", .{link.copyName(&name_buffer)});
-    link.attach(&session.?);
+    log.info("connected to device {s} at {s}", .{ link.copyName(&name_buffer), address });
+    link.attach(&session.?, address) catch |e| return e;
     defer link.detach();
     return session.?.run(link);
 }
@@ -256,9 +330,16 @@ fn open(link: *Link, reader: *Io.Reader, writer: *Io.Writer, session: *?Session)
     session.* = try Session.dial(shared.gpa, shared.io, reader, writer, shared.own_name, link.psk);
 }
 
-fn attach(link: *Link, session: *Session) void {
+fn attach(link: *Link, session: *Session, address: []const u8) Allocator.Error!void {
+    const gpa = link.shared.gpa;
+    const copy = try gpa.dupe(u8, address);
     link.lock();
     defer link.unlock();
+    if (link.update.address) |unread| gpa.free(unread);
+    link.update.address = copy;
+    link.connected_at = address;
+    // The addresses changed while it connected.
+    if (!link.hasAddress(address)) session.close();
     link.session = session;
     link.listed = false;
     link.forgetHeld();
@@ -510,7 +591,7 @@ test "a job edited before the device's first report is dropped and offered again
     defer tmp.cleanup();
     var shared: Shared = .{ .gpa = gpa, .io = std.testing.io, .keys_dir = tmp.dir, .own_name = "host" };
     // It never connects, the test plays the session.
-    const link = try create(&shared, "phone", "", @splat(1), false);
+    const link = try create(&shared, "phone", &.{}, @splat(1), false);
     defer link.destroy();
     var job = try test_util.job(gpa,
         \\{"id":"a","owner":1,"args":["ffmpeg"],"input":{"url":"https://x/v"},"temp":"/nonexistent/a.mkv"}

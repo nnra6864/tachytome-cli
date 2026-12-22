@@ -229,7 +229,7 @@ test "claim and ack use the client of the request" {
 test "devices are stored and marked dirty once" {
     var hub = init(std.testing.allocator, false);
     defer hub.deinit();
-    const text = "{\"type\":\"devices\",\"version\":1,\"client\":7,\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"local\",\"address\":\"\",\"on\":true}]}";
+    const text = "{\"type\":\"devices\",\"version\":1,\"client\":7,\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"local\",\"addresses\":[],\"on\":true}]}";
     try hub.handleText(text);
     try std.testing.expect(hub.devices_dirty);
     try std.testing.expectEqual(@as(usize, 1), hub.devices.config.list.len);
@@ -241,7 +241,7 @@ test "devices are stored and marked dirty once" {
 test "a device takes a new name, but not local's, a bad one or another device's" {
     var hub = init(std.testing.allocator, false);
     defer hub.deinit();
-    try hub.handleText("{\"type\":\"devices\",\"version\":1,\"client\":7,\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"localhost\",\"address\":\"a\",\"on\":true},{\"name\":\"nas\",\"address\":\"b\",\"on\":true},{\"name\":\"local\",\"address\":\"\",\"on\":true}]}");
+    try hub.handleText("{\"type\":\"devices\",\"version\":1,\"client\":7,\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"localhost\",\"addresses\":[\"a\"],\"on\":true},{\"name\":\"nas\",\"addresses\":[\"b\"],\"on\":true},{\"name\":\"local\",\"addresses\":[],\"on\":true}]}");
     hub.devices.remotes[0].last_seen = 5;
     hub.devices_dirty = false;
     const refused = [_][2][]const u8{ .{ "localhost", "local" }, .{ "localhost", "my phone" }, .{ "localhost", "nas" }, .{ "local", "pc" }, .{ "nas", "nas" }, .{ "nobody", "phone" }, .{ "nas", "" } };

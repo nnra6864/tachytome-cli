@@ -81,7 +81,7 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] `rename` request: a device's key and entry take a new name, e.g. two Termux phones both called `localhost`.
 - [x] Pairing a name that already has a key never overwrites it: the host keeps the new key in memory, `pairing.json` says so, and Tachytome asks to overwrite, rename or cancel.
 - [x] Every install has a random id its peers learn when pairing: pairing again asks nothing and keeps the name, and two hosts with the same hostname don't replace each other's key on a device.
-- [ ] Several addresses per device, e.g. its LAN and its NetBird one: the host tries them in order and uses the first that answers with the device's key, `devices` and `devices.json` carry the list, and a job goes on when the address changes.
+- [x] Several addresses per device, e.g. its LAN and its NetBird one: the host tries them in order and uses the first that answers with the device's key, `devices` and `devices.json` carry the list, and a job goes on when the address changes.
 
 ## Loose ends
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.

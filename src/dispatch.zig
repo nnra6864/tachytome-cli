@@ -44,7 +44,7 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
             continue;
         }
         const remote = &hub.devices.remotes[i];
-        if (links) |l| targets[i] = l.find(entry.name, entry.address);
+        if (links) |l| targets[i] = l.findNamed(entry.name);
         slots[i] = .{
             .name = entry.name,
             .caps = remote.caps,
@@ -111,10 +111,10 @@ test "an unreachable device pauses the queue once per outage with unreachable st
     var buffer: [256]u8 = undefined;
     var job = try test_util.job(gpa, test_util.jobText(&buffer, "a"));
     defer job.deinit(gpa);
-    const list = [_]@import("Devices.zig").Entry{.{ .name = "phone", .address = "p", .on = true }};
+    const list = [_]@import("Devices.zig").Entry{.{ .name = "phone", .addresses = &.{"p"}, .on = true }};
     _ = try hub.devices.set(gpa, .{ .list = &list });
     hub.devices.remotes[0].paired = true;
-    _ = hub.devices.apply(gpa, "phone", "p", .{ .is_unreachable = true });
+    _ = hub.devices.apply(gpa, "phone", .{ .is_unreachable = true });
     _ = try hub.queue.submit(gpa, &job, null);
     const tick = struct {
         fn tick(h: *Hub, l: *Local, dir: Io.Dir) bool {
@@ -129,8 +129,8 @@ test "an unreachable device pauses the queue once per outage with unreachable st
     _ = hub.queue.setPaused(false);
     try std.testing.expect(!tick(&hub, &local, tmp.dir));
     // Back, then away again.
-    _ = hub.devices.apply(gpa, "phone", "p", .{ .state = .idle });
+    _ = hub.devices.apply(gpa, "phone", .{ .state = .idle });
     try std.testing.expect(!tick(&hub, &local, tmp.dir));
-    _ = hub.devices.apply(gpa, "phone", "p", .{ .is_unreachable = true });
+    _ = hub.devices.apply(gpa, "phone", .{ .is_unreachable = true });
     try std.testing.expect(tick(&hub, &local, tmp.dir));
 }

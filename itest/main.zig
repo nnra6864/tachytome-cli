@@ -382,7 +382,7 @@ test "a device busy with its own render says so" {
     defer pair.device.gpa.free(input);
     const temp = try pair.device.path("out.mkv");
     defer pair.device.gpa.free(temp);
-    try pair.device.send("devices", "\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"local\",\"address\":\"\",\"on\":true}]");
+    try pair.device.send("devices", "\"grace\":60,\"unreachable\":\"next\",\"list\":[{\"name\":\"local\",\"addresses\":[],\"on\":true}]");
     try pair.device.submit("b1", &slow, input, temp, null);
     try pair.host.waitDevice("busy", true);
     try pair.device.waitFor("b1", .{ .state = "done" });
@@ -593,7 +593,7 @@ test "two devices with the same hostname pair side by side once the first is ren
     const code = try second.pairingCode();
     try h.pairWith(pair_command_port, &code);
     try second.waitPairing(.paired);
-    const list = try std.fmt.allocPrint(h.gpa, "\"grace\":60,\"unreachable\":\"next\",\"list\":[{{\"name\":\"phone-1\",\"address\":\"127.0.0.1:{d}\",\"on\":true}},{{\"name\":\"{s}\",\"address\":\"127.0.0.1:{d}\",\"on\":true}}]", .{ device_port, hostname, pair_command_port });
+    const list = try std.fmt.allocPrint(h.gpa, "\"grace\":60,\"unreachable\":\"next\",\"list\":[{{\"name\":\"phone-1\",\"addresses\":[\"127.0.0.1:{d}\"],\"on\":true}},{{\"name\":\"{s}\",\"addresses\":[\"127.0.0.1:{d}\"],\"on\":true}}]", .{ device_port, hostname, pair_command_port });
     defer h.gpa.free(list);
     try h.send("devices", list);
     try h.waitDeviceNamed(1, hostname, "idle");
@@ -688,6 +688,43 @@ fn expectSameKey(psk: []const u8, h: *Harness, name: []const u8) !void {
     const stored = try h.keyPsk(file);
     defer h.gpa.free(stored);
     try std.testing.expectEqualStrings(psk, stored);
+}
+
+test "a render goes on when the device's address changes, and over the second address when the first dies" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const input = try h.makeInputSecs("in.mkv", 20);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("a1", &slow, input, temp, null);
+    try h.waitProgress("a1");
+
+    const second = try Proxy.start(h.gpa, h.io, device_port);
+    defer second.stop();
+    try h.listDevice(lab.name, second.port());
+    try waitConnectedAt(h, second.port());
+    try h.listTwoPorts(lab.name, .{ second.port(), device_port });
+    second.block(true);
+    try waitConnectedAt(h, device_port);
+
+    try h.waitFor("a1", .{ .state = "done" });
+    try std.testing.expectEqual(200, try h.countFrames(temp));
+    try std.testing.expectEqual(1, try lab.device.countInLog("rendering, ffmpeg"));
+    try std.testing.expectEqual(2, try h.countInLog("disconnected from device"));
+}
+
+/// Waits up to 10 s until a connection to a device at `port` was logged.
+fn waitConnectedAt(h: *Harness, port: u16) !void {
+    var buffer: [32]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, " at 127.0.0.1:{d}", .{port});
+    for (0..100) |_| {
+        if (try h.countInLog(text) > 0) return;
+        try h.sleep(100);
+    }
+    h.dumpLog();
+    return error.Timeout;
 }
 
 test "a device renames its host mid render, the host comes back and gets the output" {

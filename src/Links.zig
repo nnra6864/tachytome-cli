@@ -31,7 +31,7 @@ pub fn deinit(l: *Links) void {
 }
 
 /// Call when the list or the keys changed, or a job on a device ended: drops the links that are no longer
-/// wanted, starts the missing ones and updates who is paired. A device that is off keeps its link while it has
+/// wanted, starts the missing ones, gives the others their addresses and updates who is paired. A device that is off keeps its link while it has
 /// a job of `q`. Returns true when `devices` changed.
 pub fn sync(l: *Links, devices: *Devices, q: *const Queue) bool {
     var changed = false;
@@ -43,7 +43,7 @@ pub fn sync(l: *Links, devices: *Devices, q: *const Queue) bool {
             continue;
         }
         _ = l.list.swapRemove(i);
-        changed = devices.setOffline(link.name, link.address) or changed;
+        changed = devices.setOffline(link.name) or changed;
         link.destroy();
     }
     for (devices.config.list, devices.remotes) |entry, *remote| {
@@ -53,8 +53,10 @@ pub fn sync(l: *Links, devices: *Devices, q: *const Queue) bool {
         changed = changed or remote.paired != (psk != null);
         remote.paired = psk != null;
         if (!isUsed(entry, q) or psk == null) {
-            changed = devices.setOffline(entry.name, entry.address) or changed;
-        } else if (l.find(entry.name, entry.address) == null) {
+            changed = devices.setOffline(entry.name) or changed;
+        } else if (l.findNamed(entry.name)) |link| {
+            link.setAddresses(entry.addresses) catch |e| log.warn("cannot use the new addresses of {s}: {t}", .{ entry.name, e });
+        } else {
             l.start(entry, psk.?, false);
         }
     }
@@ -73,14 +75,12 @@ pub fn unpair(l: *Links, devices: *const Devices, name: []const u8) void {
         connected = true;
     }
     if (connected) return;
-    for (devices.config.list) |entry| {
-        if (std.mem.eql(u8, entry.name, name)) return l.start(entry, psk, true);
-    }
+    if (devices.indexOf(name)) |index| l.start(devices.config.list[index], psk, true);
 }
 
 /// Dials a device once to have it forget `psk`, a key that isn't stored here.
 pub fn disown(l: *Links, name: []const u8, address: []const u8, psk: [keys.psk_length]u8) void {
-    l.start(.{ .name = name, .address = address, .on = true }, psk, true);
+    l.start(.{ .name = name, .addresses = &.{address}, .on = true }, psk, true);
 }
 
 /// The device `name` is called `to` now, its connection stays. Call it once the key is renamed.
@@ -107,7 +107,7 @@ pub fn poll(l: *Links, devices: *Devices) bool {
         const link = l.list.items[i];
         const leaving = link.isLeaving();
         if (!leaving) {
-            if (link.take()) |update| changed = devices.apply(l.shared.gpa, link.name, link.address, update) or changed;
+            if (link.take()) |update| changed = devices.apply(l.shared.gpa, link.name, update) or changed;
         }
         if (leaving and link.isDone()) {
             _ = l.list.swapRemove(i);
@@ -126,20 +126,12 @@ pub fn takeKeysChanged(l: *Links) bool {
 
 fn start(l: *Links, entry: Devices.Entry, psk: [keys.psk_length]u8, leaving: bool) void {
     l.list.ensureUnusedCapacity(l.shared.gpa, 1) catch |e| return warnStart(entry.name, e);
-    const link = Link.create(&l.shared, entry.name, entry.address, psk, leaving) catch |e| return warnStart(entry.name, e);
+    const link = Link.create(&l.shared, entry.name, entry.addresses, psk, leaving) catch |e| return warnStart(entry.name, e);
     l.list.appendAssumeCapacity(link);
 }
 
 fn warnStart(name: []const u8, e: anyerror) void {
     log.warn("cannot connect to device {s}: {t}", .{ name, e });
-}
-
-/// The connection to the device with this name and address that isn't leaving.
-pub fn find(l: *const Links, name: []const u8, address: []const u8) ?*Link {
-    for (l.list.items) |link| {
-        if (!link.isLeaving() and std.mem.eql(u8, link.name, name) and std.mem.eql(u8, link.address, address)) return link;
-    }
-    return null;
 }
 
 fn isUsed(entry: Devices.Entry, q: *const Queue) bool {
@@ -148,7 +140,7 @@ fn isUsed(entry: Devices.Entry, q: *const Queue) bool {
 
 /// Whether the list still uses this device, and its key is the one the link uses.
 fn isWanted(l: *const Links, link: *const Link, devices: *const Devices, q: *const Queue) bool {
-    const index = devices.indexOf(link.name, link.address) orelse return false;
+    const index = devices.indexOf(link.name) orelse return false;
     if (!isUsed(devices.config.list[index], q)) return false;
     var psk = l.loadKey(link.name) orelse return false;
     defer secureZero(u8, &psk);
@@ -233,7 +225,7 @@ const TestPair = struct {
         try pair.host.storeKey("device", psk);
         var buffer: [32]u8 = undefined;
         const address = try std.fmt.bufPrint(&buffer, "127.0.0.1:{d}", .{pair.device.pairing.listener.?.port()});
-        _ = try pair.host.hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "device", .address = address, .on = true }} });
+        _ = try pair.host.hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "device", .addresses = &.{address}, .on = true }} });
     }
 
     fn deinit(pair: *TestPair) void {
@@ -435,11 +427,78 @@ test "a new key replaces the connection" {
     try pair.stepUntil(.busy);
 }
 
+/// Gives the device other addresses, like a `devices` request.
+fn setAddresses(pair: *TestPair, addresses: []const []const u8) !void {
+    const hub = &pair.host.hub;
+    _ = try hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "device", .addresses = addresses, .on = true }} });
+    _ = pair.host.links.sync(&hub.devices, &hub.queue);
+}
+
+test "the first address where the right device answers is used, others are passed over" {
+    const io = std.testing.io;
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    // Another install that has a key, just not this one.
+    var stranger: TestSide = undefined;
+    try stranger.init("stranger", 0);
+    defer stranger.deinit();
+    try stranger.storeKey("someone", @splat(6));
+    stranger.step();
+    // Something that accepts and says nothing.
+    const any_port: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var silent = try any_port.listen(io, .{});
+    defer silent.deinit(io);
+    var buffers: [3][32]u8 = undefined;
+    const real = try std.fmt.bufPrint(&buffers[0], "127.0.0.1:{d}", .{pair.device.pairing.listener.?.port()});
+    const wrong = try std.fmt.bufPrint(&buffers[1], "127.0.0.1:{d}", .{stranger.pairing.listener.?.port()});
+    const mute = try std.fmt.bufPrint(&buffers[2], "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    try setAddresses(&pair, &.{ "127.0.0.1:1", wrong, mute, real });
+    try pair.stepUntil(.busy);
+    try std.testing.expectEqualStrings(real, pair.remote().address.?);
+
+    try setAddresses(&pair, &.{ "127.0.0.1:1", wrong });
+    try pair.stepUntil(.unpaired);
+}
+
+test "new addresses keep the connection when it uses one of them, otherwise the same link dials again" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    const link = pair.host.links.list.items[0];
+    var buffers: [2][32]u8 = undefined;
+    const port = pair.device.pairing.listener.?.port();
+    const by_ip = try std.fmt.bufPrint(&buffers[0], "127.0.0.1:{d}", .{port});
+    const by_name = try std.fmt.bufPrint(&buffers[1], "localhost:{d}", .{port});
+
+    try setAddresses(&pair, &.{ by_name, by_ip });
+    pair.device.pairing.publish(false, .{ .ffmpeg = "9.0" });
+    try pair.stepUntil(.idle);
+    try std.testing.expectEqualStrings(by_ip, pair.remote().address.?);
+
+    try setAddresses(&pair, &.{by_name});
+    for (0..2000) |_| {
+        pair.device.step();
+        pair.host.step();
+        if (std.mem.eql(u8, by_name, pair.remote().address.?)) break;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestTimeout;
+    try std.testing.expectEqual(1, pair.host.links.list.items.len);
+    try std.testing.expectEqual(link, pair.host.links.list.items[0]);
+
+    // Nowhere to dial is offline, and a new address is dialed right away.
+    try setAddresses(&pair, &.{});
+    try pair.stepUntil(.offline);
+    try setAddresses(&pair, &.{by_ip});
+    try pair.stepUntil(.idle);
+}
+
 test "a name no device can have is unpaired, not an error" {
     var side: TestSide = undefined;
     try side.init("host", 0);
     defer side.deinit();
-    _ = try side.hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "my phone/../x", .address = "a", .on = true }} });
+    _ = try side.hub.devices.set(std.testing.allocator, .{ .list = &.{.{ .name = "my phone/../x", .addresses = &.{"a"}, .on = true }} });
     try std.testing.expect(!side.links.sync(&side.hub.devices, &side.hub.queue));
     try std.testing.expect(!side.hub.devices.remotes[0].paired);
 }

@@ -17,7 +17,8 @@ pub const OnUnreachable = enum { next, stop };
 /// One line of the list.
 pub const Entry = struct {
     name: []const u8,
-    address: []const u8,
+    /// Where to look for it, in this order. `local` has none.
+    addresses: []const []const u8,
     on: bool,
 };
 
@@ -32,21 +33,35 @@ pub const Remote = struct {
     state: RemoteState = .offline,
     /// Kept while the device is offline or off.
     caps: Capabilities = .{},
+    /// The one it was last connected at, shown while it is connected.
+    address: ?[]u8 = null,
     rtt_ms: ?u32 = null,
     last_seen: ?i64 = null,
     /// The last dial failed, so jobs skip it.
     is_unreachable: bool = false,
     /// The queue was paused for that already, see `OnUnreachable.stop`.
     paused_queue: bool = false,
+
+    fn deinit(remote: *Remote, gpa: Allocator) void {
+        remote.caps.deinit(gpa);
+        if (remote.address) |address| gpa.free(address);
+    }
 };
 
-/// What a connection learned about its device. Null `caps` and `last_seen` leave the known ones alone.
+/// What a connection learned about its device. Null `caps`, `address` and `last_seen` leave the known ones alone.
 pub const Update = struct {
     state: RemoteState = .offline,
     caps: ?Capabilities = null,
+    address: ?[]u8 = null,
     rtt_ms: ?u32 = null,
     last_seen: ?i64 = null,
     is_unreachable: bool = false,
+
+    /// Frees what `apply` would take over.
+    pub fn deinit(update: *Update, gpa: Allocator) void {
+        if (update.caps) |*caps| caps.deinit(gpa);
+        if (update.address) |address| gpa.free(address);
+    }
 };
 
 /// What a `devices` request carries.
@@ -59,11 +74,18 @@ pub const Config = struct {
     pub fn eql(a: Config, b: Config) bool {
         if (a.grace_s != b.grace_s or a.on_unreachable != b.on_unreachable or a.list.len != b.list.len) return false;
         for (a.list, b.list) |x, y| {
-            if (x.on != y.on or !std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.address, y.address)) return false;
+            if (x.on != y.on or !std.mem.eql(u8, x.name, y.name) or !sameAddresses(x.addresses, y.addresses)) return false;
         }
         return true;
     }
 };
+
+/// Whether both have the same addresses in the same order.
+pub fn sameAddresses(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
 
 config: Config = .{},
 memory: ArenaAllocator.State = .init,
@@ -78,7 +100,7 @@ default_caps: Capabilities = .{},
 /// Frees the stored list.
 pub fn deinit(d: *Devices, gpa: Allocator) void {
     d.memory.promote(gpa).deinit();
-    for (d.remotes) |*remote| remote.caps.deinit(gpa);
+    for (d.remotes) |*remote| remote.deinit(gpa);
     gpa.free(d.remotes);
     d.local.deinit(gpa);
     d.default_caps.deinit(gpa);
@@ -100,43 +122,40 @@ pub fn offered(d: *const Devices) Capabilities {
     return if (d.local_is_default) d.local else d.default_caps;
 }
 
-/// Index of the entry with this name and address.
-pub fn indexOf(d: *const Devices, name: []const u8, address: []const u8) ?usize {
-    for (d.config.list, 0..) |entry, i| {
-        if (std.mem.eql(u8, entry.name, name) and std.mem.eql(u8, entry.address, address)) return i;
+/// Index of the entry with this name.
+pub fn indexOf(d: *const Devices, name: []const u8) ?usize {
+    return indexIn(d.config.list, name);
+}
+
+fn indexIn(list: []const Entry, name: []const u8) ?usize {
+    for (list, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry.name, name)) return i;
     }
     return null;
 }
 
 /// Whether the list has a device called `name`.
 pub fn has(d: *const Devices, name: []const u8) bool {
-    for (d.config.list) |entry| {
-        if (std.mem.eql(u8, entry.name, name)) return true;
-    }
-    return false;
+    return d.indexOf(name) != null;
 }
 
 /// Calls the device `name` `to`, it keeps what is known about it. False when it isn't in the list.
 pub fn rename(d: *Devices, gpa: Allocator, name: []const u8, to: []const u8) Allocator.Error!bool {
-    if (!d.has(name)) return false;
+    const index = d.indexOf(name) orelse return false;
     var arena = d.memory.promote(gpa);
     defer d.memory = arena.state;
     const copy = try arena.allocator().dupe(u8, to);
     const list = try arena.allocator().dupe(Entry, d.config.list);
-    for (list) |*entry| {
-        if (std.mem.eql(u8, entry.name, name)) entry.name = copy;
-    }
+    list[index].name = copy;
     d.config.list = list;
     return true;
 }
 
-/// Stores what a connection learned and takes over its `caps`. Returns true when the device is in the list.
-pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, address: []const u8, update: Update) bool {
-    const index = d.indexOf(name, address) orelse {
-        if (update.caps) |caps| {
-            var unused = caps;
-            unused.deinit(gpa);
-        }
+/// Stores what a connection learned and takes over its `caps` and `address`. Returns true when the device is in the list.
+pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, update: Update) bool {
+    const index = d.indexOf(name) orelse {
+        var unused = update;
+        unused.deinit(gpa);
         return false;
     };
     const remote = &d.remotes[index];
@@ -146,12 +165,16 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, address: []const u8,
     if (update.state == .idle or update.state == .busy) remote.paused_queue = false;
     if (update.last_seen) |at| remote.last_seen = at;
     if (update.caps) |caps| _ = replaceCaps(gpa, &remote.caps, caps);
+    if (update.address) |address| {
+        if (remote.address) |old| gpa.free(old);
+        remote.address = address;
+    }
     return true;
 }
 
 /// Marks a device whose connection was closed from here. Returns true when that changed something.
-pub fn setOffline(d: *Devices, name: []const u8, address: []const u8) bool {
-    const index = d.indexOf(name, address) orelse return false;
+pub fn setOffline(d: *Devices, name: []const u8) bool {
+    const index = d.indexOf(name) orelse return false;
     const remote = &d.remotes[index];
     remote.paused_queue = false;
     if (remote.state == .offline and remote.rtt_ms == null and !remote.is_unreachable) return false;
@@ -172,31 +195,38 @@ fn replaceCaps(gpa: Allocator, current: *Capabilities, caps: Capabilities) bool 
     return true;
 }
 
-/// Stores a copy of `next`, a device that keeps its name and address keeps what is known about it.
+/// Stores a copy of `next`, a device that keeps its name keeps what is known about it. Of several with the same
+/// name only the first counts.
 /// Returns false when it is what is stored already.
 pub fn set(d: *Devices, gpa: Allocator, next: Config) Allocator.Error!bool {
-    if (d.config.eql(next)) return false;
     var arena = ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const list = try a.alloc(Entry, next.list.len);
-    for (next.list, list) |src, *dst| dst.* = .{
-        .name = try a.dupe(u8, src.name),
-        .address = try a.dupe(u8, src.address),
-        .on = src.on,
-    };
+    var entries: std.ArrayList(Entry) = try .initCapacity(a, next.list.len);
+    for (next.list) |src| {
+        if (indexIn(entries.items, src.name) != null) continue;
+        const addresses = try a.alloc([]const u8, src.addresses.len);
+        for (src.addresses, addresses) |from, *to| to.* = try a.dupe(u8, from);
+        entries.appendAssumeCapacity(.{ .name = try a.dupe(u8, src.name), .addresses = addresses, .on = src.on });
+    }
+    const list = entries.items;
+    const config: Config = .{ .list = list, .grace_s = next.grace_s, .on_unreachable = next.on_unreachable };
+    if (d.config.eql(config)) {
+        arena.deinit();
+        return false;
+    }
     const remotes = try gpa.alloc(Remote, list.len);
     for (list, remotes) |entry, *remote| {
         remote.* = .{};
-        const old = d.indexOf(entry.name, entry.address) orelse continue;
+        const old = d.indexOf(entry.name) orelse continue;
         std.mem.swap(Remote, remote, &d.remotes[old]);
     }
-    for (d.remotes) |*remote| remote.caps.deinit(gpa);
+    for (d.remotes) |*remote| remote.deinit(gpa);
     gpa.free(d.remotes);
     d.remotes = remotes;
     d.memory.promote(gpa).deinit();
     d.memory = arena.state;
-    d.config = .{ .list = list, .grace_s = next.grace_s, .on_unreachable = next.on_unreachable };
+    d.config = config;
     return true;
 }
 
@@ -228,11 +258,14 @@ fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities,
     const state: []const u8 = if (!entry.on) "off" else if (is_local) local_state else remote_state;
     const warning: ?[]const u8 = if (entry.on and remote.paired and remote.is_unreachable) constants.unreachable_error else null;
     const caps = if (is_local) local else remote.caps;
+    const is_connected = remote.paired and (remote.state == .idle or remote.state == .busy);
     try jw.beginObject();
     try jw.objectField("name");
     try jw.write(entry.name);
+    try jw.objectField("addresses");
+    try jw.write(entry.addresses);
     try jw.objectField("address");
-    try jw.write(entry.address);
+    try jw.write(if (is_connected) remote.address else null);
     try jw.objectField("paired");
     try jw.write(remote.paired);
     try jw.objectField("state");
@@ -268,20 +301,18 @@ test "local is idle, the others unpaired, and a device that is off says off" {
     var d: Devices = .{};
     defer d.deinit(gpa);
     const list = [_]Entry{
-        .{ .name = "local", .address = "", .on = true },
-        .{ .name = "phone", .address = "192.168.1.5", .on = true },
-        .{ .name = "nas", .address = "nas:5000", .on = false },
-        .{ .name = "local", .address = "", .on = false },
+        .{ .name = "local", .addresses = &.{}, .on = true },
+        .{ .name = "phone", .addresses = &.{"192.168.1.5"}, .on = true },
+        .{ .name = "nas", .addresses = &.{ "nas:5000", "100.64.0.9" }, .on = false },
     };
     _ = try d.set(gpa, .{ .list = &list });
     const text = try d.render(gpa, &.{}, false);
     defer gpa.free(text);
     const tail = ",\"job\":null,\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}";
     const expected = "{\"version\":1,\"devices\":[" ++
-        "{\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"idle\"" ++ tail ++ "," ++
-        "{\"name\":\"phone\",\"address\":\"192.168.1.5\",\"paired\":false,\"state\":\"unpaired\"" ++ tail ++ "," ++
-        "{\"name\":\"nas\",\"address\":\"nas:5000\",\"paired\":false,\"state\":\"off\"" ++ tail ++ "," ++
-        "{\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"off\"" ++ tail ++ "]}\n";
+        "{\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"idle\"" ++ tail ++ "," ++
+        "{\"name\":\"phone\",\"addresses\":[\"192.168.1.5\"],\"address\":null,\"paired\":false,\"state\":\"unpaired\"" ++ tail ++ "," ++
+        "{\"name\":\"nas\",\"addresses\":[\"nas:5000\",\"100.64.0.9\"],\"address\":null,\"paired\":false,\"state\":\"off\"" ++ tail ++ "]}\n";
     try std.testing.expectEqualStrings(expected, text);
 }
 
@@ -290,16 +321,16 @@ test "set stores a copy, replaces the old list and reports whether it changed" {
     var d: Devices = .{};
     defer d.deinit(gpa);
     var name = "phone".*;
-    const first = [_]Entry{.{ .name = &name, .address = "a", .on = true }};
+    const first = [_]Entry{.{ .name = &name, .addresses = &.{"a"}, .on = true }};
     try std.testing.expect(try d.set(gpa, .{ .list = &first, .grace_s = 30, .on_unreachable = .stop }));
     name[0] = 'X';
     try std.testing.expectEqualStrings("phone", d.config.list[0].name);
     try std.testing.expectEqual(@as(u32, 30), d.config.grace_s);
     try std.testing.expectEqual(OnUnreachable.stop, d.config.on_unreachable);
     try std.testing.expect(!try d.set(gpa, d.config));
-    const same = [_]Entry{.{ .name = "phone", .address = "a", .on = true }};
+    const same = [_]Entry{.{ .name = "phone", .addresses = &.{"a"}, .on = true }};
     try std.testing.expect(!try d.set(gpa, .{ .list = &same, .grace_s = 30, .on_unreachable = .stop }));
-    const off = [_]Entry{.{ .name = "phone", .address = "a", .on = false }};
+    const off = [_]Entry{.{ .name = "phone", .addresses = &.{"a"}, .on = false }};
     try std.testing.expect(try d.set(gpa, .{ .list = &off, .grace_s = 30, .on_unreachable = .stop }));
     try std.testing.expect(try d.set(gpa, .{ .list = &off, .grace_s = 31, .on_unreachable = .stop }));
 }
@@ -319,17 +350,17 @@ test "local shows its capabilities and the other devices stay empty" {
     var d: Devices = .{};
     defer d.deinit(gpa);
     const list = [_]Entry{
-        .{ .name = "local", .address = "", .on = true },
-        .{ .name = "phone", .address = "a", .on = true },
+        .{ .name = "local", .addresses = &.{}, .on = true },
+        .{ .name = "phone", .addresses = &.{"a"}, .on = true },
     };
     _ = try d.set(gpa, .{ .list = &list });
     try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, two_encoders)));
     const text = try d.render(gpa, &.{}, false);
     defer gpa.free(text);
     const expected = "{\"version\":1,\"devices\":[" ++
-        "{\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"idle\",\"job\":null," ++
+        "{\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"idle\",\"job\":null," ++
         "\"ffmpeg\":\"7.1.1\",\"encoders\":[\"libx264\",\"aac\"],\"features\":[\"setts\"],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}," ++
-        "{\"name\":\"phone\",\"address\":\"a\",\"paired\":false,\"state\":\"unpaired\",\"job\":null," ++
+        "{\"name\":\"phone\",\"addresses\":[\"a\"],\"address\":null,\"paired\":false,\"state\":\"unpaired\",\"job\":null," ++
         "\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}]}\n";
     try std.testing.expectEqualStrings(expected, text);
 }
@@ -351,8 +382,8 @@ test "a device shows the job it has, and local is busy with one of a host too" {
     var d: Devices = .{};
     defer d.deinit(gpa);
     const list = [_]Entry{
-        .{ .name = "local", .address = "", .on = true },
-        .{ .name = "phone", .address = "a", .on = true },
+        .{ .name = "local", .addresses = &.{}, .on = true },
+        .{ .name = "phone", .addresses = &.{"a"}, .on = true },
     };
     _ = try d.set(gpa, .{ .list = &list });
     var q = try Queue.parse(gpa,
@@ -363,36 +394,42 @@ test "a device shows the job it has, and local is busy with one of a host too" {
     defer q.deinit(gpa);
     const guest = try d.render(gpa, &.{}, true);
     defer gpa.free(guest);
-    try std.testing.expect(std.mem.indexOf(u8, guest, "\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"busy\",\"job\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guest, "\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"busy\",\"job\":null") != null);
     const text = try d.render(gpa, &q, false);
     defer gpa.free(text);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\"name\":\"local\",\"address\":\"\",\"paired\":false,\"state\":\"busy\",\"job\":\"j1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"busy\",\"job\":\"j1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"state\":\"unpaired\",\"job\":\"j2\"") != null);
 }
 
-test "what a connection learned shows, and survives turning the device off and moving it" {
+test "what a connection learned shows, and survives turning the device off, moving it and new addresses" {
     const gpa = std.testing.allocator;
     var d: Devices = .{};
     defer d.deinit(gpa);
-    const phone: Entry = .{ .name = "phone", .address = "a", .on = true };
-    const nas: Entry = .{ .name = "nas", .address = "b", .on = true };
+    const phone: Entry = .{ .name = "phone", .addresses = &.{"a"}, .on = true };
+    const nas: Entry = .{ .name = "nas", .addresses = &.{"b"}, .on = true };
     _ = try d.set(gpa, .{ .list = &.{ phone, nas } });
     d.remotes[0].paired = true;
-    try std.testing.expect(d.apply(gpa, "phone", "a", .{ .state = .busy, .caps = try localCaps(gpa, two_encoders), .rtt_ms = 3, .last_seen = 100 }));
+    try std.testing.expect(d.apply(gpa, "phone", .{ .state = .busy, .caps = try localCaps(gpa, two_encoders), .address = try gpa.dupe(u8, "a"), .rtt_ms = 3, .last_seen = 100 }));
+    const connected = try d.render(gpa, &.{}, false);
+    defer gpa.free(connected);
+    try std.testing.expect(std.mem.find(u8, connected, "\"addresses\":[\"a\"],\"address\":\"a\",\"paired\":true,\"state\":\"busy\"") != null);
     // Offline keeps what is known.
-    try std.testing.expect(d.apply(gpa, "phone", "a", .{ .state = .offline }));
+    try std.testing.expect(d.apply(gpa, "phone", .{ .state = .offline }));
     const text = try d.render(gpa, &.{}, false);
     defer gpa.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "\"address\":\"a\",\"paired\":true,\"state\":\"offline\",\"job\":null,\"ffmpeg\":\"7.1.1\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"addresses\":[\"a\"],\"address\":null,\"paired\":true,\"state\":\"offline\",\"job\":null,\"ffmpeg\":\"7.1.1\"") != null);
     try std.testing.expect(std.mem.find(u8, text, "\"rtt_ms\":null,\"last_seen\":100,\"warning\":null}") != null);
 
-    const phone_off: Entry = .{ .name = "phone", .address = "a", .on = false };
+    const phone_off: Entry = .{ .name = "phone", .addresses = &.{"a"}, .on = false };
     _ = try d.set(gpa, .{ .list = &.{ nas, phone_off } });
     try std.testing.expect(!d.remotes[0].paired);
     try std.testing.expect(d.remotes[1].paired);
     try std.testing.expectEqualStrings("7.1.1", d.remotes[1].caps.ffmpeg.?);
-    // Another address is another device.
-    _ = try d.set(gpa, .{ .list = &.{.{ .name = "phone", .address = "c", .on = true }} });
-    try std.testing.expectEqual(null, d.remotes[0].caps.ffmpeg);
-    try std.testing.expect(!d.apply(gpa, "phone", "a", .{ .state = .idle, .caps = try localCaps(gpa, two_encoders) }));
+    const moved: Entry = .{ .name = "phone", .addresses = &.{ "c", "a" }, .on = true };
+    // The same name again doesn't count.
+    try std.testing.expect(try d.set(gpa, .{ .list = &.{ moved, phone_off } }));
+    try std.testing.expect(!try d.set(gpa, .{ .list = &.{moved} }));
+    try std.testing.expectEqual(1, d.config.list.len);
+    try std.testing.expectEqualStrings("7.1.1", d.remotes[0].caps.ffmpeg.?);
+    try std.testing.expect(!d.apply(gpa, "nas", .{ .state = .idle, .caps = try localCaps(gpa, two_encoders), .address = try gpa.dupe(u8, "b") }));
 }

@@ -484,7 +484,8 @@ pub fn jobFileText(h: *Harness, id: []const u8, name: []const u8) ![]u8 {
     return h.gpa.dupe(u8, stringField(parsed.value, name) orelse "");
 }
 
-fn dumpLog(h: *Harness) void {
+/// Prints the daemon's log, for a test that failed.
+pub fn dumpLog(h: *Harness) void {
     const text = h.readDaemonFile("daemon.log") catch return;
     defer h.gpa.free(text);
     std.debug.print("daemon.log: {s}\n", .{text});
@@ -583,8 +584,15 @@ pub fn listDevice(h: *Harness, name: []const u8, device_port: u16) !void {
 
 /// Like `listDevice`, with a `grace` and, `with_local`, this machine as the second device.
 pub fn listDevices(h: *Harness, name: []const u8, device_port: u16, grace_s: u32, with_local: bool) !void {
-    const local = if (with_local) ",{\"name\":\"local\",\"address\":\"\",\"on\":true}" else "";
-    const fields = try std.fmt.allocPrint(h.gpa, "\"grace\":{d},\"unreachable\":\"next\",\"list\":[{{\"name\":\"{s}\",\"address\":\"127.0.0.1:{d}\",\"on\":true}}{s}]", .{ grace_s, name, device_port, local });
+    const local = if (with_local) ",{\"name\":\"local\",\"addresses\":[],\"on\":true}" else "";
+    const fields = try std.fmt.allocPrint(h.gpa, "\"grace\":{d},\"unreachable\":\"next\",\"list\":[{{\"name\":\"{s}\",\"addresses\":[\"127.0.0.1:{d}\"],\"on\":true}}{s}]", .{ grace_s, name, device_port, local });
+    defer h.gpa.free(fields);
+    try h.send("devices", fields);
+}
+
+/// Sends a device list of the one device `name`, which listens on both `ports` of this machine.
+pub fn listTwoPorts(h: *Harness, name: []const u8, ports: [2]u16) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"grace\":60,\"unreachable\":\"next\",\"list\":[{{\"name\":\"{s}\",\"addresses\":[\"127.0.0.1:{d}\",\"127.0.0.1:{d}\"],\"on\":true}}]", .{ name, ports[0], ports[1] });
     defer h.gpa.free(fields);
     try h.send("devices", fields);
 }
