@@ -250,6 +250,12 @@ pub const pair_connect_timeout_s: i64 = 10;
 /// Either side gives up on a pairing exchange after this long.
 pub const pair_timeout_s: i64 = 10;
 
+/// The listener has at most this many connections that haven't paired or opened their session yet.
+pub const pending_max = 32;
+
+/// So many of them can come from one address.
+pub const pending_per_address_max = 8;
+
 /// A listener that could not open its port tries again after this long.
 pub const listen_retry_ms: i64 = 5 * 1000;
 

@@ -241,6 +241,7 @@ A device reports these to its host on connect and when they change.
 - Before encryption: the dialer sends `tachytome` + protocol version `u16` LE. The listener answers with its own version. Different major, both close.
 - Then the handshake, then frames: `u32` LE length, then ChaCha20-Poly1305 ciphertext with a 64-bit counter nonce per direction. A frame that fails to decrypt closes the connection.
 - Plaintext: `u8` message type, then the body. Control messages are JSON, file chunks are raw bytes after a small fixed header (job id, offset).
+- A connection has 10 s to pair or to open its session. At most 32 that did neither yet are open, 8 from one address, more are closed right away and the host dials again.
 - Every format carries a version from its first commit.
 
 ### Handshake

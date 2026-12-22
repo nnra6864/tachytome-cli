@@ -1,6 +1,7 @@
 //! Accepts other daemons on the daemon's port, on all IPv4 interfaces. The accept loop and each connection
 //! run as `Io` tasks, so the main loop never waits on the network, and `stop` cancels them, which interrupts
-//! a blocked accept or read. A connection gets `constants.pair_timeout_s` to pair or to open its session.
+//! a blocked accept or read. A connection gets `constants.pair_timeout_s` to pair or to open its session,
+//! and only `constants.pending_max` of them wait for that at once.
 //! Must not move between `start` and `stop`.
 
 const std = @import("std");
@@ -10,11 +11,13 @@ const builtin = @import("builtin");
 const Channel = @import("Channel.zig");
 const constants = @import("constants.zig");
 const deadline = @import("deadline.zig");
+const Guests = @import("Guests.zig");
 const Hosts = @import("Hosts.zig");
 const keys = @import("keys.zig");
 const log = @import("log.zig");
 const pairing = @import("pairing.zig");
 const peer_id = @import("peer_id.zig");
+const Pending = @import("Pending.zig");
 const Session = @import("Session.zig");
 const tcp = @import("tcp.zig");
 const Window = @import("Window.zig");
@@ -28,6 +31,7 @@ const stream_buffer_size = 4096;
 server: Io.net.Server,
 accept_task: Io.Future(void),
 connections: Io.Group,
+pending: Pending,
 window: *Window,
 ask: *Ask,
 hosts: *Hosts,
@@ -47,6 +51,7 @@ pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, ask
         .server = try address.listen(io, .{ .reuse_address = reuse_address }),
         .accept_task = undefined,
         .connections = .init,
+        .pending = .{},
         .window = window,
         .ask = ask,
         .hosts = hosts,
@@ -72,6 +77,7 @@ pub fn stop(listener: *Listener, io: Io) void {
 }
 
 fn acceptLoop(listener: *Listener, io: Io) void {
+    var is_full = false;
     while (true) {
         const stream = listener.server.accept(io) catch |e| switch (e) {
             error.Canceled => return,
@@ -82,8 +88,17 @@ fn acceptLoop(listener: *Listener, io: Io) void {
                 continue;
             },
         };
-        listener.connections.concurrent(io, serve, .{ listener, io, stream }) catch |e| {
+        const slot = listener.pending.claim(io, stream.socket.address.ip4.bytes) orelse {
+            // Once per flood, or it would fill the log.
+            if (!is_full) log.warn("too many connections that don't get through, closing new ones", .{});
+            is_full = true;
+            stream.close(io);
+            continue;
+        };
+        is_full = false;
+        listener.connections.concurrent(io, serve, .{ listener, io, stream, slot }) catch |e| {
             log.warn("cannot take a connection: {t}", .{e});
+            listener.pending.release(io, slot);
             stream.close(io);
         };
     }
@@ -103,7 +118,9 @@ const Next = union(enum) {
     request: ?asking.Agreed,
 };
 
-fn serve(listener: *Listener, io: Io, stream: Io.net.Stream) void {
+/// `slot` is its place in `pending`, given back once `begin` is through. A request that waits for the users after
+/// that has none, `ask` takes one at a time.
+fn serve(listener: *Listener, io: Io, stream: Io.net.Stream, slot: usize) void {
     defer stream.close(io);
     tcp.setNoDelay(stream);
     var buffers: [2][stream_buffer_size]u8 = undefined;
@@ -123,7 +140,9 @@ fn serve(listener: *Listener, io: Io, stream: Io.net.Stream) void {
             listener.ask.release(io, Io.Clock.awake.now(io).toMilliseconds(), outcome);
         },
     };
-    deadline.run(io, .fromSeconds(constants.pair_timeout_s), begin, .{ listener, io, &reader.interface, &writer.interface, &next }) catch |e| {
+    const begun = deadline.run(io, .fromSeconds(constants.pair_timeout_s), begin, .{ listener, io, &reader.interface, &writer.interface, &next });
+    listener.pending.release(io, slot);
+    begun catch |e| {
         if (e != error.Canceled) log.info("a connection ended: {t}", .{e});
         return;
     };
@@ -229,4 +248,60 @@ fn isTaken(listener: *Listener, io: Io, name: []const u8) !bool {
 
 fn failure(err: anyerror) Window.Outcome {
     return .{ .error_kind = if (err == error.WrongCode) .wrong_code else .failed };
+}
+
+const TestClient = struct {
+    stream: Io.net.Stream,
+    buffers: [2][64]u8,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+
+    fn connect(client: *TestClient, io: Io, port_number: u16) !void {
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(port_number) };
+        client.stream = try address.connect(io, .{ .mode = .stream });
+        client.reader = client.stream.reader(io, &client.buffers[0]);
+        client.writer = client.stream.writer(io, &client.buffers[1]);
+    }
+
+    /// Whether the listener answers its hello instead of closing.
+    fn isAnswered(client: *TestClient) bool {
+        Channel.dialHello(&client.reader.interface, &client.writer.interface) catch return false;
+        return true;
+    }
+};
+
+test "connections that never say anything can't pile up, and a new one gets in once they are gone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var keys_dir = try keys.openDir(io, tmp.dir);
+    defer keys_dir.close(io);
+    var guests = try Guests.init(gpa, io, tmp.dir);
+    defer guests.deinit();
+    var hosts = Hosts.init(gpa, io, keys_dir, &guests);
+    defer hosts.deinit();
+    var window: Window = .{};
+    var ask: Ask = .{};
+    var listener: Listener = undefined;
+    try listener.start(io, 0, &window, &ask, &hosts, keys_dir, "device", @splat(1));
+    defer listener.stop(io);
+
+    var idle: [constants.pending_per_address_max]TestClient = undefined;
+    for (&idle) |*client| try client.connect(io, listener.port());
+    var refused: TestClient = undefined;
+    try refused.connect(io, listener.port());
+    defer refused.stream.close(io);
+    try std.testing.expect(!refused.isAnswered());
+
+    for (&idle) |*client| client.stream.close(io);
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        var client: TestClient = undefined;
+        try client.connect(io, listener.port());
+        defer client.stream.close(io);
+        if (client.isAnswered()) break;
+        if (tries == 100) return error.StillRefused;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
 }
