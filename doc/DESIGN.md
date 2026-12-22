@@ -96,6 +96,8 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | Tachytome's device list, in order, `local` included.                        |
 | `pair`                        | `address`, `code`                                       | Pairs with the device at `address`.                                         |
 | `pair_code`                   |                                                         | Opens pairing on this machine for 2 minutes, see Pairing.                   |
+| `ask`                         | `address`                                               | Asks the device at `address` to pair, see Pairing by request.               |
+| `ask_answer`                  | `id`, `yes`                                             | The user's answer to the request `id`.                                      |
 | `pair_keep`                   | `to`                                                    | Stores the key of a device whose name was taken, see pairing.json.          |
 | `pair_drop`                   |                                                         | Gives that key up, the device is told to forget it.                         |
 | `unpair`                      | `name`                                                  | Forgets the device's key on both ends if reachable.                         |
@@ -133,15 +135,15 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 | `done`        | `temp` holds the finished output, waiting for a client to finish it. |
 | `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file.   |
 
-| `error`       | Means                                                                          |
-|---------------|--------------------------------------------------------------------------------|
-| `ffmpeg`      | ffmpeg failed.                                                                 |
-| `spawn`       | ffmpeg couldn't be started.                                                    |
-| `encoder`     | No device in the list can meet its `needs`.                                    |
-| `args`        | Only other devices could, and `args` names files or URLs of this machine.      |
-| `transfer`    | The input or the output couldn't be moved, `log` says why.                     |
-| `unreachable` | The devices that could render it stayed out of reach for `grace`.              |
-| `headers`     | A restart lost its URL headers.                                                |
+| `error`       | Means                                                                     |
+|---------------|---------------------------------------------------------------------------|
+| `ffmpeg`      | ffmpeg failed.                                                            |
+| `spawn`       | ffmpeg couldn't be started.                                               |
+| `encoder`     | No device in the list can meet its `needs`.                               |
+| `args`        | Only other devices could, and `args` names files or URLs of this machine. |
+| `transfer`    | The input or the output couldn't be moved, `log` says why.                |
+| `unreachable` | The devices that could render it stayed out of reach for `grace`.         |
+| `headers`     | A restart lost its URL headers.                                           |
 
 ### jobs/<id>.json
 
@@ -166,8 +168,8 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 
 Remote is off until the user turns it on, per machine, in `daemon/remote.json`, so a daemon without a client knows it too. A missing or broken file is off.
 While it's off:
-- Nothing listens, no device is dialed, and open connections, a pairing window and a running pairing end at once.
-- `pair` and `pair_code` fail with `off` in `last`. `unpair` only deletes the key here.
+- Nothing listens, no device is dialed, and open connections, a pairing window, a request and a running pairing end at once.
+- `pair`, `pair_code` and `ask` fail with `off` in `last`. `unpair` only deletes the key here.
 - Keys and the device list stay. Devices show as `offline` without a warning, so `unreachable: stop` doesn't pause the queue.
 - A job a device had goes back in line right away, one only devices can render waits.
 - A render for a host goes on, the host fetches it once remote is on again.
@@ -267,7 +269,7 @@ Unknown types are ignored.
 A wrong code closes the pairing window, so a code can be guessed once, not a million times. Checked against the CPace draft's Ristretto255 test vectors.
 
 A device's name is its hostname, letters, digits, `.`, `_` and `-` kept, anything else becomes `-`, at most 63 bytes, `device` if empty. `local` is refused.
-With remote on, the daemon listens on `TACHYTOME_PORT`, else `23800`, while a pairing window is open or it has a key.
+With remote on, the daemon listens on `TACHYTOME_PORT`, else `23800`.
 
 | Step           | Bytes                                                                                                                              |
 |----------------|------------------------------------------------------------------------------------------------------------------------------------|
@@ -283,18 +285,18 @@ A wrong tag closes the connection: the host reports `wrong_code`, the device clo
 
 ### Pairing by request
 
-Not built yet, see TODO. Pairing without typing a code, the code stays for when nobody is at the device.
+Pairing without typing a code, the code stays for when nobody is at the device.
 
 1. On the host the user picks a device's address, Tachytome sends `ask`.
-2. Both machines show the other's name and the same 6 digit number.
-3. Both users say if the numbers match. Two yeses pair them, one no, 2 minutes or a lost connection ends it. Nothing is stored before both said yes.
+2. Both machines show the other's name and the same 6 digit number. Tachytome asks right where the user is in mpv, not only in Devices.
+3. Both users say if the numbers match. Two yeses pair them, one no, 2 minutes or a lost connection ends it. Nothing is stored before both said yes, and a yes can be taken back until then.
 
 Both have to answer: someone in the middle shows each side a different number, so a side that didn't look would pair with them.
 
 | Step           | Bytes                                                                                                                     |
 |----------------|---------------------------------------------------------------------------------------------------------------------------|
 | host -> device | The version hello, then `u8` kind: `2` request.                                                                           |
-| device -> host | `u8`: `0` go on, `2` another pairing or request runs, or one just ended. Anything but `0`, both close.                    |
+| device -> host | `u8`: `0` go on, `2` another request runs, or this one's user just said no. Anything but `0`, both close.                    |
 | host -> device | `Ea` (a fresh X25519 public key), the host's name.                                                                        |
 | device -> host | `Eb` (its own), the device's name, `C`.                                                                                   |
 | host -> device | `Na` (32 random bytes).                                                                                                   |
@@ -306,19 +308,20 @@ Both have to answer: someone in the middle shows each side a different number, s
 - `T` is `SHA-512("tachytome request" ++ both version hellos ++ Ea ++ Eb ++ both names ++ Na ++ Nb)`.
 - The number is the first 8 bytes of `SHA-512("tachytome request number" ++ T)` as `u64` LE, modulo 1000000, shown with leading zeros.
 - `K` is `SHA-512("tachytome request key" ++ X25519(Ea, Eb) ++ T)[0..32]`. A shared secret of all zeros closes the connection.
-- Fields are `u16` LE length + bytes, in the hashes too. Each step up to `Nb` has 10 s.
+- Fields are `u16` LE length + bytes, in the hashes too, where the labels, the hellos, `T` and the shared secret go in as they are. Everything up to `Nb` has 10 s.
+- After the number an empty field from either side is a no. A side that runs out of time just closes.
 
 This is Bluetooth's numeric comparison. The device is bound to `Nb` by `C` before it sees `Na`, and the host sends `Na` before it sees `Nb`, so nobody in the middle can steer the two numbers to match: one blind guess in a million per request, and both users still have to say yes.
 
-- One request at a time, either way, and none while a code is shown. After one that didn't pair the device refuses new ones for 30 s, so nobody can keep asking.
+- One request at a time, either way. After a no the device refuses new ones for 30 s, so nobody can keep asking.
+- A request can come in while a code is shown, one that pairs closes the window.
 - A stranger who can reach the port can make a request show up, nothing more.
 - Names, ids and taken names work as with a code.
-- The daemon listens whenever remote is on, not only with a key or a window.
 
 Requests: `ask` with `address`, `ask_answer` with `id` and `yes`.
-`pairing.json` gets `request`: `{id, name, address, number, until, incoming, answered}` or null. `id` is random per request, an answer to one that's gone does nothing.
-`last` gets the errors `declined` and `expired`.
-`tachytome pair` shows the code and a request that comes in, answered with `y` or `n`, for a device without mpv.
+`pairing.json` gets `request`: `{id, name, address, number, until, incoming, answered}` or null, `address` is null when `incoming`, `answered` is true after a yes here. `id` is random per request, an answer to one that's gone does nothing.
+A request that ended before it had a number is only in the device's log, not in its `last`.
+`tachytome pair` shows the code and a request that comes in, answered with `y` or `n`, for a device without mpv. On Windows it can't read the keyboard, there only Tachytome answers.
 
 ### Ids
 
@@ -341,16 +344,19 @@ The name is only this machine's name for the peer, `rename` changes it here and 
 ### pairing.json
 
 `daemon/pairing.json`, rewritten on change, both for the device and the host side:
-`version`, `code` and `until` (unix seconds) while a window is open, else null, `taken`: `{name, address}` of a device that waits for a name, or null, and `last`: the latest attempt either side, `{at, name, address, ok, error}` or null.
+`version`, `code` and `until` (unix seconds) while a window is open, else null, `request`, see Pairing by request, `taken`: `{name, address}` of a device that waits for a name, or null, and `last`: the latest attempt either side, `{at, name, address, ok, error}` or null.
 
 | `error`       | Means                                     |
 |---------------|-------------------------------------------|
 | `unreachable` | Couldn't connect, or no answer in 10 s.   |
 | `version`     | The other side has another major version. |
 | `not_open`    | No pairing window open on the device.     |
-| `busy`        | The device is pairing with another host.  |
+| `busy`        | The device is pairing with another host, or just said no to a request. |
 | `wrong_code`  | The code or the tag didn't match.         |
 | `name_taken`  | Paired, but another device has that name. |
+| `declined`    | A user said no to the request.            |
+| `expired`     | Not both answered the request in time.    |
+| `lost`        | The other side went away during one.      |
 | `off`         | Remote is off on this machine.            |
 | `failed`      | Anything else, the reason is in the log.  |
 

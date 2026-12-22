@@ -104,3 +104,4 @@ Zig is pre-1.0 and its std changes between releases, so training data is often s
 - **std has no TCP_NODELAY:** `std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, ...)` works on POSIX and is a compile error on Windows.
 - **`std.json` needs a default for every field that may be left out:** `Stringify` with `emit_null_optional_fields = false` skips nulls, and parsing that back fails with `MissingField` for a `?T` field without `= null`.
 - **Fixed ports in tests can still run side by side on Linux:** `unshare -rn sh -c 'ip link set lo up && zig build itest -Dtest-filter=...'` gives each run its own loopback.
+- **`std.atomic.Value(E)` needs an enum with a tag type:** a plain `enum { a, b }` is "extern structs cannot contain fields of type"; write `enum(u8)`.

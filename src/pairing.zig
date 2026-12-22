@@ -20,9 +20,12 @@ pub const name_max_length = constants.name_max_bytes;
 
 const sid_length = constants.pair_sid_length;
 const secrets_length = psk_length + constants.peer_id_length;
-const sealed_secrets_length = secrets_length + ChaChaPoly.tag_length;
-const sealed_ack_length = constants.peer_id_length + ChaChaPoly.tag_length;
-const field_length = u16;
+/// Length of the PSK and the host's id, sealed.
+pub const sealed_secrets_length = secrets_length + ChaChaPoly.tag_length;
+/// Length of the device's id, sealed.
+pub const sealed_ack_length = constants.peer_id_length + ChaChaPoly.tag_length;
+/// Every field starts with its length as this, little endian.
+pub const field_length = u16;
 
 /// The device's answer to the host's kind byte.
 pub const Status = enum(u8) { go_on = 0, not_open = 1, busy = 2, _ };
@@ -72,13 +75,18 @@ pub const Accepted = struct {
     paired: Paired,
     writer: *std.Io.Writer,
     cipher: Noise.CipherState,
-    sid: [sid_length]u8,
+    /// What the seals are bound to, the first `ad_length` bytes.
+    ad: [ad_max_length]u8,
+    ad_length: u8,
+
+    /// Longest `ad`, the transcript of a pairing by request.
+    pub const ad_max_length = Sha512.digest_length;
 
     /// Sends `own_id` sealed, the ack the host waits for before it stores the key. Call it only once the key is
     /// stored.
     pub fn confirm(accepted: *Accepted, own_id: peer_id.Id) Error!void {
         var sealed: [sealed_ack_length]u8 = undefined;
-        _ = try accepted.cipher.encrypt(&accepted.sid, &own_id, &sealed);
+        _ = try accepted.cipher.encrypt(accepted.ad[0..accepted.ad_length], &own_id, &sealed);
         accepted.cipher.deinit();
         try writeField(accepted.writer, &sealed);
         try accepted.writer.flush();
@@ -139,15 +147,40 @@ pub fn accept(
     var cipher: Noise.CipherState = .{ .k = sealKey(&session.isk) };
     defer cipher.deinit();
     const sealed = try readFixed(reader, sealed_secrets_length);
+    try openSecrets(&cipher, &sid, &sealed, &paired);
+    var accepted: Accepted = .{ .paired = paired, .writer = writer, .cipher = cipher, .ad = undefined, .ad_length = sid_length };
+    @memcpy(accepted.ad[0..sid_length], &sid);
+    return accepted;
+}
+
+/// Seals `paired.psk` and `own_id` for the device, `cipher` must be fresh.
+pub fn sealSecrets(cipher: *Noise.CipherState, ad: []const u8, paired: *const Paired, own_id: peer_id.Id) Error![sealed_secrets_length]u8 {
+    var secrets = paired.psk ++ own_id;
+    defer secureZero(u8, &secrets);
+    var sealed: [sealed_secrets_length]u8 = undefined;
+    _ = try cipher.encrypt(ad, &secrets, &sealed);
+    return sealed;
+}
+
+/// Opens what `sealSecrets` made into `paired.psk` and `paired.id`.
+pub fn openSecrets(cipher: *Noise.CipherState, ad: []const u8, sealed: *const [sealed_secrets_length]u8, paired: *Paired) Error!void {
     var secrets: [secrets_length]u8 = undefined;
     defer secureZero(u8, &secrets);
-    _ = cipher.decrypt(&sid, &sealed, &secrets) catch |err| return switch (err) {
+    _ = cipher.decrypt(ad, sealed, &secrets) catch |err| return sealError(err);
+    paired.psk = secrets[0..psk_length].*;
+    paired.id = secrets[psk_length..].*;
+}
+
+/// Opens the device's ack, `cipher` must have sealed the secrets.
+pub fn openAck(cipher: *Noise.CipherState, ad: []const u8, ack: *const [sealed_ack_length]u8, id: *peer_id.Id) Error!void {
+    _ = cipher.decrypt(ad, ack, id) catch |err| return sealError(err);
+}
+
+fn sealError(err: Noise.Error) Error {
+    return switch (err) {
         error.AuthenticationFailed => error.BadSeal,
         else => err,
     };
-    paired.psk = secrets[0..psk_length].*;
-    paired.id = secrets[psk_length..].*;
-    return .{ .paired = paired, .writer = writer, .cipher = cipher, .sid = sid };
 }
 
 /// Whether `text` is a name a side may send: 1 to 63 letters, digits, `.`, `_` or `-`, not `local`.
@@ -173,12 +206,7 @@ fn dialFlipping(
     try Channel.dialHello(reader, writer);
     try writer.writeByte(constants.pair_kind);
     try writer.flush();
-    switch (@as(Status, @fromBackingInt(@intCast(try reader.takeByte())))) {
-        .go_on => {},
-        .not_open => return error.NotOpen,
-        .busy => return error.Busy,
-        _ => return error.BadStatus,
-    }
+    try readStatus(reader);
 
     var sid: [sid_length]u8 = undefined;
     io.random(&sid);
@@ -201,24 +229,29 @@ fn dialFlipping(
     io.random(&paired.psk);
     var cipher: Noise.CipherState = .{ .k = sealKey(&session.isk) };
     defer cipher.deinit();
-    var secrets = paired.psk ++ own_id;
-    defer secureZero(u8, &secrets);
-    var sealed: [sealed_secrets_length]u8 = undefined;
-    _ = try cipher.encrypt(&sid, &secrets, &sealed);
+    var sealed = try sealSecrets(&cipher, &sid, &paired, own_id);
     if (flip) |i| sealed[i] ^= 1;
     try writeField(writer, &session.tag);
     try writeField(writer, &sealed);
     try writer.flush();
 
     const ack = try readFixed(reader, sealed_ack_length);
-    _ = cipher.decrypt(&sid, &ack, &paired.id) catch |err| return switch (err) {
-        error.AuthenticationFailed => error.BadSeal,
-        else => err,
-    };
+    try openAck(&cipher, &sid, &ack, &paired.id);
     return paired;
 }
 
-fn refuse(writer: *std.Io.Writer, status: Status, err: Error) Error {
+/// Reads the device's answer to the kind byte, an error unless it says go on.
+pub fn readStatus(reader: *std.Io.Reader) Error!void {
+    return switch (@as(Status, @fromBackingInt(@intCast(try reader.takeByte())))) {
+        .go_on => {},
+        .not_open => error.NotOpen,
+        .busy => error.Busy,
+        _ => error.BadStatus,
+    };
+}
+
+/// Sends `status` instead of going on, returns `err`.
+pub fn refuse(writer: *std.Io.Writer, status: Status, err: Error) Error {
     writer.writeByte(@backingInt(status)) catch |write_err| return write_err;
     writer.flush() catch |write_err| return write_err;
     return err;
@@ -235,19 +268,22 @@ fn sealKey(isk: *const [CPace.key_length]u8) [ChaChaPoly.key_length]u8 {
     return digest[0..ChaChaPoly.key_length].*;
 }
 
-fn writeField(writer: *std.Io.Writer, bytes: []const u8) Error!void {
+/// Writes a field without flushing.
+pub fn writeField(writer: *std.Io.Writer, bytes: []const u8) Error!void {
     try writer.writeInt(field_length, @intCast(bytes.len), .little);
     try writer.writeAll(bytes);
 }
 
-fn readFixed(reader: *std.Io.Reader, comptime length: usize) Error![length]u8 {
+/// Reads a field of exactly `length` bytes.
+pub fn readFixed(reader: *std.Io.Reader, comptime length: usize) Error![length]u8 {
     if (try reader.takeInt(field_length, .little) != length) return error.BadLength;
     var bytes: [length]u8 = undefined;
     try reader.readSliceAll(&bytes);
     return bytes;
 }
 
-fn readName(reader: *std.Io.Reader, buffer: *[name_max_length]u8) Error!u8 {
+/// Reads a name into `buffer` and returns its length, refused unless it is a `validName`.
+pub fn readName(reader: *std.Io.Reader, buffer: *[name_max_length]u8) Error!u8 {
     const length = try reader.takeInt(field_length, .little);
     if (length == 0 or length > name_max_length) return error.BadName;
     try reader.readSliceAll(buffer[0..length]);

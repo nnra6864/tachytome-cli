@@ -276,16 +276,6 @@ fn hasKey(hosts: *Hosts, peer: *const keys.Found) bool {
     return std.mem.eql(u8, &psk, &peer.psk);
 }
 
-/// True while a host is being told to forget the key, the port must stay open for that.
-pub fn anyLeaving(hosts: *Hosts) bool {
-    hosts.mutex.lockUncancelable(hosts.io);
-    defer hosts.mutex.unlock(hosts.io);
-    for (hosts.list.items) |host| {
-        if (host.leaving.load(.acquire)) return true;
-    }
-    return false;
-}
-
 /// True once after a host unpaired and its key was deleted here.
 pub fn takeKeysChanged(hosts: *Hosts) bool {
     return hosts.keys_changed.swap(false, .acquire);

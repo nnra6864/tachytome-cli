@@ -1,9 +1,10 @@
 //! Pairing in the running daemon (see "Pairing" in doc/DESIGN.md): the window `pair_code` opens, the
-//! listener that runs while a window is open or a key exists, the host side that `pair` starts, `unpair`,
+//! listener that runs while remote is on, the host side that `pair` and `ask` start, the request both users answer, `unpair`,
 //! and `pairing.json`. The listener also takes the sessions of paired hosts. Requests call `openWindow`, `pair` and `unpair`, the main loop calls `poll`.
 //! Must not move once a window or a pairing was started.
 
 const std = @import("std");
+const Ask = @import("Ask.zig");
 const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
 const Guests = @import("Guests.zig");
@@ -70,6 +71,7 @@ remote: bool = false,
 keys_changed: bool = false,
 hosts: Hosts,
 window: Window = .{},
+request: Ask = .{},
 listener: ?Listener = null,
 listen_retry_ms: ?i64 = null,
 listen_warned: bool = false,
@@ -117,7 +119,7 @@ pub fn portFrom(value: ?[]const u8) u16 {
     };
 }
 
-/// Turning it off closes the port with every connection on it, the window and a running pairing. Keys stay.
+/// Turning it off closes the port with every connection on it, the window, a request and a running pairing. Keys stay.
 pub fn setRemote(p: *Pairing, on: bool) void {
     p.remote = on;
     if (on) return;
@@ -129,9 +131,13 @@ pub fn setRemote(p: *Pairing, on: bool) void {
         var buffer: [constants.address_max_bytes]u8 = undefined;
         const device_address = buffer[0..p.pairer.address().len];
         @memcpy(device_address, p.pairer.address());
+        const asked = p.pairer.ask != null;
         p.pairer.deinit(p.io);
         p.pairer = .{};
+        if (asked) p.releaseRequest();
         p.record(.{ .error_kind = .off }, device_address);
+    } else if (p.request.snapshot(p.io) != null) {
+        p.record(.{ .error_kind = .off }, null);
     }
     p.closePort();
 }
@@ -161,7 +167,31 @@ pub fn openWindow(p: *Pairing) void {
 /// `pair`: starts pairing with the device at `device_address`. Refused while another pairing runs.
 pub fn pair(p: *Pairing, device_address: []const u8, code: []const u8) void {
     if (!p.remote) return p.record(.{ .error_kind = .off }, if (device_address.len > constants.address_max_bytes) "" else device_address);
-    p.pairer.start(p.io, p.keys_dir, p.ownName(), p.own_id, device_address, code) catch |e| {
+    _ = p.startPairer(device_address, .{ .code = code });
+}
+
+/// `ask`: asks the device at `device_address` to pair, both users answer. Refused while another request or pairing runs.
+pub fn askDevice(p: *Pairing, device_address: []const u8) void {
+    if (!p.remote) return p.record(.{ .error_kind = .off }, if (device_address.len > constants.address_max_bytes) "" else device_address);
+    if (!p.request.claim(p.io, false, Io.Clock.awake.now(p.io).toMilliseconds())) {
+        log.info("not asking {s}, another request runs", .{device_address});
+        return p.record(.{ .error_kind = .busy }, if (device_address.len > constants.address_max_bytes) "" else device_address);
+    }
+    if (!p.startPairer(device_address, .{ .ask = &p.request })) p.releaseRequest();
+}
+
+/// `ask_answer`: the user's yes or no to the request `id`.
+pub fn answerAsk(p: *Pairing, id: []const u8, yes: bool) void {
+    if (!p.request.give(p.io, id, yes)) log.info("ask_answer: that request is gone", .{});
+}
+
+fn releaseRequest(p: *Pairing) void {
+    p.request.release(p.io, Io.Clock.awake.now(p.io).toMilliseconds(), null);
+}
+
+/// False when it couldn't start, `last` says why.
+fn startPairer(p: *Pairing, device_address: []const u8, how: Pairer.How) bool {
+    p.pairer.start(p.io, p.keys_dir, p.ownName(), p.own_id, device_address, how) catch |e| {
         log.info("not pairing with {s}: {t}", .{ device_address, e });
         const kind: pairing_file.Error = switch (e) {
             error.Busy => .busy,
@@ -170,9 +200,10 @@ pub fn pair(p: *Pairing, device_address: []const u8, code: []const u8) void {
             error.ConcurrencyUnavailable => .failed,
         };
         p.record(.{ .error_kind = kind }, if (e == error.BadAddress) "" else device_address);
-        return;
+        return false;
     };
     log.info("pairing with {s}", .{device_address});
+    return true;
 }
 
 /// `pair_keep`: stores the key whose name was taken as `to`. Its own name replaces the key that is there, any
@@ -261,25 +292,21 @@ pub fn publish(p: *Pairing, busy: bool, caps: Capabilities) void {
     p.hosts.publish(busy, caps) catch |e| log.warn("cannot tell the hosts this device's status: {t}", .{e});
 }
 
-/// Call every tick: closes a window whose time is up, takes finished pairings of both sides, opens or
-/// closes the port, and rewrites `pairing.json` in `dir` when something changed. Returns true when keys
+/// Call every tick: closes a window whose time is up, takes finished pairings of both sides, opens the port, and rewrites `pairing.json` in `dir` when something changed. Returns true when keys
 /// were stored or deleted since the last call.
 pub fn poll(p: *Pairing, dir: Io.Dir, now_ms: i64) bool {
     if (p.window.expire(p.io, now_ms)) {
         p.dirty = true;
         log.info("pairing closed, time is up", .{});
     }
-    if (p.window.takeOutcome(p.io)) |outcome| {
-        if (outcome.error_kind) |kind| {
-            log.info("a host failed to pair: {t}", .{kind});
-        } else {
-            log.info("paired with host {s}", .{outcome.name()});
-            p.has_keys = true;
-            p.keys_changed = true;
-        }
-        p.record(outcome, null);
+    if (p.window.takeOutcome(p.io)) |outcome| p.takeHost(outcome);
+    if (p.request.takeOutcome(p.io)) |outcome| {
+        // It paired, so nobody needs the code any more.
+        if (outcome.error_kind == null) p.window.close(p.io);
+        p.takeHost(outcome);
     }
     if (p.pairer.poll(p.io)) |result| {
+        if (p.pairer.ask != null) p.releaseRequest();
         const device_address = p.pairer.address();
         if (p.pairer.takeKept()) |found| {
             var paired = found;
@@ -298,14 +325,27 @@ pub fn poll(p: *Pairing, dir: Io.Dir, now_ms: i64) bool {
     }
     if (p.hosts.takeKeysChanged()) p.refreshKeys();
     p.updateListener(now_ms);
+    if (p.request.takeDirty(p.io)) p.dirty = true;
     if (p.dirty) p.save(dir);
     defer p.keys_changed = false;
     return p.keys_changed;
 }
 
-/// True while a window is open or a pairing runs, which keeps an idle-exit daemon running.
+/// A host paired with this device, or failed to.
+fn takeHost(p: *Pairing, outcome: Window.Outcome) void {
+    if (outcome.error_kind) |kind| {
+        log.info("a host failed to pair: {t}", .{kind});
+    } else {
+        log.info("paired with host {s}", .{outcome.name()});
+        p.has_keys = true;
+        p.keys_changed = true;
+    }
+    p.record(outcome, null);
+}
+
+/// True while a window is open, or a request or a pairing runs, which keeps an idle-exit daemon running.
 pub fn isBusy(p: *Pairing) bool {
-    return p.window.isActive(p.io) or p.pairer.isRunning();
+    return p.request.isActive(p.io) or p.window.isActive(p.io) or p.pairer.isRunning();
 }
 
 /// The name this machine pairs under.
@@ -314,12 +354,7 @@ pub fn ownName(p: *const Pairing) []const u8 {
 }
 
 fn updateListener(p: *Pairing, now_ms: i64) void {
-    const wanted = p.remote and (p.has_keys or p.window.isActive(p.io) or p.hosts.anyLeaving());
-    if (p.listener != null) {
-        if (!wanted) p.closePort();
-        return;
-    }
-    if (!wanted) return;
+    if (!p.remote or p.listener != null) return;
     if (p.listen_retry_ms) |at| if (now_ms < at) return;
     p.listen() catch |e| {
         if (!p.listen_warned) log.warn("cannot listen on port {d}: {t}, trying again", .{ p.port, e });
@@ -330,7 +365,7 @@ fn updateListener(p: *Pairing, now_ms: i64) void {
 
 fn listen(p: *Pairing) !void {
     p.listener = @as(Listener, undefined);
-    p.listener.?.start(p.io, p.port, &p.window, &p.hosts, p.keys_dir, p.ownName(), p.own_id) catch |e| {
+    p.listener.?.start(p.io, p.port, &p.window, &p.request, &p.hosts, p.keys_dir, p.ownName(), p.own_id) catch |e| {
         p.listener = null;
         return e;
     };
@@ -354,6 +389,16 @@ fn save(p: *Pairing, dir: Io.Dir) void {
     var code: [Window.code_length]u8 = undefined;
     defer secureZero(u8, &code);
     const window = p.window.snapshot(p.io, &code);
+    const view = p.request.snapshot(p.io);
+    const request: ?pairing_file.Request = if (view) |*v| .{
+        .id = &v.id,
+        .name = v.name(),
+        .address = if (v.incoming) null else p.pairer.address(),
+        .number = &v.number,
+        .until = v.until,
+        .incoming = v.incoming,
+        .answered = v.answered,
+    } else null;
     const last: ?pairing_file.Last = if (p.last) |*l| .{
         .at = l.at,
         .name = l.outcome.name(),
@@ -362,7 +407,7 @@ fn save(p: *Pairing, dir: Io.Dir) void {
         .error_kind = l.outcome.error_kind,
     } else null;
     const taken: ?pairing_file.Taken = if (p.kept) |*kept| .{ .name = kept.name(), .address = kept.address() } else null;
-    pairing_file.write(p.io, dir, window, taken, last) catch |e| log.warn("could not write {s}: {t}", .{ constants.pairing_name, e });
+    pairing_file.write(p.io, dir, window, request, taken, last) catch |e| log.warn("could not write {s}: {t}", .{ constants.pairing_name, e });
 }
 
 const TestSide = struct {
@@ -477,7 +522,7 @@ test "two daemons pair through the listener and both keep the key" {
     try host.init("host", 0);
     defer host.deinit();
     device.poll();
-    try std.testing.expectEqual(null, device.pairing.listener);
+    try std.testing.expect(device.pairing.listener != null);
 
     device.pairing.openWindow();
     try std.testing.expect(device.pairing.isBusy());
@@ -630,7 +675,6 @@ test "a wrong code closes the device's window and the host hears wrong_code" {
 
     try std.testing.expectEqual(.wrong_code, host.pairing.last.?.outcome.error_kind.?);
     try std.testing.expectEqual(.failed, device.pairing.last.?.outcome.error_kind.?);
-    try std.testing.expectEqual(null, device.pairing.listener);
     var buf: [pairing_file.buffer_size]u8 = undefined;
     try std.testing.expect(contains(try host.file(&buf), "\"error\":\"wrong_code\""));
     try std.testing.expect(contains(try device.file(&buf), "\"code\":null"));
@@ -666,20 +710,169 @@ test "a second pair while one runs is refused as busy" {
     try std.testing.expect(host.pairing.isBusy());
 }
 
-test "unpair forgets the key and the port closes with the last one" {
+test "unpair forgets the key" {
     const io = std.testing.io;
     var side: TestSide = undefined;
     try side.init("host", 0);
     defer side.deinit();
     try keys.save(io, side.pairing.keys_dir, "phone", @splat(7));
     side.pairing.has_keys = true;
-    side.poll();
-    try std.testing.expect(side.pairing.listener != null);
     side.pairing.unpair("phone");
     try std.testing.expectEqual(null, try keys.load(io, side.pairing.keys_dir, "phone"));
     try std.testing.expect(!side.pairing.has_keys);
-    side.poll();
-    try std.testing.expectEqual(null, side.pairing.listener);
+}
+
+/// Asks `device` from `host` and polls until both show the request.
+fn askSides(device: *TestSide, host: *TestSide) !void {
+    device.pairing.last = null;
+    host.pairing.last = null;
+    device.poll();
+    var address_buf: [32]u8 = undefined;
+    host.pairing.askDevice(try device.address(&address_buf));
+    for (0..2000) |_| {
+        device.poll();
+        host.poll();
+        if (shownBy(device) != null and shownBy(host) != null) {
+            // One of them may have come after its poll, this writes it to the file.
+            device.poll();
+            host.poll();
+            return;
+        }
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.TestTimeout;
+}
+
+fn shownBy(side: *TestSide) ?Ask.View {
+    return side.pairing.request.snapshot(std.testing.io);
+}
+
+fn answerBy(side: *TestSide, yes: bool) void {
+    side.pairing.answerAsk(&shownBy(side).?.id, yes);
+}
+
+const AskEnd = struct { host: ?pairing_file.Error, device: ?pairing_file.Error };
+
+/// Polls until neither side has a request, returns how it ended for each.
+fn pollUntilAnswered(device: *TestSide, host: *TestSide) !AskEnd {
+    for (0..2000) |_| {
+        device.poll();
+        host.poll();
+        if (device.pairing.last != null and host.pairing.last != null and !device.pairing.isBusy() and !host.pairing.isBusy()) break;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestTimeout;
+    device.poll();
+    host.poll();
+    return .{ .host = host.pairing.last.?.outcome.error_kind, .device = device.pairing.last.?.outcome.error_kind };
+}
+
+test "a request shows the same number on both sides and pairs once both said yes, whoever is first" {
+    for ([_]bool{ true, false }) |host_first| {
+        var device: TestSide = undefined;
+        try device.init("device", 0);
+        defer device.deinit();
+        var host: TestSide = undefined;
+        try host.init("host", 0);
+        defer host.deinit();
+        device.pairing.openWindow();
+        try askSides(&device, &host);
+        const at_host = shownBy(&host).?;
+        const at_device = shownBy(&device).?;
+        try std.testing.expectEqualStrings(&at_host.number, &at_device.number);
+        try std.testing.expectEqualStrings("device", at_host.name());
+        try std.testing.expectEqualStrings("host", at_device.name());
+        try std.testing.expect(at_device.incoming and !at_host.incoming);
+        var buf: [pairing_file.buffer_size]u8 = undefined;
+        try std.testing.expect(contains(try host.file(&buf), "\"name\":\"device\",\"address\":\"127.0.0.1:"));
+        try std.testing.expect(contains(try device.file(&buf), "\"incoming\":true,\"answered\":false"));
+
+        answerBy(if (host_first) &host else &device, true);
+        for (0..20) |_| {
+            device.poll();
+            host.poll();
+            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expectEqual(0, try countKeys(&host));
+        try std.testing.expectEqual(0, try countKeys(&device));
+        try std.testing.expect(contains(try (if (host_first) &host else &device).file(&buf), "\"answered\":true"));
+
+        answerBy(if (host_first) &device else &host, true);
+        const end = try pollUntilAnswered(&device, &host);
+        try std.testing.expectEqual(null, end.host);
+        try std.testing.expectEqual(null, end.device);
+        try expectSharedKey(&host, "device", &device, "host");
+        try std.testing.expect(contains(try device.file(&buf), "\"code\":null,\"until\":null,\"request\":null"));
+    }
+}
+
+test "a no on either side, also after a yes, ends the request on both and stores nothing" {
+    const Case = struct { device: ?bool, host: ?bool, host_takes_back: bool = false };
+    for ([_]Case{
+        .{ .device = false, .host = null },
+        .{ .device = null, .host = false },
+        .{ .device = false, .host = true },
+        .{ .device = true, .host = false },
+        .{ .device = null, .host = true, .host_takes_back = true },
+    }) |case| {
+        var device: TestSide = undefined;
+        try device.init("device", 0);
+        defer device.deinit();
+        var host: TestSide = undefined;
+        try host.init("host", 0);
+        defer host.deinit();
+        try askSides(&device, &host);
+        if (case.host) |yes| answerBy(&host, yes);
+        if (case.host_takes_back) {
+            try std.testing.io.sleep(.fromMilliseconds(50), .awake);
+            answerBy(&host, false);
+        }
+        if (case.device) |yes| if (shownBy(&device) != null) answerBy(&device, yes);
+        const end = try pollUntilAnswered(&device, &host);
+        try std.testing.expectEqual(.declined, end.host.?);
+        try std.testing.expectEqual(.declined, end.device.?);
+        try std.testing.expectEqual(0, try countKeys(&host));
+        try std.testing.expectEqual(0, try countKeys(&device));
+    }
+}
+
+test "after a no the device refuses the next request, a host that went away doesn't count" {
+    var device: TestSide = undefined;
+    try device.init("device", 0);
+    defer device.deinit();
+    var host: TestSide = undefined;
+    try host.init("host", 0);
+    defer host.deinit();
+    try askSides(&device, &host);
+    host.pairing.setRemote(false);
+    var end = try pollUntilAnswered(&device, &host);
+    try std.testing.expectEqual(.off, end.host.?);
+    try std.testing.expectEqual(.lost, end.device.?);
+    host.pairing.setRemote(true);
+
+    try askSides(&device, &host);
+    answerBy(&device, false);
+    end = try pollUntilAnswered(&device, &host);
+    try std.testing.expectEqual(.declined, end.host.?);
+    host.pairing.last = null;
+    var address_buf: [32]u8 = undefined;
+    host.pairing.askDevice(try device.address(&address_buf));
+    end = try pollUntilAnswered(&device, &host);
+    try std.testing.expectEqual(.busy, end.host.?);
+}
+
+test "turning remote off on the asked side ends the request there too" {
+    var device: TestSide = undefined;
+    try device.init("device", 0);
+    defer device.deinit();
+    var host: TestSide = undefined;
+    try host.init("host", 0);
+    defer host.deinit();
+    try askSides(&device, &host);
+    device.pairing.setRemote(false);
+    const end = try pollUntilAnswered(&device, &host);
+    try std.testing.expectEqual(.off, end.device.?);
+    try std.testing.expectEqual(.lost, end.host.?);
+    try std.testing.expectEqual(null, shownBy(&device));
 }
 
 test "the port comes from TACHYTOME_PORT when it is one" {

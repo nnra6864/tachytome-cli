@@ -365,7 +365,7 @@ test "unpairing a device that is off dials it once to tell it" {
     } else return error.TestTimeout;
 }
 
-test "unpairing on the device deletes the host's key too, though the port closes with the last key" {
+test "unpairing on the device deletes the host's key too" {
     var pair: TestPair = undefined;
     try pair.init();
     defer pair.deinit();
@@ -375,7 +375,7 @@ test "unpairing on the device deletes the host's key too, though the port closes
     for (0..2000) |_| {
         pair.device.step();
         pair.host.step();
-        if (pair.device.pairing.listener == null and !pair.remote().paired) break;
+        if (!pair.remote().paired) break;
         try std.testing.io.sleep(.fromMilliseconds(5), .awake);
     } else return error.TestTimeout;
     try std.testing.expectEqual(0, pair.host.links.list.items.len);
@@ -385,8 +385,6 @@ test "a device that lost the key is unpaired, and the host keeps its key" {
     var pair: TestPair = undefined;
     try pair.init();
     defer pair.deinit();
-    // Another key keeps the port open.
-    try pair.device.storeKey("someone", @splat(6));
     _ = try keys.remove(std.testing.io, pair.device.pairing.keys_dir, "host");
     try pair.stepUntil(.unpaired);
     try std.testing.expect(try pair.host.hasKey("device"));

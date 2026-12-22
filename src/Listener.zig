@@ -4,6 +4,8 @@
 //! Must not move between `start` and `stop`.
 
 const std = @import("std");
+const Ask = @import("Ask.zig");
+const asking = @import("asking.zig");
 const builtin = @import("builtin");
 const Channel = @import("Channel.zig");
 const constants = @import("constants.zig");
@@ -27,6 +29,7 @@ server: Io.net.Server,
 accept_task: Io.Future(void),
 connections: Io.Group,
 window: *Window,
+ask: *Ask,
 hosts: *Hosts,
 keys_dir: Io.Dir,
 own_name: []const u8,
@@ -36,15 +39,16 @@ own_id: peer_id.Id,
 /// On Windows SO_REUSEADDR would let another process share the port, so it stays off there.
 const reuse_address = builtin.os.tag != .windows;
 
-/// Opens `port_number` (0 picks a free one) and starts accepting. Connections that pair claim `window`, store the
+/// Opens `port_number` (0 picks a free one) and starts accepting. Connections that pair claim `window` or `ask`, store the
 /// key in `keys_dir` and pair under `own_name`, which must outlive the listener, and `own_id`. Sessions go to `hosts`.
-pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, hosts: *Hosts, keys_dir: Io.Dir, own_name: []const u8, own_id: peer_id.Id) !void {
+pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, ask: *Ask, hosts: *Hosts, keys_dir: Io.Dir, own_name: []const u8, own_id: peer_id.Id) !void {
     const address: Io.net.IpAddress = .{ .ip4 = .unspecified(port_number) };
     listener.* = .{
         .server = try address.listen(io, .{ .reuse_address = reuse_address }),
         .accept_task = undefined,
         .connections = .init,
         .window = window,
+        .ask = ask,
         .hosts = hosts,
         .keys_dir = keys_dir,
         .own_name = own_name,
@@ -91,6 +95,14 @@ const Opened = struct {
     peer: keys.Found,
 };
 
+/// What a connection goes on with once `begin` is through.
+const Next = union(enum) {
+    done,
+    session: Opened,
+    /// This connection has `ask`, null until both sides have a number.
+    request: ?asking.Agreed,
+};
+
 fn serve(listener: *Listener, io: Io, stream: Io.net.Stream) void {
     defer stream.close(io);
     tcp.setNoDelay(stream);
@@ -98,27 +110,46 @@ fn serve(listener: *Listener, io: Io, stream: Io.net.Stream) void {
     defer secureZero(u8, std.mem.asBytes(&buffers));
     var reader = stream.reader(io, &buffers[0]);
     var writer = stream.writer(io, &buffers[1]);
-    var opened: ?Opened = null;
-    defer if (opened) |*o| {
-        o.session.deinit();
-        o.peer.deinit();
+    var next: Next = .done;
+    var outcome: ?Window.Outcome = null;
+    defer switch (next) {
+        .done => {},
+        .session => |*opened| {
+            opened.session.deinit();
+            opened.peer.deinit();
+        },
+        .request => |*agreed| {
+            if (agreed.*) |*a| a.deinit();
+            listener.ask.release(io, Io.Clock.awake.now(io).toMilliseconds(), outcome);
+        },
     };
-    deadline.run(io, .fromSeconds(constants.pair_timeout_s), begin, .{ listener, io, &reader.interface, &writer.interface, &opened }) catch |e| {
+    deadline.run(io, .fromSeconds(constants.pair_timeout_s), begin, .{ listener, io, &reader.interface, &writer.interface, &next }) catch |e| {
         if (e != error.Canceled) log.info("a connection ended: {t}", .{e});
         return;
     };
-    if (opened) |*o| listener.hosts.serve(&o.session, &o.peer);
+    switch (next) {
+        .done => {},
+        .session => |*opened| listener.hosts.serve(&opened.session, &opened.peer),
+        .request => |*agreed| outcome = listener.settle(io, &reader.interface, &writer.interface, &agreed.*.?),
+    }
 }
 
-/// Hello and kind, then a whole pairing, or opening a session into `opened`.
-fn begin(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer, opened: *?Opened) anyerror!void {
+/// Hello and kind, then a whole pairing, or what `next` goes on with.
+fn begin(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer, next: *Next) anyerror!void {
     try Channel.acceptHello(reader, writer);
     switch (try reader.takeByte()) {
         constants.pair_kind => try listener.pair(io, reader, writer),
         constants.session_kind => {
             var peer: keys.Found = undefined;
             const session = try Session.accept(listener.hosts.gpa, io, reader, writer, listener.own_name, listener.keys_dir, &peer);
-            opened.* = .{ .session = session, .peer = peer };
+            next.* = .{ .session = .{ .session = session, .peer = peer } };
+        },
+        constants.ask_kind => {
+            const free = listener.ask.claim(io, true, Io.Clock.awake.now(io).toMilliseconds());
+            if (free) next.* = .{ .request = null };
+            var agreed: asking.Agreed = undefined;
+            try asking.accept(io, reader, writer, free, listener.own_name, &agreed);
+            next.* = .{ .request = agreed };
         },
         else => return error.BadKind,
     }
@@ -140,6 +171,24 @@ fn pair(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer) !vo
         return e;
     };
     listener.window.release(io, taken, used, .ok(accepted.paired.name()));
+}
+
+/// Shows the request of a host and waits for both users. Null when this machine ended it by stopping.
+fn settle(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer, agreed: *asking.Agreed) ?Window.Outcome {
+    log.info("host {s} asks to pair", .{agreed.name()});
+    listener.ask.show(io, agreed.name(), agreed.number, Io.Clock.awake.now(io).toMilliseconds(), Io.Clock.real.now(io).toSeconds());
+    var accepted: ?pairing.Accepted = null;
+    defer if (accepted) |*a| a.deinit();
+    deadline.run(io, .fromSeconds(constants.ask_window_s), asking.finishDevice, .{ agreed, io, reader, writer, listener.ask, &accepted }) catch |e| {
+        if (e == error.Canceled) return null;
+        log.info("a pairing request ended: {t}", .{e});
+        return .{ .error_kind = asking.errorKind(e, listener.ask, io) };
+    };
+    listener.store(io, &accepted.?) catch |e| {
+        log.info("could not finish a pairing request: {t}", .{e});
+        return .{ .error_kind = .failed };
+    };
+    return .ok(agreed.name());
 }
 
 /// Stores the key of the host that paired, then acks it.

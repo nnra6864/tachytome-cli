@@ -1,8 +1,9 @@
-//! `tachytome pair`: makes sure a daemon runs, asks it for a pairing window, prints the code and waits
-//! for a host to pair (see "pairing.json" in doc/DESIGN.md).
+//! `tachytome pair`: makes sure a daemon runs, asks it for a pairing window, prints the code, asks about a
+//! pairing request that comes in, and waits for a host to pair (see "pairing.json" in doc/DESIGN.md).
 
 const std = @import("std");
 const builtin = @import("builtin");
+const Ask = @import("Ask.zig");
 const constants = @import("constants.zig");
 const inbox = @import("inbox.zig");
 const pairing_file = @import("pairing_file.zig");
@@ -21,7 +22,16 @@ const until_slack_s: i64 = 2;
 pub const Snapshot = struct {
     code: ?[]const u8 = null,
     until: ?i64 = null,
+    request: ?Request = null,
     last: ?Last = null,
+
+    pub const Request = struct {
+        id: []const u8,
+        name: []const u8,
+        number: []const u8,
+        incoming: bool,
+        answered: bool,
+    };
 
     pub const Last = struct {
         at: i64,
@@ -35,6 +45,8 @@ pub const Snapshot = struct {
 pub const Step = union(enum) {
     wait,
     window: struct { code: []const u8, seconds_left: i64 },
+    /// A host asks to pair.
+    request: Snapshot.Request,
     paired: []const u8,
     failed: []const u8,
 };
@@ -45,13 +57,22 @@ pub fn decide(snapshot: Snapshot, start_s: i64, now_s: i64, seen_window: bool) S
     if (snapshot.last) |last| {
         if (last.at >= start_s) {
             if (last.ok) return .{ .paired = last.name };
-            return .{ .failed = last.@"error" orelse "failed" };
+            // A request that came to nothing leaves the code open.
+            const reason = last.@"error" orelse "failed";
+            if (snapshot.request == null and (snapshot.code == null or !isRequestError(reason))) return .{ .failed = reason };
         }
     }
+    if (snapshot.request) |request| if (request.incoming) return .{ .request = request };
     const code = snapshot.code orelse return if (seen_window) .{ .failed = "expired" } else .wait;
     const until = snapshot.until orelse return .wait;
     if (now_s > until + until_slack_s) return .{ .failed = "expired" };
     return .{ .window = .{ .code = code, .seconds_left = @max(until - now_s, 0) } };
+}
+
+fn isRequestError(reason: []const u8) bool {
+    const kinds = [_]pairing_file.Error{ .declined, .expired, .lost };
+    for (kinds) |kind| if (std.mem.eql(u8, reason, @tagName(kind))) return true;
+    return false;
 }
 
 /// Runs the command, returns the exit code.
@@ -78,10 +99,12 @@ pub fn run(init: std.process.Init) !u8 {
     var in_dir = try dir.openDir(io, constants.in_dir_name, .{});
     defer in_dir.close(io);
     try inbox.writePairCode(io, in_dir, Io.Clock.real.now(io).toMilliseconds(), ownPid());
-    return wait(io, gpa, dir, start_s);
+    return wait(io, gpa, dir, in_dir, start_s);
 }
 
-fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, start_s: i64) !u8 {
+fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, in_dir: Io.Dir, start_s: i64) !u8 {
+    var question: Question = .{};
+    defer question.deinit(io);
     const waited_from_ms = Io.Clock.awake.now(io).toMilliseconds();
     var shown: [constants.pair_code_digits]u8 = undefined;
     var shown_any = false;
@@ -96,7 +119,9 @@ fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, start_s: i64) !u8 {
             var parsed = std.json.parseFromSlice(Snapshot, gpa, t, .{ .ignore_unknown_fields = true }) catch null;
             defer if (parsed) |*p| p.deinit();
             const snapshot: Snapshot = if (parsed) |p| p.value else .{};
-            switch (decide(snapshot, start_s, now_s, shown_any)) {
+            const step = decide(snapshot, start_s, now_s, shown_any);
+            if (step == .wait or step == .window) try question.close(io);
+            switch (step) {
                 .wait => {},
                 .window => |w| if (!shown_any or !std.mem.eql(u8, &shown, w.code)) {
                     if (w.code.len != shown.len) return failed_exit_code;
@@ -104,6 +129,10 @@ fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, start_s: i64) !u8 {
                     shown_any = true;
                     var buf: [128]u8 = undefined;
                     try say(io, try std.fmt.bufPrint(&buf, "Pairing code: {s} (valid for {d} s)\n", .{ w.code, w.seconds_left }));
+                },
+                .request => |request| {
+                    shown_any = true;
+                    try question.ask(io, in_dir, request);
                 },
                 .paired => |name| {
                     var buf: [constants.name_max_bytes + 32]u8 = undefined;
@@ -127,6 +156,69 @@ fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, start_s: i64) !u8 {
         }
         try io.sleep(.fromMilliseconds(constants.pair_poll_ms), .awake);
     }
+}
+
+/// The question about a request that came in. Must not move once it was asked.
+const Question = struct {
+    /// Id of the request on the screen.
+    id_buffer: [constants.ask_id_length * 2]u8 = undefined,
+    is_shown: bool = false,
+    typed: std.atomic.Value(Ask.Answer) = .init(.none),
+    /// Started with the first question: a job in a shell's background that reads the terminal is stopped.
+    reader: ?Io.Future(void) = null,
+
+    fn deinit(q: *Question, io: Io) void {
+        if (q.reader) |*reader| reader.cancel(io);
+    }
+
+    /// Asks about `request` once, and passes on what was typed since.
+    fn ask(q: *Question, io: Io, in_dir: Io.Dir, request: Snapshot.Request) !void {
+        if (request.id.len != q.id_buffer.len) return;
+        if (!q.is_shown or !std.mem.eql(u8, &q.id_buffer, request.id)) {
+            @memcpy(&q.id_buffer, request.id);
+            q.is_shown = true;
+            q.typed.store(.none, .monotonic);
+            var buf: [constants.name_max_bytes + 128]u8 = undefined;
+            try say(io, try std.fmt.bufPrint(&buf, "{s} wants to pair, number: {s}\n", .{ request.name, request.number }));
+            if (!can_read_answers) return say(io, "Answer it in Tachytome\n");
+            try say(io, "Does it show the same number? (y/n)\n");
+            if (q.reader == null) q.reader = try io.concurrent(readAnswers, .{ q, io });
+        }
+        const answer = q.typed.swap(.none, .monotonic);
+        if (answer == .none) return;
+        try inbox.writeAskAnswer(io, in_dir, Io.Clock.real.now(io).toMilliseconds(), ownPid(), &q.id_buffer, answer == .yes);
+        if (answer == .yes and !request.answered) {
+            var buf: [constants.name_max_bytes + 32]u8 = undefined;
+            try say(io, try std.fmt.bufPrint(&buf, "Waiting for {s}\n", .{request.name}));
+        }
+    }
+
+    /// The request is gone.
+    fn close(q: *Question, io: Io) !void {
+        if (!q.is_shown) return;
+        q.is_shown = false;
+        try say(io, "The request ended\n");
+    }
+
+    fn readAnswers(q: *Question, io: Io) void {
+        var buffer: [128]u8 = undefined;
+        var reader = Io.File.stdin().readerStreaming(io, &buffer);
+        while (true) {
+            // Input that ends or can't be read only means nobody answers here.
+            const line = (reader.interface.takeDelimiter('\n') catch return) orelse return;
+            q.typed.store(parseAnswer(line), .monotonic);
+        }
+    }
+};
+
+/// The Windows build isn't a console program, the shell doesn't wait for it and keeps the keyboard.
+const can_read_answers = builtin.os.tag != .windows;
+
+fn parseAnswer(line: []const u8) Ask.Answer {
+    const text = std.mem.trim(u8, line, " \t\r");
+    if (std.ascii.eqlIgnoreCase(text, "y") or std.ascii.eqlIgnoreCase(text, "yes")) return .yes;
+    if (std.ascii.eqlIgnoreCase(text, "n") or std.ascii.eqlIgnoreCase(text, "no")) return .no;
+    return .none;
 }
 
 /// Whether a daemon runs on the state in `dir`.
@@ -208,6 +300,33 @@ test "a window that is still listed long after its end is expired" {
     const open: Snapshot = .{ .code = "123456", .until = test_start + 120 };
     try std.testing.expect(decide(open, test_start, test_start + 121, true) == .window);
     try std.testing.expectEqualStrings("expired", decide(open, test_start, test_start + 123, true).failed);
+}
+
+test "a request is asked about, and one that came to nothing leaves the code open" {
+    const request: Snapshot.Request = .{ .id = "ab", .name = "desktop", .number = "123456", .incoming = true, .answered = false };
+    const open: Snapshot = .{ .code = "654321", .until = test_start + 120 };
+    var asked = open;
+    asked.request = request;
+    try std.testing.expectEqualStrings("123456", decide(asked, test_start, test_start + 5, true).request.number);
+    // Also once the code ran out, or after another one that failed.
+    asked = .{ .request = request, .last = .{ .at = test_start + 3, .name = "", .ok = false, .@"error" = "lost" } };
+    try std.testing.expect(decide(asked, test_start, test_start + 125, true) == .request);
+    asked.request.?.incoming = false;
+    try std.testing.expect(decide(asked, test_start, test_start + 5, false) == .wait);
+
+    var ended = open;
+    ended.last = .{ .at = test_start + 3, .name = "", .ok = false, .@"error" = "declined" };
+    try std.testing.expect(decide(ended, test_start, test_start + 5, true) == .window);
+    ended.code = null;
+    try std.testing.expectEqualStrings("declined", decide(ended, test_start, test_start + 5, true).failed);
+}
+
+test "y and n answer, anything else doesn't" {
+    try std.testing.expectEqual(.yes, parseAnswer("y"));
+    try std.testing.expectEqual(.yes, parseAnswer(" YES\r"));
+    try std.testing.expectEqual(.no, parseAnswer("n"));
+    try std.testing.expectEqual(.none, parseAnswer(""));
+    try std.testing.expectEqual(.none, parseAnswer("123456"));
 }
 
 test "the snapshot reads what the daemon writes" {

@@ -32,6 +32,8 @@ pub const Type = enum {
     pair_code,
     pair_keep,
     pair_drop,
+    ask,
+    ask_answer,
     unpair,
     rename,
     remote,
@@ -60,6 +62,12 @@ pub const Settings = struct {
 pub const Pair = struct {
     address: []const u8,
     code: []const u8,
+};
+
+/// The user's answer to the pairing request `id`.
+pub const AskAnswer = struct {
+    id: []const u8,
+    yes: bool,
 };
 
 /// A new name for a paired device or host, or one in the list. An empty `to` is the name it paired under.
@@ -91,6 +99,9 @@ pub const Body = union(Type) {
     /// The name to store the key under.
     pair_keep: []const u8,
     pair_drop,
+    /// The address of the device to pair with.
+    ask: []const u8,
+    ask_answer: AskAnswer,
     unpair: []const u8,
     rename: Rename,
     /// On or off.
@@ -170,6 +181,11 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         .pair_code => .pair_code,
         .pair_keep => .{ .pair_keep = try fields.string(obj, "to", diag) },
         .pair_drop => .pair_drop,
+        .ask => .{ .ask = try fields.string(obj, "address", diag) },
+        .ask_answer => .{ .ask_answer = .{
+            .id = try fields.string(obj, "id", diag),
+            .yes = try fields.boolean(obj, "yes", diag),
+        } },
         .unpair => .{ .unpair = try fields.string(obj, "name", diag) },
         .rename => .{ .rename = .{
             .name = try fields.string(obj, "name", diag),
@@ -307,6 +323,17 @@ test "pair and unpair" {
     var unpair = try expectParsed("{\"type\":\"unpair\",\"version\":1,\"client\":3,\"name\":\"phone\"}");
     defer unpair.deinit();
     try std.testing.expectEqualStrings("phone", unpair.body.unpair);
+}
+
+test "ask carries the address, its answer the request and a yes or no" {
+    var ask = try expectParsed("{\"type\":\"ask\",\"version\":1,\"client\":3,\"address\":\"a:1\"}");
+    defer ask.deinit();
+    try std.testing.expectEqualStrings("a:1", ask.body.ask);
+    var answer = try expectParsed("{\"type\":\"ask_answer\",\"version\":1,\"client\":3,\"id\":\"ab12\",\"yes\":true}");
+    defer answer.deinit();
+    try std.testing.expectEqualStrings("ab12", answer.body.ask_answer.id);
+    try std.testing.expect(answer.body.ask_answer.yes);
+    try expectFailure(error.MissingField, "yes", "{\"type\":\"ask_answer\",\"version\":1,\"client\":3,\"id\":\"ab12\"}");
 }
 
 test "pair_keep carries the name" {

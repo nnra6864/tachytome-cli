@@ -174,6 +174,9 @@ pub const session_kind: u8 = 0;
 /// The `u8` after the hello of a connection that pairs.
 pub const pair_kind: u8 = 1;
 
+/// The `u8` after the hello of a connection that asks to pair, without a code.
+pub const ask_kind: u8 = 2;
+
 /// Hashed in front of a key into the id that names it when a session starts.
 pub const key_id_label = "tachytome key id";
 
@@ -203,6 +206,33 @@ pub const pair_code_digits = 6;
 
 /// How long a pairing window stays open.
 pub const pair_window_s: i64 = 2 * 60;
+
+/// Digits of the number both machines show for a pairing request.
+pub const ask_number_digits = 6;
+
+/// Length of the random id of a pairing request.
+pub const ask_id_length = 8;
+
+/// Both users have this long to answer a pairing request.
+pub const ask_window_s: i64 = 2 * 60;
+
+/// A connection that closes this close to the end of a request ran out of time, not away.
+pub const ask_end_slack_ms: i64 = 2 * 1000;
+
+/// After a no here, requests from others are refused for this long.
+pub const ask_refuse_s: i64 = 30;
+
+/// Hashed in front of a pairing request's commitment.
+pub const ask_commit_label = "tachytome request commit";
+
+/// Hashed in front of a pairing request's transcript.
+pub const ask_transcript_label = "tachytome request";
+
+/// Hashed in front of the transcript into the number.
+pub const ask_number_label = "tachytome request number";
+
+/// Hashed in front of the shared secret into the key that seals the PSK.
+pub const ask_key_label = "tachytome request key";
 
 /// The host gives up connecting to a device after this long.
 pub const pair_connect_timeout_s: i64 = 10;

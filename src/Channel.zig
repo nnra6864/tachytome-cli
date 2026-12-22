@@ -15,6 +15,10 @@ const frame_scratch_length = constants.frame_max_bytes + Noise.tag_length;
 
 const magic = constants.wire_magic;
 const hello_length = magic.len + 2;
+
+/// What either side of this version sends first.
+pub const hello_bytes: [hello_length]u8 = (magic ++ std.mem.toBytes(std.mem.nativeToLittle(u16, constants.protocol_version))).*;
+
 const length_prefix = u32;
 const no_ad = "";
 

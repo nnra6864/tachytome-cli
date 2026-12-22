@@ -25,6 +25,7 @@ pub const Want = union(enum) {
 /// What a `pairing.json` must show for `waitPairing` to return.
 pub const PairingWant = union(enum) {
     code,
+    request,
     closed,
     paired,
     /// Whether a device waits because its name is taken.
@@ -47,7 +48,7 @@ kind: Kind = .daemon_hello,
 sequence: u32 = 0,
 stopped: bool = false,
 
-/// Starts `tachytome --exit-when-idle` with a fresh state dir, touches this process's client file and says hello.
+/// Starts `tachytome --exit-when-idle` with a fresh state dir and remote on, touches this process's client file and says hello.
 pub fn start() !Harness {
     return begin(null, .daemon_hello);
 }
@@ -78,6 +79,10 @@ fn begin(port: ?u16, kind: Kind) !Harness {
 
     const client: u32 = @intCast(std.os.linux.getpid());
     const std_dir = std.Io.Dir.cwd();
+    try std_dir.createDirPath(io, daemon_dir);
+    const remote_path = try std.fmt.allocPrint(gpa, "{s}/remote.json", .{daemon_dir});
+    defer gpa.free(remote_path);
+    try std_dir.writeFile(io, .{ .sub_path = remote_path, .data = "{\"version\":1,\"on\":true}\n" });
     if (kind != .pair_command) {
         const in_dir = try std.fmt.allocPrint(gpa, "{s}/in", .{daemon_dir});
         defer gpa.free(in_dir);
@@ -109,7 +114,7 @@ fn spawnDaemon(h: *Harness, state_home: []const u8) !std.process.Child {
         return std.process.spawn(h.io, .{
             .argv = &.{ build_options.daemon_path, "pair" },
             .environ_map = &env,
-            .stdin = .ignore,
+            .stdin = .pipe,
             .stdout = .{ .file = out },
             .stderr = .ignore,
         });
@@ -523,6 +528,7 @@ fn pairingMatches(value: std.json.Value, want: PairingWant) bool {
     const last = value.object.get("last") orelse .null;
     switch (want) {
         .code => return code == .string,
+        .request => return (value.object.get("request") orelse .null) == .object,
         .taken => return (value.object.get("taken") orelse .null) == .object,
         .not_taken => return (value.object.get("taken") orelse .null) == .null,
         .closed => return code == .null,
@@ -568,6 +574,58 @@ pub fn pairingCode(h: *Harness) ![6]u8 {
     const code = stringField(parsed.value, "code") orelse return error.NoWindow;
     if (code.len != 6) return error.NoWindow;
     return code[0..6].*;
+}
+
+/// A shown pairing request.
+pub const PairingRequest = struct { id: [16]u8, number: [6]u8 };
+
+/// The request `pairing.json` shows.
+pub fn pairingRequest(h: *Harness) !PairingRequest {
+    const text = (try h.pairingText()) orelse return error.NoRequest;
+    defer h.gpa.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    defer parsed.deinit();
+    const value = parsed.value.object.get("request") orelse return error.NoRequest;
+    const id = stringField(value, "id") orelse return error.NoRequest;
+    const number = stringField(value, "number") orelse return error.NoRequest;
+    if (id.len != 16 or number.len != 6) return error.NoRequest;
+    return .{ .id = id[0..16].*, .number = number[0..6].* };
+}
+
+/// Sends `ask` to the device listening on `device_port` of this machine.
+pub fn askDevice(h: *Harness, device_port: u16) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"address\":\"127.0.0.1:{d}\"", .{device_port});
+    defer h.gpa.free(fields);
+    try h.send("ask", fields);
+}
+
+/// Sends the user's answer to the request `id`.
+pub fn answerRequest(h: *Harness, id: []const u8, yes: bool) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"id\":\"{s}\",\"yes\":{}", .{ id, yes });
+    defer h.gpa.free(fields);
+    try h.send("ask_answer", fields);
+}
+
+/// Types `line` into `tachytome pair`.
+pub fn typeLine(h: *Harness, line: []const u8) !void {
+    const stdin = h.child.stdin orelse return error.NoInput;
+    try stdin.writeStreamingAll(h.io, line);
+    try stdin.writeStreamingAll(h.io, "\n");
+}
+
+/// Waits until `tachytome pair` printed `part`, fails after 30 s.
+pub fn waitOutput(h: *Harness, part: []const u8) !void {
+    const started = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    while (true) {
+        const out = try h.pairOutput();
+        defer h.gpa.free(out);
+        if (std.mem.find(u8, out, part) != null) return;
+        if (std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - started > timeout_ms) {
+            std.debug.print("timeout waiting for \"{s}\", printed: {s}\n", .{ part, out });
+            return error.Timeout;
+        }
+        try h.sleep(poll_ms);
+    }
 }
 
 /// Sends `pair` to the device listening on `device_port` of this machine.

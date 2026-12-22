@@ -85,6 +85,14 @@ pub fn writePairCode(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32) !void {
     try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
 }
 
+/// Answers the pairing request `id` in a running daemon.
+pub fn writeAskAnswer(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, id: []const u8, yes: bool) !void {
+    var name_buf: [64]u8 = undefined;
+    var body_buf: [128]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"type\":\"ask_answer\",\"version\":{d},\"client\":{d},\"id\":\"{s}\",\"yes\":{}}}\n", .{ constants.request_version, pid, id, yes });
+    try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
+}
+
 /// Asks a running daemon to turn remote on or off.
 pub fn writeRemote(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, on: bool) !void {
     var name_buf: [64]u8 = undefined;

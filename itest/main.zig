@@ -297,7 +297,7 @@ test "a wrong code closes the window, and a device with a key then says not_open
     try pair.host.waitPairing(.{ .error_is = "not_open" });
 }
 
-test "a wrong code on a device with no key closes the window and the port" {
+test "a wrong code on a device with no key closes the window, and it says not_open after that" {
     var device = try Harness.startOnPort(device_port);
     defer device.deinit();
     var host = try Harness.startOnPort(host_port);
@@ -310,10 +310,9 @@ test "a wrong code on a device with no key closes the window and the port" {
     try host.pairWith(device_port, &wrong);
     try host.waitPairing(.{ .error_is = "wrong_code" });
     try device.waitPairing(.closed);
-    try std.testing.expect(!device.canConnect(device_port));
 
     try host.pairWith(device_port, &code);
-    try host.waitPairing(.{ .error_is = "unreachable" });
+    try host.waitPairing(.{ .error_is = "not_open" });
     var names = try host.keyNames();
     defer Harness.freeNames(host.gpa, &names);
     try std.testing.expectEqual(0, names.items.len);
@@ -760,6 +759,28 @@ test "tachytome pair starts a daemon, shows the code and exits 0 once a host pai
     defer shown.gpa.free(expected);
     try std.testing.expect(std.mem.startsWith(u8, out, expected));
     try std.testing.expect(std.mem.indexOf(u8, out, "\nPaired with ") != null);
+    try host.waitPairing(.paired);
+    shown.stopBackground();
+}
+
+test "tachytome pair asks about a request, and a y there and a yes from the host pair them" {
+    var shown = try Harness.startPairCommand(pair_command_port);
+    defer shown.deinit();
+    var host = try Harness.startOnPort(host_port);
+    defer host.deinit();
+    _ = try shown.pairingCode();
+
+    try host.askDevice(pair_command_port);
+    try host.waitPairing(.request);
+    const request = try host.pairingRequest();
+    const expected = try std.fmt.allocPrint(shown.gpa, "wants to pair, number: {s}\n", .{request.number});
+    defer shown.gpa.free(expected);
+    try shown.waitOutput(expected);
+    try shown.typeLine("y");
+    try shown.waitOutput("\nWaiting for ");
+    try host.answerRequest(&request.id, true);
+    try std.testing.expectEqual(0, try shown.waitExit());
+    try shown.waitOutput("\nPaired with ");
     try host.waitPairing(.paired);
     shown.stopBackground();
 }

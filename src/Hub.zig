@@ -100,6 +100,17 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             if (hub.pairingFor(req)) |p| hub.dropKept(p);
             break :blk false;
         },
+        .ask => |address| blk: {
+            if (hub.pairingFor(req)) |p| {
+                hub.dropKept(p);
+                p.askDevice(address);
+            }
+            break :blk false;
+        },
+        .ask_answer => |a| blk: {
+            if (hub.pairingFor(req)) |p| p.answerAsk(a.id, a.yes);
+            break :blk false;
+        },
         .pair_code => blk: {
             if (hub.pairingFor(req)) |p| p.openWindow();
             break :blk false;

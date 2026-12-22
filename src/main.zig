@@ -44,6 +44,8 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 test {
+    std.testing.refAllDecls(@import("Ask.zig"));
+    std.testing.refAllDecls(@import("asking.zig"));
     std.testing.refAllDecls(@import("atomic_file.zig"));
     std.testing.refAllDecls(@import("Capabilities.zig"));
     std.testing.refAllDecls(@import("Channel.zig"));
