@@ -309,7 +309,7 @@ Unknown types are ignored.
 A wrong code closes the pairing window, so a code can be guessed once, not a million times. Checked against the CPace draft's Ristretto255 test vectors.
 
 A device's name is its hostname, letters, digits, `.`, `_` and `-` kept, anything else becomes `-`, at most 63 bytes, `device` if empty. `local` is refused.
-With remote on, the daemon listens on `TACHYTOME_PORT`, else `23800`.
+With remote on, the daemon listens on `TACHYTOME_PORT`, else `23800`, on IPv4 and, where the machine has it, IPv6.
 
 | Step           | Bytes                                                                                                                              |
 |----------------|------------------------------------------------------------------------------------------------------------------------------------|
@@ -417,7 +417,7 @@ A taken name whose key has no id is replaced there, it may be the same host from
 Either side sends a ping after 5 s without traffic. 15 s without any frame counts as dropped and the host redials with backoff (1, 2, 4, then every 5 s).
 A device keeps rendering while dropped. After `grace` seconds (Tachytome option, 60 by default) the host puts its job back at the front as `waiting`.
 On reconnect the device lists its jobs, and the host cancels any it gave to another device, so a job never finishes twice.
-A second connection of the same host replaces the first.
+The host's first frame is a ping. A second connection of the same host replaces the first once that ping arrived, a recorded handshake can't send it.
 A device whose host is gone for `grace` drops an unfinished upload or a paused job, so it doesn't stay busy with it.
 
 ## Jobs on devices

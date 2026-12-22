@@ -162,6 +162,7 @@ fn loadKey(l: *const Links, name: []const u8) ?[keys.psk_length]u8 {
 const Guests = @import("Guests.zig");
 const Hub = @import("Hub.zig");
 const Pairing = @import("Pairing.zig");
+const Session = @import("Session.zig");
 
 /// A daemon's networking without the daemon: both roles, driven by `step`.
 const TestSide = struct {
@@ -517,6 +518,29 @@ test "new addresses keep the connection when it uses one of them, otherwise the 
     try pair.stepUntil(.offline);
     try setAddresses(&pair, &.{by_ip});
     try pair.stepUntil(.idle);
+}
+
+test "a handshake alone, which can be a recording, doesn't end the connection of the host" {
+    const io = std.testing.io;
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+
+    const target: Io.net.IpAddress = .{ .ip4 = .loopback(pair.device.pairing.listener.?.port()) };
+    const stream = try target.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var buffers: [2][4096]u8 = undefined;
+    var reader = stream.reader(io, &buffers[0]);
+    var writer = stream.writer(io, &buffers[1]);
+    var session = try Session.dial(std.testing.allocator, io, &reader.interface, &writer.interface, "host", TestPair.psk);
+    defer session.deinit();
+    for (0..100) |_| {
+        pair.device.step();
+        pair.host.step();
+        try std.testing.expectEqual(.busy, pair.remote().state);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
 }
 
 test "a name no device can have is unpaired, not an error" {

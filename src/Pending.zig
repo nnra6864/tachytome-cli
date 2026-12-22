@@ -8,8 +8,8 @@ const constants = @import("constants.zig");
 const Pending = @This();
 const Io = std.Io;
 
-/// An IPv4 address without the port.
-pub const Address = [4]u8;
+/// An address without the port, an IPv4 one as IPv6 has it.
+pub const Address = [16]u8;
 
 mutex: Io.Mutex = .init,
 /// The address each open connection came from.
@@ -41,22 +41,26 @@ pub fn release(pending: *Pending, io: Io, slot: usize) void {
     pending.slots[slot] = null;
 }
 
+fn testAddress(a: u8, b: u8) Address {
+    return .{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b };
+}
+
 test "one address can't take every slot, and a released one is free again" {
     const io = std.testing.io;
     var pending: Pending = .{};
     var last: usize = undefined;
-    for (0..constants.pending_per_address_max) |_| last = pending.claim(io, .{ 10, 0, 0, 1 }).?;
-    try std.testing.expectEqual(null, pending.claim(io, .{ 10, 0, 0, 1 }));
-    try std.testing.expect(pending.claim(io, .{ 10, 0, 0, 2 }) != null);
+    for (0..constants.pending_per_address_max) |_| last = pending.claim(io, testAddress(0, 1)).?;
+    try std.testing.expectEqual(null, pending.claim(io, testAddress(0, 1)));
+    try std.testing.expect(pending.claim(io, testAddress(0, 2)) != null);
     pending.release(io, last);
-    try std.testing.expect(pending.claim(io, .{ 10, 0, 0, 1 }) != null);
+    try std.testing.expect(pending.claim(io, testAddress(0, 1)) != null);
 }
 
 test "many addresses together can't go past the limit" {
     const io = std.testing.io;
     var pending: Pending = .{};
-    for (0..constants.pending_max) |i| _ = pending.claim(io, .{ 10, 0, 0, @intCast(i) }).?;
-    try std.testing.expectEqual(null, pending.claim(io, .{ 10, 0, 1, 1 }));
+    for (0..constants.pending_max) |i| _ = pending.claim(io, testAddress(0, @intCast(i))).?;
+    try std.testing.expectEqual(null, pending.claim(io, testAddress(1, 1)));
     pending.release(io, 3);
-    try std.testing.expectEqual(3, pending.claim(io, .{ 10, 0, 1, 1 }));
+    try std.testing.expectEqual(3, pending.claim(io, testAddress(1, 1)));
 }

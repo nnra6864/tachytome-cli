@@ -1,4 +1,4 @@
-//! Accepts other daemons on the daemon's port, on all IPv4 interfaces. The accept loop and each connection
+//! Accepts other daemons on the daemon's port, on all interfaces, IPv4 and IPv6. The accept loops and each connection
 //! run as `Io` tasks, so the main loop never waits on the network, and `stop` cancels them, which interrupts
 //! a blocked accept or read. A connection gets `constants.pair_timeout_s` to pair or to open its session,
 //! and only `constants.pending_max` of them wait for that at once.
@@ -29,7 +29,11 @@ const secureZero = std.crypto.secureZero;
 const stream_buffer_size = 4096;
 
 server: Io.net.Server,
+/// The same port on IPv6, null on a machine without it. Its own socket, on Windows one can't take both.
+server6: ?Io.net.Server,
 accept_task: Io.Future(void),
+/// Set when `server6` is.
+accept_task6: Io.Future(void),
 connections: Io.Group,
 pending: Pending,
 window: *Window,
@@ -49,7 +53,9 @@ pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, ask
     const address: Io.net.IpAddress = .{ .ip4 = .unspecified(port_number) };
     listener.* = .{
         .server = try address.listen(io, .{ .reuse_address = reuse_address }),
+        .server6 = null,
         .accept_task = undefined,
+        .accept_task6 = undefined,
         .connections = .init,
         .pending = .{},
         .window = window,
@@ -60,7 +66,15 @@ pub fn start(listener: *Listener, io: Io, port_number: u16, window: *Window, ask
         .own_id = own_id,
     };
     errdefer listener.server.deinit(io);
-    listener.accept_task = try io.concurrent(acceptLoop, .{ listener, io });
+    const address6: Io.net.IpAddress = .{ .ip6 = .unspecified(listener.port()) };
+    listener.server6 = address6.listen(io, .{ .reuse_address = reuse_address }) catch |e| none: {
+        log.info("not listening on IPv6: {t}", .{e});
+        break :none null;
+    };
+    errdefer if (listener.server6) |*server| server.deinit(io);
+    listener.accept_task = try io.concurrent(acceptLoop, .{ listener, io, &listener.server });
+    errdefer listener.accept_task.cancel(io);
+    if (listener.server6) |*server| listener.accept_task6 = try io.concurrent(acceptLoop, .{ listener, io, server });
 }
 
 /// The port it listens on.
@@ -71,15 +85,17 @@ pub fn port(listener: *const Listener) u16 {
 /// Stops accepting, ends every open connection and closes the port.
 pub fn stop(listener: *Listener, io: Io) void {
     listener.accept_task.cancel(io);
+    if (listener.server6 != null) listener.accept_task6.cancel(io);
     listener.connections.cancel(io);
     listener.server.deinit(io);
+    if (listener.server6) |*server| server.deinit(io);
     listener.* = undefined;
 }
 
-fn acceptLoop(listener: *Listener, io: Io) void {
+fn acceptLoop(listener: *Listener, io: Io, server: *Io.net.Server) void {
     var is_full = false;
     while (true) {
-        const stream = listener.server.accept(io) catch |e| switch (e) {
+        const stream = server.accept(io) catch |e| switch (e) {
             error.Canceled => return,
             error.ConnectionAborted, error.BlockedByFirewall, error.ProtocolFailure => continue,
             else => {
@@ -88,7 +104,7 @@ fn acceptLoop(listener: *Listener, io: Io) void {
                 continue;
             },
         };
-        const slot = listener.pending.claim(io, stream.socket.address.ip4.bytes) orelse {
+        const slot = listener.pending.claim(io, Io.net.Ip6Address.fromAny(stream.socket.address).bytes) orelse {
             // Once per flood, or it would fill the log.
             if (!is_full) log.warn("too many connections that don't get through, closing new ones", .{});
             is_full = true;
@@ -162,6 +178,7 @@ fn begin(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer, ne
             var peer: keys.Found = undefined;
             const session = try Session.accept(listener.hosts.gpa, io, reader, writer, listener.own_name, listener.keys_dir, &peer);
             next.* = .{ .session = .{ .session = session, .peer = peer } };
+            try next.session.session.awaitPing();
         },
         constants.ask_kind => {
             const free = listener.ask.claim(io, true, Io.Clock.awake.now(io).toMilliseconds());
@@ -256,8 +273,7 @@ const TestClient = struct {
     reader: Io.net.Stream.Reader,
     writer: Io.net.Stream.Writer,
 
-    fn connect(client: *TestClient, io: Io, port_number: u16) !void {
-        const address: Io.net.IpAddress = .{ .ip4 = .loopback(port_number) };
+    fn connect(client: *TestClient, io: Io, address: Io.net.IpAddress) !void {
         client.stream = try address.connect(io, .{ .mode = .stream });
         client.reader = client.stream.reader(io, &client.buffers[0]);
         client.writer = client.stream.writer(io, &client.buffers[1]);
@@ -288,9 +304,9 @@ test "connections that never say anything can't pile up, and a new one gets in o
     defer listener.stop(io);
 
     var idle: [constants.pending_per_address_max]TestClient = undefined;
-    for (&idle) |*client| try client.connect(io, listener.port());
+    for (&idle) |*client| try client.connect(io, .{ .ip4 = .loopback(listener.port()) });
     var refused: TestClient = undefined;
-    try refused.connect(io, listener.port());
+    try refused.connect(io, .{ .ip4 = .loopback(listener.port()) });
     defer refused.stream.close(io);
     try std.testing.expect(!refused.isAnswered());
 
@@ -298,10 +314,36 @@ test "connections that never say anything can't pile up, and a new one gets in o
     var tries: usize = 0;
     while (true) : (tries += 1) {
         var client: TestClient = undefined;
-        try client.connect(io, listener.port());
+        try client.connect(io, .{ .ip4 = .loopback(listener.port()) });
         defer client.stream.close(io);
         if (client.isAnswered()) break;
         if (tries == 100) return error.StillRefused;
         try io.sleep(.fromMilliseconds(20), .awake);
+    }
+}
+
+test "a connection over IPv6 is answered too" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var keys_dir = try keys.openDir(io, tmp.dir);
+    defer keys_dir.close(io);
+    var guests = try Guests.init(gpa, io, tmp.dir);
+    defer guests.deinit();
+    var hosts = Hosts.init(gpa, io, keys_dir, &guests);
+    defer hosts.deinit();
+    var window: Window = .{};
+    var ask: Ask = .{};
+    var listener: Listener = undefined;
+    try listener.start(io, 0, &window, &ask, &hosts, keys_dir, "device", @splat(1));
+    defer listener.stop(io);
+    if (listener.server6 == null) return error.SkipZigTest;
+
+    for ([_]Io.net.IpAddress{ .{ .ip6 = .loopback(listener.port()) }, .{ .ip4 = .loopback(listener.port()) } }) |address| {
+        var client: TestClient = undefined;
+        try client.connect(io, address);
+        defer client.stream.close(io);
+        try std.testing.expect(client.isAnswered());
     }
 }

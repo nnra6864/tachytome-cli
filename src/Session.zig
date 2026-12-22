@@ -116,6 +116,14 @@ pub fn accept(gpa: Allocator, io: Io, reader: *Io.Reader, writer: *Io.Writer, ow
     return open(gpa, io, reader, writer, prologue(&prologue_buffer, key_id, host_name, own_name), peer.psk, Channel.respond);
 }
 
+/// Waits for the first ping of the host and answers it. Its handshake alone can be a recording of an earlier one,
+/// only a frame shows that it has the key. Call it before `run`, has no time limit of its own.
+pub fn awaitPing(s: *Session) !void {
+    const frame = try s.channel.receive(s.receive_buffer);
+    if (frame.len != 1 + ping_length or frame[0] != @backingInt(Type.ping)) return error.BadMessage;
+    try s.send(.pong, frame[1..]);
+}
+
 /// Zeroes the session's keys and frees its buffers.
 pub fn deinit(s: *Session) void {
     s.channel.deinit();
