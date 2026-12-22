@@ -43,6 +43,9 @@ temp: []const u8,
 needs: ?[]const u8,
 device: ?[]const u8,
 settings: ?[]const u8,
+/// The file it reads and the one its finished output replaces, only compared with those of other jobs.
+reads: ?[]const u8 = null,
+writes: ?[]const u8 = null,
 /// A client can make a `cut` when a device takes it.
 can_cut: bool = false,
 cut: ?Cut = null,
@@ -71,6 +74,8 @@ pub fn fromObject(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fi
         .needs = try readRaw(arena, obj, "needs"),
         .device = try fields.optionalString(obj, "device", diag),
         .settings = try readRaw(arena, obj, "settings"),
+        .reads = try fields.optionalString(obj, "reads", diag),
+        .writes = try fields.optionalString(obj, "writes", diag),
         .can_cut = try fields.optionalBoolean(obj, "can_cut", diag) orelse false,
     };
 }
@@ -117,6 +122,8 @@ pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
     job.needs = try dupeOptional(a, src.needs);
     job.device = try dupeOptional(a, src.device);
     job.settings = try dupeOptional(a, src.settings);
+    job.reads = try dupeOptional(a, src.reads);
+    job.writes = try dupeOptional(a, src.writes);
     job.running_on = try dupeOptional(a, src.running_on);
     job.error_text = try dupeOptional(a, src.error_text);
     if (src.cut) |cut| job.cut = .{ .path = try a.dupe(u8, cut.path), .ready = cut.ready };
@@ -135,6 +142,15 @@ pub fn isUnderway(job: *const Job) bool {
 /// Whether it is, or was when it got `done`, on the device `name`.
 pub fn isOn(job: *const Job, name: []const u8) bool {
     return if (job.running_on) |on| std.mem.eql(u8, on, name) else false;
+}
+
+/// Whether one of the two writes a file the other one reads or writes, so they can't go in any order.
+pub fn sharesFile(job: *const Job, other: *const Job) bool {
+    return samePath(job.writes, other.reads) or samePath(job.reads, other.writes) or samePath(job.writes, other.writes);
+}
+
+fn samePath(a: ?[]const u8, b: ?[]const u8) bool {
+    return a != null and b != null and std.mem.eql(u8, a.?, b.?);
 }
 
 /// Whether it was queued with URL headers that a restart lost.
@@ -204,11 +220,12 @@ pub fn setError(job: *Job, gpa: Allocator, text: []const u8) Allocator.Error!voi
     job.error_text = try arena.allocator().dupe(u8, text);
 }
 
-/// Sets `settings` to a copy of `text`, on a job made by `clone`.
-pub fn setSettings(job: *Job, gpa: Allocator, text: []const u8) Allocator.Error!void {
+/// Sets `settings` to a copy of `text` and `writes` to one of `path` if there is one, on a job made by `clone`.
+pub fn setSettings(job: *Job, gpa: Allocator, text: []const u8, path: ?[]const u8) Allocator.Error!void {
     var arena = job.memory.promote(gpa);
     defer job.memory = arena.state;
     job.settings = try arena.allocator().dupe(u8, text);
+    if (path) |new| job.writes = try arena.allocator().dupe(u8, new);
 }
 
 /// Writes the job as an object in `queue.json`, without its headers.
@@ -230,6 +247,14 @@ pub fn write(job: *const Job, jw: *Stringify) Stringify.Error!void {
         try jw.write(device);
     }
     if (job.settings) |settings| try writeRawField(jw, "settings", settings);
+    if (job.reads) |path| {
+        try jw.objectField("reads");
+        try jw.write(path);
+    }
+    if (job.writes) |path| {
+        try jw.objectField("writes");
+        try jw.write(path);
+    }
     if (job.can_cut) {
         try jw.objectField("can_cut");
         try jw.write(true);
@@ -338,6 +363,22 @@ test "a job with a path input writes the documented fields" {
     try expectWritten(&job,
         \\{"id":"a","owner":7,"args":["ffmpeg","-i","{input}","{output}"],"input":{"path":"/v/a.mkv"},"temp":"/t/a.tmp","device":"phone","state":"waiting","held":false,"held_by":null,"claimed":null,"running_on":null,"pid":null,"error":null}
     );
+}
+
+test "the files a job reads and writes are saved and read back" {
+    const gpa = std.testing.allocator;
+    var job = try test_util.job(gpa,
+        \\{"id":"a","owner":7,"args":[],"input":{"path":"/v/a.mkv"},"temp":"t","reads":"/v/a.mkv","writes":"/v/b.mkv"}
+    );
+    defer job.deinit(gpa);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: Stringify = .{ .writer = &aw.writer };
+    try job.write(&jw);
+    var again = try test_util.job(gpa, aw.written());
+    defer again.deinit(gpa);
+    try std.testing.expectEqualStrings("/v/a.mkv", again.reads.?);
+    try std.testing.expectEqualStrings("/v/b.mkv", again.writes.?);
 }
 
 test "settings and needs keep their text, numbers included" {

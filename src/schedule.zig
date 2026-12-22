@@ -84,7 +84,7 @@ pub const Plan = struct {
 
 /// One pass over the queue. Fails every waiting job no slot can ever render, and those only unreachable ones
 /// could for `grace_s`. Then every free slot, in order, takes the first waiting job it can render that isn't
-/// held or pinned elsewhere, unless the queue is paused. `list_known` is false until Tachytome sent its
+/// held, pinned elsewhere or blocked by an earlier one, unless the queue is paused. `list_known` is false until Tachytome sent its
 /// devices, a pinned job waits for that. The starts live in `arena`.
 pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, list_known: bool, grace_s: u32, now_ms: i64) Allocator.Error!Plan {
     var starts: std.ArrayList(Start) = .empty;
@@ -92,6 +92,11 @@ pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, li
     var waiting: std.ArrayList(Candidate) = .empty;
     for (q.jobs.items, 0..) |*job, i| {
         if (job.state != .waiting or job.held_by != null) continue;
+        if (q.isBlocked(i)) {
+            // It waits for a job, not for a device.
+            job.out_of_reach_ms = null;
+            continue;
+        }
         if (!list_known and job.device != null and !isLocal(job.device.?)) continue;
         const needs: ?Needs = parseNeeds(arena, job.needs) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -283,6 +288,43 @@ test "a slot takes the first waiting job it can render, skipping held, pinned an
     const unknown: Slot = .{ .name = "phone", .caps = .{} };
     try t.expectStarts(&.{ t.local(), unknown }, &.{.{ .slot = 0, .job = 4 }});
     try std.testing.expectEqual(Job.State.waiting, t.q.jobs.items[3].state);
+}
+
+test "a job waits for the ones before it that share a file with it, the others go on" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", ",\"reads\":\"/clip\",\"writes\":\"/a\"");
+    try t.add("b", ",\"reads\":\"/b\",\"writes\":\"/clip\"");
+    try t.add("c", ",\"reads\":\"/clip\",\"writes\":\"/c\"");
+    try t.add("d", ",\"reads\":\"/b\",\"writes\":\"/d\"");
+    try t.add("e", ",\"reads\":\"/e\",\"writes\":\"/d\"");
+    const slots = [_]Slot{ t.local(), t.phone(), t.local(), t.local() };
+    const jobs = t.q.jobs.items;
+    try t.expectStarts(&slots, &.{ .{ .slot = 0, .job = 0 }, .{ .slot = 1, .job = 3 } });
+    for ([_]Job.State{ .rendering, .downloading, .done }) |state| {
+        jobs[0].state = state;
+        try t.expectStarts(&slots, &.{.{ .slot = 0, .job = 3 }});
+    }
+    jobs[0].state = .waiting;
+    jobs[0].held_by = 1;
+    try t.expectStarts(&slots, &.{.{ .slot = 0, .job = 3 }});
+    jobs[0].state = .failed;
+    try t.expectStarts(&slots, &.{ .{ .slot = 0, .job = 1 }, .{ .slot = 1, .job = 3 } });
+}
+
+test "a job that waits for another one doesn't run out of time to reach a device" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", ",\"reads\":\"/clip\"");
+    try t.add("b", ",\"writes\":\"/clip\"");
+    t.q.jobs.items[0].state = .rendering;
+    var away = t.phone();
+    away.is_unreachable = true;
+    away.free = false;
+    try std.testing.expect(!(try t.pass(&.{away}, 1000)).failed);
+    try std.testing.expect(!(try t.pass(&.{away}, 200_000)).failed);
+    t.q.jobs.items[0].state = .failed;
+    try std.testing.expect(!(try t.pass(&.{away}, 200_000)).failed);
 }
 
 test "free slots take jobs in list order, busy ones are skipped, and no job goes twice" {

@@ -85,7 +85,7 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `hello`                       | `ffmpeg`                                                | A client started, `ffmpeg` is the program it builds commands for.           |
 | `submit`                      | a Job, `at` (index, end if missing)                     | Queues a job.                                                               |
 | `replace`                     | a Job                                                   | Swaps a job for an edited one with the same `id`, restarting it if it runs. |
-| `settings`                    | `id`, `settings`                                        | Swaps only a job's `settings`, in any state, a running job keeps going.     |
+| `settings`                    | `id`, `settings`, `writes`                              | Swaps only `settings`, and `writes` if given, a running job keeps going.    |
 | `cancel`                      | `id`                                                    | Stops the job wherever it is, deletes its temp output, drops it.            |
 | `move`                        | `id`, `at`                                              | Moves a waiting job.                                                        |
 | `hold`, `unhold`              | `id`                                                    | Never started while held, until `unhold` or its client goes away.           |
@@ -121,6 +121,8 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `device`   | Pinned device name, or missing for any.                                                                                                                    |
 | `can_cut`  | True when a client can make a smaller input of just the cut, see Cutting. Missing is false.                                                                |
 | `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                                                                           |
+| `reads`    | Its source, missing for a URL. Only compared byte by byte, so Tachytome sends one spelling per file.                                                       |
+| `writes`   | The final output, same spelling, see Shared files.                                                                                                         |
 
 A job with URL headers can't survive a daemon restart, it comes back `failed` with `error: "headers"`, Tachytome queues it again.
 
@@ -189,13 +191,21 @@ Both add the same rule and share the record `firewall` in the state dir: `ufw <p
 ## Scheduling
 
 - One job per device at a time, `local` included. A device renders either its own job or one of a host, whichever came first, a host whose job came too late puts it back in line.
-- When a device is free, it takes the first waiting job that isn't held, isn't pinned elsewhere, and whose `needs` it meets. Devices that are on are asked in list order.
+- When a device is free, it takes the first waiting job that isn't held, isn't pinned elsewhere, doesn't wait for another one (see Shared files), and whose `needs` it meets. Devices that are on are asked in list order.
 - A job no device in the list can meet, on or off, fails right away with `error: "encoder"`. One only devices that are off meet waits until one is turned on, one only offline devices meet waits for them and fails with `unreachable` after `grace`. That clock stops while the queue is paused.
 - A job whose `args` name other files stays on `local`, see Jobs on devices.
 - A device turned off gets no new job, it finishes the one it has.
 - Until a device's capabilities are known, jobs wait for it.
 - `queue_pause` stops handing out jobs, it doesn't touch running ones.
 - A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop`, once each time the device goes away, so resuming goes on with the others.
+
+### Shared files
+
+A job waits for every one before it that reads the file it writes, writes the file it reads, or writes the same file, by `reads` and `writes`. Jobs that only read the same file don't.
+- It waits until that one is gone from the queue, so also while it's held, paused, or `done` and not finished by a client.
+- A `failed` one isn't waited for.
+- Only jobs earlier in the queue count, so two never wait for each other. The other jobs go on past it.
+- Its `unreachable` clock doesn't run meanwhile.
 
 ## Finishing
 

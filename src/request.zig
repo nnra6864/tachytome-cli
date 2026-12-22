@@ -54,10 +54,11 @@ pub const Move = struct {
     at: usize,
 };
 
-/// New `settings` for a job, as JSON text.
+/// New `settings` for a job, as JSON text, and its new output if that changed.
 pub const Settings = struct {
     id: []const u8,
     text: []const u8,
+    writes: ?[]const u8,
 };
 
 /// The client makes the cut of a job at `path`.
@@ -175,6 +176,7 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         .settings => .{ .settings = .{
             .id = try fields.string(obj, "id", diag),
             .text = try std.json.Stringify.valueAlloc(arena, try fields.required(obj, "settings", diag), .{}),
+            .writes = try fields.optionalString(obj, "writes", diag),
         } },
         .cancel => .{ .cancel = try fields.string(obj, "id", diag) },
         .move => .{ .move = .{
@@ -290,6 +292,10 @@ test "settings carries an id and the settings as text" {
     defer req.deinit();
     try std.testing.expectEqualStrings("j1", req.body.settings.id);
     try std.testing.expectEqualStrings("{\"output_file\":\"/o/b.mkv\",\"total_frames\":60}", req.body.settings.text);
+    try std.testing.expectEqual(@as(?[]const u8, null), req.body.settings.writes);
+    var moved = try expectParsed("{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\",\"settings\":{},\"writes\":\"/o/c.mkv\"}");
+    defer moved.deinit();
+    try std.testing.expectEqualStrings("/o/c.mkv", moved.body.settings.writes.?);
     try expectFailure(error.MissingField, "settings", "{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\"}");
 }
 

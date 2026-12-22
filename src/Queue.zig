@@ -82,9 +82,10 @@ pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
 }
 
 /// Swaps only the job's `settings`, in any state, so a running render keeps going.
-pub fn setSettings(q: *Queue, gpa: Allocator, id: []const u8, text: []const u8) Error!bool {
+/// `writes` is its new output if that changed.
+pub fn setSettings(q: *Queue, gpa: Allocator, id: []const u8, text: []const u8, writes: ?[]const u8) Error!bool {
     const index = q.find(id) orelse return missing("settings", id);
-    try q.jobs.items[index].setSettings(gpa, text);
+    try q.jobs.items[index].setSettings(gpa, text, writes);
     return true;
 }
 
@@ -308,6 +309,16 @@ pub fn failLostHeaders(q: *Queue, gpa: Allocator) Error!bool {
         changed = true;
     }
     return changed;
+}
+
+/// Whether the job at `index` has to wait for one before it that shares a file with it. A `done` one still
+/// counts, its client hasn't moved the output yet, a failed one doesn't.
+pub fn isBlocked(q: *const Queue, index: usize) bool {
+    const job = &q.jobs.items[index];
+    for (q.jobs.items[0..index]) |*earlier| {
+        if (earlier.state != .failed and job.sharesFile(earlier)) return true;
+    }
+    return false;
 }
 
 /// Whether a job has `path` as its temp output.
@@ -549,10 +560,11 @@ test "setSettings swaps the settings and leaves a running job running" {
     var q = try testQueue(gpa, &.{"a"});
     defer q.deinit(gpa);
     q.jobs.items[0].state = .rendering;
-    try std.testing.expect(try q.setSettings(gpa, "a", "{\"output_file\":\"/o/b.mkv\"}"));
+    try std.testing.expect(try q.setSettings(gpa, "a", "{\"output_file\":\"/o/b.mkv\"}", "/o/b.mkv"));
+    try std.testing.expectEqualStrings("/o/b.mkv", q.jobs.items[0].writes.?);
     try std.testing.expectEqualStrings("{\"output_file\":\"/o/b.mkv\"}", q.jobs.items[0].settings.?);
     try std.testing.expectEqual(.rendering, q.jobs.items[0].state);
-    try std.testing.expect(!try q.setSettings(gpa, "nope", "{}"));
+    try std.testing.expect(!try q.setSettings(gpa, "nope", "{}", null));
 }
 
 test "retry sends a failed job to the end, waiting, without its error" {

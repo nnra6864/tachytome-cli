@@ -67,7 +67,7 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         },
         .submit => |s| try q.submit(gpa, &s.job, s.at),
         .replace => |job| try q.replace(gpa, &job),
-        .settings => |set| try q.setSettings(gpa, set.id, set.text),
+        .settings => |set| try q.setSettings(gpa, set.id, set.text, set.writes),
         .cancel => |id| blk: {
             try hub.noteLeftover(id);
             break :blk q.cancel(gpa, id);
