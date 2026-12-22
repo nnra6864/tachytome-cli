@@ -281,6 +281,45 @@ With remote on, the daemon listens on `TACHYTOME_PORT`, else `23800`, while a pa
 CPace inputs: `CI` is `"tachytome pair"`, `sid`, `ADa` and `ADb` as above. Fields are `u16` LE length + bytes. Each side gives up after 10 s.
 A wrong tag closes the connection: the host reports `wrong_code`, the device closes the window.
 
+### Pairing by request
+
+Not built yet, see TODO. Pairing without typing a code, the code stays for when nobody is at the device.
+
+1. On the host the user picks a device's address, Tachytome sends `ask`.
+2. Both machines show the other's name and the same 6 digit number.
+3. Both users say if the numbers match. Two yeses pair them, one no, 2 minutes or a lost connection ends it. Nothing is stored before both said yes.
+
+Both have to answer: someone in the middle shows each side a different number, so a side that didn't look would pair with them.
+
+| Step           | Bytes                                                                                                                     |
+|----------------|---------------------------------------------------------------------------------------------------------------------------|
+| host -> device | The version hello, then `u8` kind: `2` request.                                                                           |
+| device -> host | `u8`: `0` go on, `2` another pairing or request runs, or one just ended. Anything but `0`, both close.                    |
+| host -> device | `Ea` (a fresh X25519 public key), the host's name.                                                                        |
+| device -> host | `Eb` (its own), the device's name, `C`.                                                                                   |
+| host -> device | `Na` (32 random bytes).                                                                                                   |
+| device -> host | `Nb` (32 random bytes). The host closes if it doesn't match `C`.                                                          |
+| host -> device | After the host's yes: the PSK + the host's id sealed with ChaCha20-Poly1305, key `K`, nonce 0, AD `T`.                    |
+| device -> host | After the device's yes and the step above: it stores the key, then sends its id sealed with `K`, nonce 1, AD `T`.         |
+
+- `C` is `SHA-256("tachytome request commit" ++ Nb ++ Ea ++ Eb ++ both names)`.
+- `T` is `SHA-512("tachytome request" ++ both version hellos ++ Ea ++ Eb ++ both names ++ Na ++ Nb)`.
+- The number is the first 8 bytes of `SHA-512("tachytome request number" ++ T)` as `u64` LE, modulo 1000000, shown with leading zeros.
+- `K` is `SHA-512("tachytome request key" ++ X25519(Ea, Eb) ++ T)[0..32]`. A shared secret of all zeros closes the connection.
+- Fields are `u16` LE length + bytes, in the hashes too. Each step up to `Nb` has 10 s.
+
+This is Bluetooth's numeric comparison. The device is bound to `Nb` by `C` before it sees `Na`, and the host sends `Na` before it sees `Nb`, so nobody in the middle can steer the two numbers to match: one blind guess in a million per request, and both users still have to say yes.
+
+- One request at a time, either way, and none while a code is shown. After one that didn't pair the device refuses new ones for 30 s, so nobody can keep asking.
+- A stranger who can reach the port can make a request show up, nothing more.
+- Names, ids and taken names work as with a code.
+- The daemon listens whenever remote is on, not only with a key or a window.
+
+Requests: `ask` with `address`, `ask_answer` with `id` and `yes`.
+`pairing.json` gets `request`: `{id, name, address, number, until, incoming, answered}` or null. `id` is random per request, an answer to one that's gone does nothing.
+`last` gets the errors `declined` and `expired`.
+`tachytome pair` shows the code and a request that comes in, answered with `y` or `n`, for a device without mpv.
+
 ### Ids
 
 `daemon/id.json`, `{"version": 1, "id": "<32 hex>"}`, 16 random bytes made on the first start. Peers learn it when pairing, inside the sealed messages, and keep it with the key.
