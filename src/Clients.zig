@@ -1,4 +1,5 @@
-//! The mpv clients on this machine. One is alive while `clients/<pid>` exists and was touched lately.
+//! The mpv clients on this machine. One is alive while `clients/<number>` exists and was touched lately. The number
+//! is only told apart from others, see Requests in doc/DESIGN.md, so a `pid` here isn't always one of a process.
 
 const std = @import("std");
 const constants = @import("constants.zig");

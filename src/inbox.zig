@@ -1,4 +1,4 @@
-//! `daemon/in/`, where Tachytome drops requests. Files are handled in name order and deleted.
+//! `daemon/in/`, where Tachytome drops requests. Files are handled in name order, and deleted once the queue is saved.
 
 const std = @import("std");
 const atomic_file = @import("atomic_file.zig");
@@ -11,17 +11,22 @@ const request = @import("request.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// Handles every request file in `dir` (opened with `.iterate`) in byte-wise name order and deletes it.
-/// A file that cannot be read or parsed is logged with the reason and deleted too. Names not ending in
-/// `.json` are temp names being written and are left alone.
-pub fn drain(io: Io, dir: Io.Dir, gpa: Allocator, hub: *Hub) void {
-    var names = collect(io, dir, gpa) catch |e| {
+/// Handles every request file in `dir` (opened with `.iterate`) in byte-wise name order and returns their names.
+/// Save the queue, then `delete` them: after a crash in between they are handled again, which changes nothing, the
+/// other way around a render would be lost. A file that cannot be read or parsed is logged with the reason and
+/// returned too. Names not ending in `.json` are temp names being written and are left alone.
+pub fn handle(io: Io, dir: Io.Dir, gpa: Allocator, hub: *Hub) Names {
+    const names = collect(io, dir, gpa) catch |e| {
         log.warn("cannot list {s}: {t}", .{ constants.in_dir_name, e });
-        return;
+        return .{};
     };
-    defer names.deinit(gpa);
+    for (names.items) |name| handleFile(io, dir, gpa, hub, name);
+    return names;
+}
+
+/// Deletes the handled requests `names` from `dir`.
+pub fn delete(io: Io, dir: Io.Dir, names: Names) void {
     for (names.items) |name| {
-        handleFile(io, dir, gpa, hub, name);
         dir.deleteFile(io, name) catch |e| switch (e) {
             error.FileNotFound => {},
             else => log.warn("cannot delete {s}: {t}", .{ name, e }),
@@ -120,6 +125,13 @@ fn handleFile(io: Io, dir: Io.Dir, gpa: Allocator, hub: *Hub, name: []const u8) 
     hub.handle(&req) catch |e| log.err("{s}: {t}, request lost", .{ name, e });
 }
 
+/// `handle` and `delete` without a queue to save, for tests.
+fn drain(io: Io, dir: Io.Dir, gpa: Allocator, hub: *Hub) void {
+    var names = handle(io, dir, gpa, hub);
+    defer names.deinit(gpa);
+    delete(io, dir, names);
+}
+
 fn writeFile(dir: Io.Dir, io: Io, name: []const u8, text: []const u8) !void {
     try dir.writeFile(io, .{ .sub_path = name, .data = text });
 }
@@ -144,6 +156,28 @@ test "requests are handled in name order and the files are deleted" {
     var names = try collect(io, tmp.dir, gpa);
     defer names.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), names.items.len);
+}
+
+test "a request stays until the queue is saved, and handling it again after a crash changes nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, io, "1-1-0.json", submit_head ++ "a\"}");
+    try writeFile(tmp.dir, io, "2-1-0.json", submit_head ++ "b\"}");
+    try writeFile(tmp.dir, io, "3-1-0.json", "{\"type\":\"cancel\",\"version\":1,\"client\":1,\"id\":\"b\"}");
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    for (0..2) |_| {
+        var names = handle(io, tmp.dir, gpa, &hub);
+        defer names.deinit(gpa);
+        try std.testing.expectEqual(3, names.items.len);
+        try std.testing.expectEqual(1, hub.queue.jobs.items.len);
+        try std.testing.expectEqualStrings("a", hub.queue.jobs.items[0].id);
+        for (names.items) |name| _ = try tmp.dir.statFile(io, name, .{});
+    }
+    drain(io, tmp.dir, gpa, &hub);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "1-1-0.json", .{}));
 }
 
 test "names sort bytewise" {

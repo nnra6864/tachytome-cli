@@ -155,7 +155,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         }
         const unix_ms = Io.Clock.real.now(io).toMilliseconds();
         if (client_checks.isDue(now_ms, unix_ms)) checkClients(io, gpa, dirs.clients, hub, unix_ms);
-        inbox.drain(io, dirs.in, gpa, hub);
+        takeRequests(io, gpa, dirs, hub);
         hub.deleteLeftovers(io);
         parts.local.poll(io, hub, dirs.jobs);
         parts.prober.poll(io, now_ms, hub);
@@ -266,6 +266,15 @@ fn copyBadQueue(io: Io, dir: Io.Dir, bytes: []const u8) !void {
         return e;
     };
     log.warn("cannot use every job in {s}, a copy is kept as {s}", .{ constants.queue_name, constants.queue_bad_name });
+}
+
+/// Handles the requests. The queue is saved before they are deleted, and before a job of theirs can start.
+fn takeRequests(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
+    var names = inbox.handle(io, dirs.in, gpa, hub);
+    defer names.deinit(gpa);
+    // The flag stays set, the rest of the tick goes by it.
+    if (names.items.len > 0 and hub.queue_dirty) saveFile(io, dirs.daemon, gpa, constants.queue_name, hub.queue.render(gpa));
+    inbox.delete(io, dirs.in, names);
 }
 
 /// Writes `queue.json`, `devices.json` and `remote.json` when they changed, each once. A failed write is logged, the next change retries.

@@ -57,7 +57,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 |-------------------------|--------|-----------------------------------------------------------------------------|
 | `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                               |
 | `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, rewritten every 2 s).       |
-| `daemon/clients/<pid>`  | Lua    | Touched every 5 s while that mpv runs, deleted on quit.                     |
+| `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.       |
 | `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes. |
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.  |
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                           |
@@ -71,13 +71,15 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 
 `daemon/` is `0700`, the daemon sets that on every start, whoever made the folder. On Windows it has the permissions of `%LOCALAPPDATA%`.
 Every file written for the other side is written to a temp name in the same folder and renamed, so a reader never sees half a file.
-The daemon reads `in/` every 250 ms and handles requests in file name order, Lua names them `<unix ms>-<pid>-<n>.json`.
+The daemon reads `in/` every 250 ms and handles requests in file name order, Lua names them `<unix ms>-<client>-<n>.json`.
+It saves `queue.json` before it deletes them, so a crash loses no render.
 Lua reads `queue.json` and status files on its existing 0.5 s timer, only when their mtime changed.
 A daemon whose `beat` is older than 10 s counts as not running, a client whose file is older than 15 s as gone.
 
 ### Requests
 
-Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua creates `clients/<pid>` before its `hello`.
+Every request has `type`, `version` (1) and `client`. Lua creates `clients/<client>` before its `hello`.
+`client` is a number below 2^32 of its own for every player, also for two in one process: `pid * 1000` plus a number below 1000. Where this file says pid of a client, it's that.
 `at` is 0-based, 0 the front, past the end clamps to the end. `submit` refuses an id already queued, `move` moves only `waiting` jobs, `replace` keeps `held`, `retry` refuses a job that failed with `headers`.
 
 | `type`                        | Fields                                                  | Does                                                                        |
