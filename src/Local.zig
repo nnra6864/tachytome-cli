@@ -515,7 +515,7 @@ test "a start after a killed daemon kills its leftover ffmpeg and puts the job f
         },
     });
     try r.tmp.dir.writeFile(r.io, .{ .sub_path = constants.queue_name, .data = aw.written() });
-    daemon.loadQueue(r.io, r.tmp.dir, &r.hub);
+    try daemon.loadQueue(r.io, r.tmp.dir, &r.hub);
 
     try std.testing.expect(!os_process.isRunning(r.io, pid, r.ffmpeg));
     const term = try orphan.wait(r.io);

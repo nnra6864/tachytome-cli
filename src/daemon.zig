@@ -78,7 +78,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     log.info("started, pid {d}, state dir {s}", .{ processId(), state });
     var hub = Hub.init(init.gpa, options.exit_when_idle);
     defer hub.deinit();
-    loadQueue(io, dir, &hub);
+    try loadQueue(io, dir, &hub);
     job_file.sweep(io, jobs_dir, &hub.queue);
     const path_env = init.environ_map.get("PATH") orelse init.environ_map.get("Path");
     var prober = Prober.init(init.gpa, path_env);
@@ -219,31 +219,37 @@ fn checkClients(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub, unix_ms:
     hub.releaseGone();
 }
 
-/// Reads `queue.json` into `hub`. A missing file is an empty queue, an unreadable one is logged and ignored.
+/// Reads `queue.json` into `hub`. A missing file is an empty queue, one that can't be used is kept as
+/// `queue.json.bad` and the queue starts empty. Fails when it can't be kept, the next save would replace it.
 /// Jobs left rendering here go back to the front, see `recovery.recover`, then jobs that lost their URL
 /// headers in the restart are failed.
-pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) void {
+pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) !void {
     const gpa = hub.gpa;
     const bytes = dir.readFileAlloc(io, constants.queue_name, gpa, .limited(constants.queue_max_bytes)) catch |e| {
-        if (e != error.FileNotFound) log.warn("cannot read {s}: {t}, starting empty", .{ constants.queue_name, e });
-        return;
+        if (e == error.FileNotFound) return;
+        return keepBadQueue(io, dir, e);
     };
     defer gpa.free(bytes);
-    var queue = Queue.parse(gpa, bytes) catch |e| {
-        log.warn("cannot use {s}: {t}, kept as {s}, starting empty", .{ constants.queue_name, e, constants.queue_bad_name });
-        dir.rename(constants.queue_name, dir, constants.queue_bad_name, io) catch |re| log.warn("cannot keep it: {t}", .{re});
-        return;
-    };
+    var queue = Queue.parse(gpa, bytes) catch |e| return keepBadQueue(io, dir, e);
     const recovered = recovery.recover(&queue, recovery.System{ .io = io });
     const lost = queue.failLostHeaders(gpa) catch |e| {
         queue.deinit(gpa);
-        log.err("cannot start the queue: {t}", .{e});
-        return;
+        return e;
     };
     hub.queue.deinit(gpa);
     hub.queue = queue;
     hub.queue_dirty = recovered or lost;
     log.info("{d} jobs read from {s}", .{ queue.jobs.items.len, constants.queue_name });
+}
+
+/// Out of memory says nothing about the file, so it stays where it is.
+fn keepBadQueue(io: Io, dir: Io.Dir, reason: anyerror) !void {
+    if (reason == error.OutOfMemory) return reason;
+    dir.rename(constants.queue_name, dir, constants.queue_bad_name, io) catch |e| {
+        log.err("cannot use {s}: {t}, and cannot keep it as {s}", .{ constants.queue_name, reason, constants.queue_bad_name });
+        return e;
+    };
+    log.warn("cannot use {s}: {t}, kept as {s}, starting empty", .{ constants.queue_name, reason, constants.queue_bad_name });
 }
 
 /// Writes `queue.json`, `devices.json` and `remote.json` when they changed, each once. A failed write is logged, the next change retries.
@@ -318,7 +324,7 @@ test "a restart fails jobs that lost their headers and saves that" {
     try tmp.dir.writeFile(io, .{ .sub_path = constants.queue_name, .data = headers_queue });
     var hub = Hub.init(gpa, false);
     defer hub.deinit();
-    loadQueue(io, tmp.dir, &hub);
+    try loadQueue(io, tmp.dir, &hub);
     try std.testing.expect(hub.queue.paused);
     try std.testing.expectEqual(@import("Job.zig").State.failed, hub.queue.jobs.items[0].state);
     try std.testing.expect(hub.queue_dirty);
@@ -336,15 +342,36 @@ test "a missing or broken queue.json starts empty, a broken one is kept aside" {
     defer tmp.cleanup();
     var hub = Hub.init(gpa, false);
     defer hub.deinit();
-    loadQueue(io, tmp.dir, &hub);
+    try loadQueue(io, tmp.dir, &hub);
     try std.testing.expect(hub.queue.isEmpty());
     try std.testing.expect(!hub.queue_dirty);
     try tmp.dir.writeFile(io, .{ .sub_path = constants.queue_name, .data = "{\"version\":" });
-    loadQueue(io, tmp.dir, &hub);
+    try loadQueue(io, tmp.dir, &hub);
     try std.testing.expect(hub.queue.isEmpty());
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("{\"version\":", try tmp.dir.readFile(io, constants.queue_bad_name, &buf));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_name, .{}));
+}
+
+test "a queue.json that can't be read is kept aside, one that can't be kept stops the start" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    // Reading a folder fails for root too, unlike a file without permissions.
+    try tmp.dir.createDirPath(io, constants.queue_name ++ "/inside");
+    try loadQueue(io, tmp.dir, &hub);
+    try std.testing.expect(hub.queue.isEmpty());
+    _ = try tmp.dir.statFile(io, constants.queue_bad_name ++ "/inside", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_name, .{}));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = constants.queue_name, .data = "{" });
+    if (loadQueue(io, tmp.dir, &hub)) |_| return error.TestUnexpectedResult else |_| {}
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("{", try tmp.dir.readFile(io, constants.queue_name, &buf));
 }
 
 test "files are written only when something changed" {

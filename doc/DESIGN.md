@@ -126,7 +126,7 @@ A job with URL headers can't survive a daemon restart, it comes back `failed` wi
 ### queue.json
 
 `version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `held_by` (pid of the client that holds it or null), `claimed` (pid or null, who finishes it or makes its cut), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, and `cut`: `{path, ready}` once a client makes one.
-A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty.
+A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty. If it can't be kept either, the daemon doesn't start.
 
 | `state`       | Means                                                                |
 |---------------|----------------------------------------------------------------------|
