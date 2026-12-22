@@ -5,8 +5,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Ask = @import("Ask.zig");
 const constants = @import("constants.zig");
+const firewall = @import("firewall.zig");
 const inbox = @import("inbox.zig");
 const pairing_file = @import("pairing_file.zig");
+const remote = @import("remote.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
 
@@ -87,6 +89,8 @@ pub fn run(init: std.process.Init) !u8 {
     var dir = try Io.Dir.cwd().openDir(io, daemon_path, .{});
     defer dir.close(io);
 
+    // Before the code, which only lasts 2 minutes.
+    if (remote.read(io, dir)) try firewall.offer(io, gpa, dir, init.environ_map.get(constants.port_env));
     const start_s = Io.Clock.real.now(io).toSeconds();
     if (!daemonRuns(io, gpa, dir)) {
         try startDaemon(io);

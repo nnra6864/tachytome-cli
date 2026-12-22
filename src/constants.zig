@@ -36,6 +36,9 @@ pub const pairing_name = "pairing.json";
 /// Whether remote is on, see remote.zig.
 pub const remote_name = "remote.json";
 
+/// In the state dir itself, shared with Tachytome: the firewall rule that was added, or not to ask.
+pub const firewall_name = "firewall";
+
 /// Version of the remote file format.
 pub const remote_version: u32 = 1;
 

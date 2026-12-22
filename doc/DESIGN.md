@@ -178,6 +178,11 @@ While it's off:
 - A job a device had goes back in line right away, one only devices can render waits.
 - A render for a host goes on, the host fetches it once remote is on again.
 
+### Firewall
+
+`tachytome remote on`, and `tachytome pair` while remote is on, ask to let the port through when ufw or firewalld is on and has no rule from here yet, only at a terminal on Linux, with `never` to not ask again. `sudo` runs the commands, without it they are printed. Tachytome asks the same when remote is turned on, and in Devices while it's on.
+Both add the same rule and share the record `firewall` in the state dir: `ufw <port>`, `firewalld <port>` or `never`. Tachytome's uninstaller removes the rule by it.
+
 ## Scheduling
 
 - One job per device at a time, `local` included. A device renders either its own job or one of a host, whichever came first, a host whose job came too late puts it back in line.

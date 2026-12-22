@@ -1,8 +1,9 @@
-//! `tachytome remote on|off`: asks the running daemon, or stores it for the next one.
+//! `tachytome remote on|off`: asks the running daemon, or stores it for the next one. On also asks about the firewall.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const constants = @import("constants.zig");
+const firewall = @import("firewall.zig");
 const inbox = @import("inbox.zig");
 const pair_command = @import("pair_command.zig");
 const remote = @import("remote.zig");
@@ -29,5 +30,6 @@ pub fn run(init: std.process.Init, on: bool) !u8 {
         try remote.write(io, dir, on);
     }
     try Io.File.stdout().writeStreamingAll(io, if (on) "Remote is on\n" else "Remote is off\n");
+    if (on) try firewall.offer(io, gpa, dir, init.environ_map.get(constants.port_env));
     return 0;
 }

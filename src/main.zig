@@ -65,6 +65,7 @@ test {
     std.testing.refAllDecls(@import("errands.zig"));
     std.testing.refAllDecls(@import("ffmpeg_output.zig"));
     std.testing.refAllDecls(@import("fields.zig"));
+    std.testing.refAllDecls(@import("firewall.zig"));
     std.testing.refAllDecls(@import("Guest.zig"));
     std.testing.refAllDecls(@import("Guests.zig"));
     std.testing.refAllDecls(@import("Hosts.zig"));
