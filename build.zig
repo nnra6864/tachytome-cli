@@ -1,18 +1,20 @@
 const std = @import("std");
 
+/// What a release has a binary for, named `tachytome-<os>-<arch>`.
+const release_targets = [_]std.Target.Query{
+    .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl },
+    .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl },
+    .{ .cpu_arch = .x86_64, .os_tag = .windows },
+    .{ .cpu_arch = .aarch64, .os_tag = .windows },
+    .{ .cpu_arch = .x86_64, .os_tag = .macos },
+    .{ .cpu_arch = .aarch64, .os_tag = .macos },
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const exe = b.addExecutable(.{
-        .name = "tachytome",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    if (target.result.os.tag == .windows) exe.subsystem = .windows;
+    const exe = addDaemon(b, target, optimize, null);
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -37,4 +39,29 @@ pub fn build(b: *std.Build) void {
     const itest = b.addTest(.{ .root_module = itest_module, .filters = filters });
     const itest_step = b.step("itest", "Run end-to-end tests of the built daemon, needs ffmpeg on PATH");
     itest_step.dependOn(&b.addRunArtifact(itest).step);
+
+    const release_step = b.step("release", "Build the binaries of a release into zig-out/release");
+    for (release_targets) |query| {
+        const daemon = addDaemon(b, b.resolveTargetQuery(query), .ReleaseSafe, true);
+        const install = b.addInstallArtifact(daemon, .{
+            .dest_dir = .{ .override = .{ .custom = "release" } },
+            .dest_sub_path = b.fmt("tachytome-{t}-{t}{s}", .{ query.os_tag.?, query.cpu_arch.?, if (query.os_tag == .windows) ".exe" else "" }),
+            .pdb_dir = .disabled,
+        });
+        release_step.dependOn(&install.step);
+    }
+}
+
+fn addDaemon(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: ?bool) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = "tachytome",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        }),
+    });
+    if (target.result.os.tag == .windows) exe.subsystem = .windows;
+    return exe;
 }

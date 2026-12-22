@@ -1,0 +1,40 @@
+on:
+  push:
+    tags: ["*"]
+
+jobs:
+  release:
+    runs-on: alpine
+    env:
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+      SERVER: ${{ github.server_url }}
+      ZIG: zig-x86_64-linux-0.17.1
+      ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+    steps:
+      - name: Install deps
+        run: apk add --no-cache curl git jq tar xz
+
+      - name: Get the source
+        run: git clone --depth 1 --branch "$TAG" "$SERVER/$REPO.git" source
+
+      - name: Check that the tag is the version in build.zig.zon
+        run: grep -qF ".version = \"$TAG\"," source/build.zig.zon
+
+      - name: Get Zig
+        run: |
+          curl -fsSLO --retry 3 "https://ziglang.org/download/0.17.1/$ZIG.tar.xz"
+          echo "$ZIG_SHA256  $ZIG.tar.xz" | sha256sum -c
+          tar -xJf "$ZIG.tar.xz"
+
+      - name: Build
+        run: |
+          cd source
+          "../$ZIG/zig" build release
+          cd zig-out/release
+          sha256sum tachytome-* > SHA256SUMS
+
+      - name: Attach to the release
+        env:
+          TOKEN: ${{ github.token }}
+        run: sh source/.forgejo/publish.sh source/zig-out/release/*

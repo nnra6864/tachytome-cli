@@ -75,7 +75,7 @@ Done when: a loopback test sees a device go `idle`, `offline` after it's killed,
 Done when: a loopback test renders a generated clip through two daemons, survives a dropped connection mid upload, mid render and mid download, and a requeued job's old copy is cancelled on reconnect.
 
 ## 9. Releases
-- [ ] A Forgejo workflow on git.nnstdios.com builds every target in DESIGN's Platforms on a tag push and attaches them to the release, like Tachytome's `.forgejo/workflows/`.
+- [x] A Forgejo workflow on git.nnstdios.com builds every target in DESIGN's Platforms on a tag push and attaches them to the release, like Tachytome's `.forgejo/workflows/`.
 
 ## Later, not urgent
 - [x] `rename` request: a device's key and entry take a new name, e.g. two Termux phones both called `localhost`.
@@ -86,6 +86,7 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] `remote`: a switch, off by default, without which nothing listens or is dialed, from Tachytome or `tachytome remote on|off`.
 
 ## Loose ends
+- [ ] The release workflow ran step by step in a container, not on the real runner yet, check the first tag.
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.
 - [ ] A pairing `last` from the same unix second as the daemon's start counts as fresh.
 - [ ] One `zig build test` run failed right after the port change, the last test running was the log rotation test. 38 runs since passed, find it if it fails again.
