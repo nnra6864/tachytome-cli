@@ -3,6 +3,8 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 
+const Io = std.Io;
+
 /// Errors from `resolve`.
 pub const Error = error{ NoHomeDir, OutOfMemory };
 
@@ -32,6 +34,13 @@ pub fn resolve(gpa: std.mem.Allocator, os_tag: std.Target.Os.Tag, env: anytype) 
 fn get(env: anytype, key: []const u8) ?[]const u8 {
     const value = env.get(key) orelse return null;
     return if (value.len == 0) null else value;
+}
+
+/// Keeps other users out of `dir`, also when it was there with wider permissions. It has to be opened with
+/// `iterate`. Does nothing on Windows, where only the user can open what is under `%LOCALAPPDATA%`.
+pub fn makePrivate(io: Io, dir: Io.Dir) !void {
+    if (!@hasDecl(Io.File.Permissions, "fromMode")) return;
+    try dir.setPermissions(io, .fromMode(0o700));
 }
 
 const TestEnv = struct {
@@ -87,4 +96,19 @@ test "linux falls back to HOME/.local/state" {
     try expectResolved("/home/a/.local/state/tachytome", .linux, &.{ .{ "XDG_STATE_HOME", "" }, .{ "HOME", "/home/a" } });
     try expectResolved("/home/a/.local/state/tachytome", .freebsd, &.{.{ "HOME", "/home/a" }});
     try std.testing.expectError(error.NoHomeDir, resolve(std.testing.allocator, .linux, TestEnv{ .pairs = &.{} }));
+}
+
+test "a folder others could open becomes 0700, its parent stays" {
+    if (!@hasDecl(Io.File.Permissions, "toMode")) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o755));
+    try tmp.dir.createDirPath(io, "daemon");
+    var dir = try tmp.dir.openDir(io, "daemon", .{ .iterate = true });
+    defer dir.close(io);
+    try dir.setPermissions(io, .fromMode(0o755));
+    try makePrivate(io, dir);
+    try std.testing.expectEqual(@as(u32, 0o700), (try dir.stat(io)).permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o755), (try tmp.dir.stat(io)).permissions.toMode() & 0o777);
 }

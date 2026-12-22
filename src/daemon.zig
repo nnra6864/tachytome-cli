@@ -53,7 +53,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     const daemon_path = try std.fmt.allocPrint(init.gpa, "{s}{c}{s}", .{ state, Io.Dir.path.sep, constants.daemon_dir_name });
     defer init.gpa.free(daemon_path);
     try Io.Dir.cwd().createDirPath(io, daemon_path);
-    var dir = try Io.Dir.cwd().openDir(io, daemon_path, .{});
+    var dir = try Io.Dir.cwd().openDir(io, daemon_path, .{ .iterate = true });
     defer dir.close(io);
     try dir.createDirPath(io, constants.in_dir_name);
     try dir.createDirPath(io, constants.clients_dir_name);
@@ -76,6 +76,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     defer log.deinit();
     signals.install();
     log.info("started, pid {d}, state dir {s}", .{ processId(), state });
+    state_dir.makePrivate(io, dir) catch |e| log.warn("other users may be able to read {s}: {t}", .{ daemon_path, e });
     var hub = Hub.init(init.gpa, options.exit_when_idle);
     defer hub.deinit();
     try loadQueue(io, dir, &hub);

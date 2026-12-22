@@ -69,6 +69,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.     |
 | `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                  |
 
+`daemon/` is `0700`, the daemon sets that on every start, whoever made the folder. On Windows it has the permissions of `%LOCALAPPDATA%`.
 Every file written for the other side is written to a temp name in the same folder and renamed, so a reader never sees half a file.
 The daemon reads `in/` every 250 ms and handles requests in file name order, Lua names them `<unix ms>-<pid>-<n>.json`.
 Lua reads `queue.json` and status files on its existing 0.5 s timer, only when their mtime changed.

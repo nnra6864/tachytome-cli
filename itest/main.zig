@@ -27,6 +27,14 @@ test "an h264 job renders, is claimed and acked, and the temp is left alone" {
     try h.stop();
 }
 
+test "the daemon folder is closed to other users, also when it was there before" {
+    var h = try Harness.start();
+    defer h.deinit();
+    try h.waitPortOpen(23800);
+    const info = try std.Io.Dir.cwd().statFile(h.io, h.daemon_dir, .{});
+    try std.testing.expectEqual(@as(u32, 0o700), info.permissions.toMode() & 0o777);
+}
+
 test "a job whose ffmpeg fails is failed with a log" {
     var h = try Harness.start();
     defer h.deinit();
