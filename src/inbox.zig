@@ -82,6 +82,14 @@ pub fn writeStay(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32) !void {
     try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
 }
 
+/// Asks the running daemon `daemon_pid` to stop.
+pub fn writeStop(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, daemon_pid: u32) !void {
+    var name_buf: [64]u8 = undefined;
+    var body_buf: [96]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"type\":\"stop\",\"version\":{d},\"client\":{d},\"pid\":{d}}}\n", .{ constants.request_version, pid, daemon_pid });
+    try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
+}
+
 /// Asks a running daemon to open a pairing window.
 pub fn writePairCode(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32) !void {
     var name_buf: [64]u8 = undefined;

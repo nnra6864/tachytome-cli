@@ -34,7 +34,7 @@ pub const PairingWant = union(enum) {
     error_is: []const u8,
 };
 
-const Kind = enum { daemon, daemon_hello, pair_command };
+const Kind = enum { daemon, daemon_hello, pair_command, terminal };
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -63,6 +63,12 @@ pub fn startOnPort(port: u16) !Harness {
 /// Runs `tachytome pair` (listening on `port`) in a fresh state dir with no daemon, its output goes to `pair.out`.
 pub fn startPairCommand(port: u16) !Harness {
     return begin(port, .pair_command);
+}
+
+/// Runs `tachytome` in a terminal of its own in a fresh state dir with no daemon, its output goes to `pair.out`.
+/// Needs `script` of util-linux.
+pub fn startInTerminal() !Harness {
+    return begin(null, .terminal);
 }
 
 fn begin(port: ?u16, kind: Kind) !Harness {
@@ -108,13 +114,14 @@ fn spawnDaemon(h: *Harness, state_home: []const u8) !std.process.Child {
     try env.put("XDG_STATE_HOME", state_home);
     var port_buf: [8]u8 = undefined;
     if (h.port) |port| try env.put("TACHYTOME_PORT", try std.fmt.bufPrint(&port_buf, "{d}", .{port}));
-    if (h.kind == .pair_command) {
+    if (h.kind == .pair_command or h.kind == .terminal) {
         const out_path = try h.path("pair.out");
         defer h.gpa.free(out_path);
         const out = try std.Io.Dir.cwd().createFile(h.io, out_path, .{});
         defer out.close(h.io);
+        const in_terminal: []const []const u8 = &.{ "script", "-qefc", build_options.daemon_path, "/dev/null" };
         return std.process.spawn(h.io, .{
-            .argv = &.{ build_options.daemon_path, "pair" },
+            .argv = if (h.kind == .terminal) in_terminal else &.{ build_options.daemon_path, "pair" },
             .environ_map = &env,
             .stdin = .pipe,
             .stdout = .{ .file = out },
@@ -270,7 +277,7 @@ pub fn countJobs(h: *Harness, id: []const u8) !usize {
 /// Kills a daemon that is still running, then frees everything.
 pub fn deinit(h: *Harness) void {
     h.kill();
-    if (h.kind == .pair_command) h.stopBackground();
+    if (h.kind == .pair_command or h.kind == .terminal) h.stopBackground();
     h.gpa.free(h.daemon_dir);
     h.gpa.free(h.root);
     h.tmp.cleanup();
@@ -636,6 +643,26 @@ pub fn answerRequest(h: *Harness, id: []const u8, yes: bool) !void {
     const fields = try std.fmt.allocPrint(h.gpa, "\"id\":\"{s}\",\"yes\":{}", .{ id, yes });
     defer h.gpa.free(fields);
     try h.send("ask_answer", fields);
+}
+
+/// Presses `keys` in the terminal.
+pub fn press(h: *Harness, keys: []const u8) !void {
+    const stdin = h.child.stdin orelse return error.NoInput;
+    try stdin.writeStreamingAll(h.io, keys);
+}
+
+/// Closes the terminal without a goodbye.
+pub fn closeTerminal(h: *Harness) void {
+    h.kill();
+}
+
+/// The pid in `daemon.json`.
+pub fn daemonPid(h: *Harness) !i64 {
+    const text = try h.readDaemonFile("daemon.json");
+    defer h.gpa.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
+    defer parsed.deinit();
+    return parsed.value.object.get("pid").?.integer;
 }
 
 /// Types `line` into `tachytome pair`.

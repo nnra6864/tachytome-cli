@@ -1,12 +1,14 @@
 //! tachytome, the daemon that renders Tachytome's cuts on other devices.
 
 const std = @import("std");
+const attach = @import("attach.zig");
 const cli = @import("cli.zig");
 const console = @import("console.zig");
 const daemon = @import("daemon.zig");
 const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
 const remote_command = @import("remote_command.zig");
+const Terminal = @import("Terminal.zig");
 
 /// Runs what the command line asks for, see `cli.parse`.
 pub fn main(init: std.process.Init) !u8 {
@@ -35,6 +37,9 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .daemon => |options| {
             log.init(init.io, !options.exit_when_idle);
+            if (!options.exit_when_idle) {
+                if (attached(init)) |code| return code;
+            }
             return daemon.run(init, options) catch |e| {
                 log.err("cannot start: {t}", .{e});
                 return 1;
@@ -43,7 +48,18 @@ pub fn main(init: std.process.Init) !u8 {
     }
 }
 
+/// The exit code of `tachytome` in a terminal, null when the daemon has to run right here.
+fn attached(init: std.process.Init) ?u8 {
+    const terminal = (Terminal.open(init.io) catch null) orelse return null;
+    defer terminal.close();
+    return attach.run(init, &terminal) catch |e| {
+        log.err("cannot attach: {t}", .{e});
+        return 1;
+    };
+}
+
 test {
+    std.testing.refAllDecls(@import("attach.zig"));
     std.testing.refAllDecls(@import("Ask.zig"));
     std.testing.refAllDecls(@import("asking.zig"));
     std.testing.refAllDecls(@import("atomic_file.zig"));
@@ -81,6 +97,7 @@ test {
     std.testing.refAllDecls(@import("Listener.zig"));
     std.testing.refAllDecls(@import("Local.zig"));
     std.testing.refAllDecls(@import("log.zig"));
+    std.testing.refAllDecls(@import("LogTail.zig"));
     std.testing.refAllDecls(@import("Noise.zig"));
     std.testing.refAllDecls(@import("os_process.zig"));
     std.testing.refAllDecls(@import("Outgoing.zig"));
@@ -109,6 +126,7 @@ test {
     std.testing.refAllDecls(@import("status.zig"));
     std.testing.refAllDecls(@import("StderrTail.zig"));
     std.testing.refAllDecls(@import("tcp.zig"));
+    std.testing.refAllDecls(@import("Terminal.zig"));
     std.testing.refAllDecls(@import("test_util.zig"));
     std.testing.refAllDecls(@import("Window.zig"));
     std.testing.refAllDecls(@import("wire.zig"));

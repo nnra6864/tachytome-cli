@@ -886,3 +886,66 @@ test "tachytome pair asks about a request, and a y there and a yes from the host
     try host.waitPairing(.paired);
     shown.stopBackground();
 }
+
+const ctrl_c = "\x03";
+
+test "tachytome in a terminal starts a daemon, d leaves it running, and Ctrl+C in the next one stops it" {
+    var h = try Harness.startInTerminal();
+    defer h.deinit();
+    errdefer h.dumpLog();
+    try h.waitOutput("Started, d detach, Ctrl+C stop");
+    try h.waitOutput("remote is on");
+    try h.press("d");
+    try std.testing.expectEqual(0, try h.waitExit());
+    try h.waitOutput("Detached, it keeps running");
+    const daemon = try h.daemonPid();
+    try h.send("stop", "\"pid\":1");
+    try h.sleep(1000);
+    try std.testing.expect(h.pidAlive(daemon));
+
+    try h.restart();
+    try h.waitOutput("Attached, d detach, Ctrl+C stop");
+    try h.waitOutput("remote is on");
+    try std.testing.expectEqual(daemon, try h.daemonPid());
+    try h.press(ctrl_c);
+    try std.testing.expectEqual(0, try h.waitExit());
+    try h.waitOutput("info stopped");
+    try h.waitDead(daemon);
+}
+
+test "a closed terminal leaves the daemon running" {
+    var h = try Harness.startInTerminal();
+    defer h.deinit();
+    errdefer h.dumpLog();
+    try h.waitOutput("remote is on");
+    const daemon = try h.daemonPid();
+    h.closeTerminal();
+    try h.sleep(1500);
+    try std.testing.expect(h.pidAlive(daemon));
+}
+
+test "Ctrl+C asks while it renders, the render starts over with the next daemon" {
+    var h = try Harness.startInTerminal();
+    defer h.deinit();
+    errdefer h.dumpLog();
+    try h.waitOutput("remote is on");
+    const daemon = try h.daemonPid();
+    const input = try slowInput(&h);
+    defer h.gpa.free(input);
+    const temp = try h.path("temp.mkv");
+    defer h.gpa.free(temp);
+    try h.touchClient();
+    try h.submit("a", &slow, input, temp, null);
+    try h.waitFor("a", .running_pid);
+    const ffmpeg = try h.jobPid("a");
+    // The status follows the queue a moment later.
+    try h.sleep(1000);
+    try h.press(ctrl_c);
+    try h.waitOutput("It's rendering, press Ctrl+C again to stop it");
+    try std.testing.expect(h.pidAlive(ffmpeg));
+    try h.press(ctrl_c);
+    try std.testing.expectEqual(0, try h.waitExit());
+    try h.waitDead(daemon);
+    try h.waitDead(ffmpeg);
+    try std.testing.expectEqual(1, try h.countJobs("a"));
+}

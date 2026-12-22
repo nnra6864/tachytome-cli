@@ -18,7 +18,7 @@ Then add the machine in Tachytome's Devices, `s-s` `D`, and say yes on both. Whe
 
 | Command                    | Does                                                              |
 |----------------------------|-------------------------------------------------------------------|
-| `tachytome`                | Runs until you stop it.                                           |
+| `tachytome`                | Starts it or attaches to it, `d` detaches, Ctrl+C stops it.       |
 | `tachytome remote on\|off` | Lets paired machines connect, off by default.                     |
 | `tachytome pair`           | Shows a code to pair with, or asks about a machine that wants to. |
 

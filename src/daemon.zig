@@ -142,16 +142,19 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
 fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
+    var was_rendering = false;
     var client_checks: ClientChecks = .{};
     var cuts: Cuts = .{};
     defer cuts.deinit(gpa);
     var first = true;
     while (!signals.stopRequested()) {
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
-        if (first or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
+        const is_rendering = hub.isRendering();
+        if (first or is_rendering != was_rendering or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
             const unix = Io.Clock.real.now(io).toSeconds();
-            status.write(io, dirs.daemon, pid, parts.pairing.port, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
+            status.write(io, dirs.daemon, pid, parts.pairing.port, unix, is_rendering) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
             last_beat_ms = now_ms;
+            was_rendering = is_rendering;
         }
         const unix_ms = Io.Clock.real.now(io).toMilliseconds();
         if (client_checks.isDue(now_ms, unix_ms)) checkClients(io, gpa, dirs.clients, hub, unix_ms);
@@ -167,6 +170,15 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
+        if (hub.stop_pid) |stop_pid| {
+            hub.stop_pid = null;
+            // One left for a daemon that was already gone must not stop this one.
+            if (stop_pid == pid) {
+                log.info("asked to stop", .{});
+                signals.requestStop();
+                continue;
+            }
+        }
         if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
             log.info("idle for {d} s, exiting", .{@divTrunc(constants.idle_exit_ms, 1000)});
             signals.requestStop();

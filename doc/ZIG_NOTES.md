@@ -105,3 +105,6 @@ Zig is pre-1.0 and its std changes between releases, so training data is often s
 - **`std.json` needs a default for every field that may be left out:** `Stringify` with `emit_null_optional_fields = false` skips nulls, and parsing that back fails with `MissingField` for a `?T` field without `= null`.
 - **Fixed ports in tests can still run side by side on Linux:** `unshare -rn sh -c 'ip link set lo up && zig build itest -Dtest-filter=...'` gives each run its own loopback.
 - **`std.atomic.Value(E)` needs an enum with a tag type:** a plain `enum { a, b }` is "extern structs cannot contain fields of type"; write `enum(u8)`.
+- **`std.posix.tcgetpgrp` doesn't compile for macOS:** `std.c` has no `tcgetpgrp`, declare `extern "c" fn tcgetpgrp(fd: c_int) c_int`.
+- **Array repetition `**` is gone:** use `@splat` and a loop.
+- **Wine runs the console code but not the daemon** (a file call it lacks). It needs the null driver without a display: `wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d null`.

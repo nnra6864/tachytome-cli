@@ -40,6 +40,7 @@ pub const Type = enum {
     rename,
     remote,
     stay,
+    stop,
 };
 
 /// A job to queue and where. Index 0 is the front, `at` is the end when missing.
@@ -125,6 +126,8 @@ pub const Body = union(Type) {
     /// On or off.
     remote: bool,
     stay,
+    /// The pid of the daemon to stop.
+    stop: u32,
 };
 
 /// Why a request file was refused. For `UnknownType` the diagnostic holds the type, otherwise the field.
@@ -221,6 +224,7 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         } },
         .remote => .{ .remote = try fields.boolean(obj, "on", diag) },
         .stay => .stay,
+        .stop => .{ .stop = try fields.int(u32, obj, "pid", diag) },
     };
 }
 
@@ -297,6 +301,13 @@ test "settings carries an id and the settings as text" {
     defer moved.deinit();
     try std.testing.expectEqualStrings("/o/c.mkv", moved.body.settings.writes.?);
     try expectFailure(error.MissingField, "settings", "{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\"}");
+}
+
+test "stop carries the pid of the daemon" {
+    var req = try expectParsed("{\"type\":\"stop\",\"version\":1,\"client\":7,\"pid\":42}");
+    defer req.deinit();
+    try std.testing.expectEqual(@as(u32, 42), req.body.stop);
+    try expectFailure(error.MissingField, "pid", "{\"type\":\"stop\",\"version\":1,\"client\":7}");
 }
 
 test "replace carries a job" {

@@ -31,6 +31,8 @@ list_changed: bool = false,
 /// Whether this machine talks to others, see remote.zig. Change it with `setRemote`.
 remote: bool = false,
 remote_dirty: bool = false,
+/// The pid a `stop` request named, the main loop stops if it is its own.
+stop_pid: ?u32 = null,
 /// Temp outputs of failed jobs that were cancelled, `deleteLeftovers` deletes them.
 leftovers: std.ArrayList([]u8) = .empty,
 /// Set by the daemon, pairing requests are only logged without it.
@@ -93,6 +95,10 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         },
         .stay => blk: {
             hub.idle.stay();
+            break :blk false;
+        },
+        .stop => |pid| blk: {
+            hub.stop_pid = pid;
             break :blk false;
         },
         .pair => |pair| blk: {

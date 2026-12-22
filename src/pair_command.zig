@@ -229,10 +229,11 @@ fn parseAnswer(line: []const u8) Ask.Answer {
 pub fn daemonRuns(io: Io, gpa: std.mem.Allocator, dir: Io.Dir) bool {
     const text = dir.readFileAlloc(io, constants.status_name, gpa, .limited(file_max_bytes)) catch return false;
     defer gpa.free(text);
-    return status.isRunning(gpa, text, Io.Clock.real.now(io).toSeconds());
+    return status.running(gpa, text, Io.Clock.real.now(io).toSeconds()) != null;
 }
 
-fn waitForDaemon(io: Io, gpa: std.mem.Allocator, dir: Io.Dir) !bool {
+/// Waits a moment for a daemon that was just started, false when it never ran.
+pub fn waitForDaemon(io: Io, gpa: std.mem.Allocator, dir: Io.Dir) !bool {
     const started_ms = Io.Clock.awake.now(io).toMilliseconds();
     while (Io.Clock.awake.now(io).toMilliseconds() - started_ms <= constants.pair_start_wait_ms) {
         if (daemonRuns(io, gpa, dir)) return true;
@@ -243,7 +244,7 @@ fn waitForDaemon(io: Io, gpa: std.mem.Allocator, dir: Io.Dir) !bool {
 
 /// Starts this executable with no arguments, detached: its own process group on POSIX so a closing
 /// terminal's Ctrl+C does not reach it, no console window on Windows. Not waited for, it outlives us.
-fn startDaemon(io: Io) !void {
+pub fn startDaemon(io: Io) !void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try std.process.executablePath(io, &path_buf);
     _ = try std.process.spawn(io, .{

@@ -34,14 +34,30 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 
 | Command                      | Does                                                                                   |
 |------------------------------|----------------------------------------------------------------------------------------|
-| `tachytome`                  | Runs the daemon until stopped. What autostart and users run.                           |
+| `tachytome`                  | In a terminal attaches, see Attaching. Else runs the daemon until stopped.             |
 | `tachytome --exit-when-idle` | Same, but exits after 60 s with no live client and no job left. What Tachytome starts. |
 | `tachytome pair`             | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.         |
 | `tachytome remote on\|off`   | Turns remote on or off, see Remote. For machines without mpv open.                     |
 
 Tachytome starts `tachytome --exit-when-idle` in the background when no daemon runs.
-A plain `tachytome` started while an idle-exit one runs sends it `stay` and exits, so it stops exiting when idle.
+A plain `tachytome` started while an idle-exit one runs sends it `stay`, so it stops exiting when idle, and exits unless it's in a terminal.
 Any other argument prints usage and exits 2.
+
+### Attaching
+
+`tachytome` in a terminal starts a daemon in the background if none runs, sends `stay`, and shows the last 20 lines of `daemon.log` and every new one.
+
+| Does            | Then                                                                                               |
+|-----------------|----------------------------------------------------------------------------------------------------|
+| `d`             | Detaches, the daemon keeps running, also one that would have exited when idle.                     |
+| Terminal closes | Same.                                                                                              |
+| Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves. |
+| Any other key   | Shows the keys.                                                                                    |
+
+- Autostart, a job in a shell's background and redirected output are no terminal, the daemon runs right there.
+- If none can be started in the background it runs right there too, which prints why.
+- It ends when the daemon does, by itself or because something else stopped it.
+- The Windows build isn't a console program, so a shell doesn't wait for it and keeps the keyboard. There it opens a window of its own, if a shell started it.
 
 ## Files (Lua <-> local daemon)
 
@@ -56,7 +72,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | Path                    | Writer | What                                                                        |
 |-------------------------|--------|-----------------------------------------------------------------------------|
 | `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                               |
-| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, rewritten every 2 s).       |
+| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`.    |
 | `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.       |
 | `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes. |
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.  |
@@ -74,6 +90,7 @@ Every file written for the other side is written to a temp name in the same fold
 The daemon reads `in/` every 250 ms and handles requests in file name order, Lua names them `<unix ms>-<client>-<n>.json`.
 It saves `queue.json` before it deletes them, so a crash loses no render.
 Lua reads `queue.json` and status files on its existing 0.5 s timer, only when their mtime changed.
+`rendering` is whether this machine renders, for itself or for a host.
 A daemon whose `beat` is older than 10 s counts as not running, a client whose file is older than 15 s as gone.
 
 ### Requests
@@ -109,6 +126,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `rename`                      | `name`, `to`                                            | Calls a device, or a host paired with this one, `to`, see Keys.             |
 | `remote`                      | `on`                                                    | Turns remote on or off, see Remote.                                         |
 | `stay`                        |                                                         | Stop exiting when idle.                                                     |
+| `stop`                        | `pid`                                                   | Stops the daemon with that `pid`, another one ignores it.                   |
 
 ### Job
 

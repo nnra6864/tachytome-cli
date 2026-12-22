@@ -121,6 +121,15 @@ pub const clock_jump_ms: i64 = 1000;
 /// With `--exit-when-idle`, the daemon exits after this long with no client and no job.
 pub const idle_exit_ms: i64 = 60 * 1000;
 
+/// Lines of the log `tachytome` shows of a daemon that already ran.
+pub const attach_lines: usize = 20;
+
+/// Ctrl+C stops a rendering daemon when it's pressed again within this long.
+pub const attach_again_ms: i64 = 10 * 1000;
+
+/// A daemon whose `beat` is old for this long is gone.
+pub const attach_gone_ms: i64 = 5 * 1000;
+
 /// Default of the `grace` option of Tachytome, until a `devices` request says otherwise.
 pub const default_grace_s: u32 = 60;
 
