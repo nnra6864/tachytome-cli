@@ -93,7 +93,7 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `retry`                       | `id`                                                    | A `failed` job goes back to the end of the queue.                           |
 | `claim`                       | `id`                                                    | This client finishes a `done` job, see Finishing.                           |
 | `ack`                         | `id`                                                    | The client finished the job, the daemon drops it.                           |
-| `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | The device list from Tachytome's config, in order, `local` included.        |
+| `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | Tachytome's device list, in order, `local` included.                        |
 | `pair`                        | `address`, `code`                                       | Pairs with the device at `address`.                                         |
 | `pair_code`                   |                                                         | Opens pairing on this machine for 2 minutes, see Pairing.                   |
 | `pair_keep`                   | `to`                                                    | Stores the key of a device whose name was taken, see pairing.json.          |
