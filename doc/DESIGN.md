@@ -426,4 +426,4 @@ Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Wind
 - Until Tachytome 3.0.0 is out it is 0.0.x, test builds that promise nothing. Its 3.0.0 is released right before Tachytome's.
 - `version` in `build.zig.zon` is the one place it is set. Pushing a tag with that exact version, e.g. `0.0.1`, runs `.forgejo/workflows/release.yaml`, any other tag fails.
 - `zig build release` makes `zig-out/release/tachytome-<os>-<arch>` for every target above, `.exe` on Windows. The workflow attaches them and `SHA256SUMS` to the tag's release on Forgejo and on GitHub, one made by hand keeps its text.
-- GitHub is where users download from. It needs the `GH_TOKEN` secret on Forgejo, a fine-grained token with Contents read and write on this repo only.
+- Tachytome downloads it from the server it was installed from, GitHub by default. Releasing there needs the `GH_TOKEN` secret on Forgejo, a fine-grained token with Contents read and write on this repo only.
