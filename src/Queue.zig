@@ -24,6 +24,8 @@ pub const headers_error = "headers";
 
 jobs: std.ArrayList(Job) = .empty,
 paused: bool = false,
+/// Set by `parse` when it left jobs out, the next save would lose them.
+incomplete: bool = false,
 
 /// Frees every job.
 pub fn deinit(q: *Queue, gpa: Allocator) void {
@@ -357,17 +359,20 @@ pub fn parse(gpa: Allocator, bytes: []const u8) ParseError!Queue {
     for (try fields.array(root, "jobs", &diag), 0..) |item, i| {
         if (item != .object) {
             log.warn("{s}: job {d} is not an object, left out", .{ constants.queue_name, i });
+            q.incomplete = true;
             continue;
         }
         const job = Job.fromSaved(parsed.arena.allocator(), item.object, &diag) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 log.warn("{s}: job {d} left out, {t} in {s}", .{ constants.queue_name, i, e, diag.field });
+                q.incomplete = true;
                 continue;
             },
         };
         if (q.find(job.id) != null) {
             log.warn("{s}: job {s} is there twice, second left out", .{ constants.queue_name, job.id });
+            q.incomplete = true;
             continue;
         }
         var copy = try job.clone(gpa);
@@ -695,6 +700,7 @@ test "parse refuses bad files and leaves out bad jobs" {
     );
     defer q.deinit(gpa);
     try expectOrder(&q, &.{"ok"});
+    try std.testing.expect(q.incomplete);
 }
 
 test "every state in the design is read back" {

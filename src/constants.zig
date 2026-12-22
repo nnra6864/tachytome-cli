@@ -87,7 +87,7 @@ pub const request_max_bytes: usize = 8 * 1024 * 1024;
 /// The queue file Tachytome reads.
 pub const queue_name = "queue.json";
 
-/// Where an unreadable `queue.json` is kept instead of being overwritten.
+/// Where a `queue.json` that can't be read, or only in part, is kept instead of being overwritten.
 pub const queue_bad_name = "queue.json.bad";
 
 /// Version written to `queue.json`.

@@ -221,7 +221,8 @@ fn checkClients(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub, unix_ms:
 }
 
 /// Reads `queue.json` into `hub`. A missing file is an empty queue, one that can't be used is kept as
-/// `queue.json.bad` and the queue starts empty. Fails when it can't be kept, the next save would replace it.
+/// `queue.json.bad` and the queue starts empty. One with some bad jobs is copied there and the good ones load.
+/// Fails when it can't be kept, the next save would replace it.
 /// Jobs left rendering here go back to the front, see `recovery.recover`, then jobs that lost their URL
 /// headers in the restart are failed.
 pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) !void {
@@ -232,6 +233,11 @@ pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) !void {
     };
     defer gpa.free(bytes);
     var queue = Queue.parse(gpa, bytes) catch |e| return keepBadQueue(io, dir, e);
+    const incomplete = queue.incomplete;
+    if (incomplete) copyBadQueue(io, dir, bytes) catch |e| {
+        queue.deinit(gpa);
+        return e;
+    };
     const recovered = recovery.recover(&queue, recovery.System{ .io = io });
     const lost = queue.failLostHeaders(gpa) catch |e| {
         queue.deinit(gpa);
@@ -239,7 +245,7 @@ pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) !void {
     };
     hub.queue.deinit(gpa);
     hub.queue = queue;
-    hub.queue_dirty = recovered or lost;
+    hub.queue_dirty = recovered or lost or incomplete;
     log.info("{d} jobs read from {s}", .{ queue.jobs.items.len, constants.queue_name });
 }
 
@@ -251,6 +257,15 @@ fn keepBadQueue(io: Io, dir: Io.Dir, reason: anyerror) !void {
         return e;
     };
     log.warn("cannot use {s}: {t}, kept as {s}, starting empty", .{ constants.queue_name, reason, constants.queue_bad_name });
+}
+
+/// Before recovery, which may delete files the queue names.
+fn copyBadQueue(io: Io, dir: Io.Dir, bytes: []const u8) !void {
+    atomic_file.write(io, dir, constants.queue_bad_name, bytes) catch |e| {
+        log.err("cannot use every job in {s}, and cannot keep a copy as {s}", .{ constants.queue_name, constants.queue_bad_name });
+        return e;
+    };
+    log.warn("cannot use every job in {s}, a copy is kept as {s}", .{ constants.queue_name, constants.queue_bad_name });
 }
 
 /// Writes `queue.json`, `devices.json` and `remote.json` when they changed, each once. A failed write is logged, the next change retries.
@@ -352,6 +367,37 @@ test "a missing or broken queue.json starts empty, a broken one is kept aside" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("{\"version\":", try tmp.dir.readFile(io, constants.queue_bad_name, &buf));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_name, .{}));
+}
+
+test "a queue.json with one bad job is copied aside and the good jobs load, one that can't be copied stops the start" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text =
+        \\{"version":1,"paused":true,"jobs":[{"id":"bad","state":"flying"},
+        \\{"id":"ok","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"waiting"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = constants.queue_name, .data = text });
+    try tmp.dir.createDirPath(io, constants.queue_bad_name ++ "/inside");
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    if (loadQueue(io, tmp.dir, &hub)) |_| return error.TestUnexpectedResult else |_| {}
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(text, try tmp.dir.readFile(io, constants.queue_name, &buf));
+
+    try tmp.dir.deleteTree(io, constants.queue_bad_name);
+    try loadQueue(io, tmp.dir, &hub);
+    try std.testing.expect(hub.queue.paused);
+    try std.testing.expectEqual(1, hub.queue.jobs.items.len);
+    try std.testing.expectEqualStrings("ok", hub.queue.jobs.items[0].id);
+    try std.testing.expectEqualStrings(text, try tmp.dir.readFile(io, constants.queue_bad_name, &buf));
+
+    // Saved without the bad job, so the next start doesn't write over the copy again.
+    saveChanged(io, tmp.dir, &hub);
+    try tmp.dir.deleteFile(io, constants.queue_bad_name);
+    try loadQueue(io, tmp.dir, &hub);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_bad_name, .{}));
 }
 
 test "a queue.json that can't be read is kept aside, one that can't be kept stops the start" {
