@@ -52,7 +52,7 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
             .free = remote.state == .idle and hub.queue.runningOn(entry.name) == null and if (targets[i]) |link| link.isFree() else false,
             .is_unreachable = remote.is_unreachable,
         };
-        if (config.on_unreachable == .stop and slots[i].on and remote.is_unreachable and !remote.paused_queue and !hub.queue.paused) {
+        if (config.on_unreachable == .stop and hub.queue.hasWaiting() and slots[i].on and remote.is_unreachable and !remote.paused_queue and !hub.queue.paused) {
             // Once per outage, so resuming the queue goes on with the others.
             remote.paused_queue = true;
             log.warn("queue paused, device {s} can't be reached", .{entry.name});
@@ -139,7 +139,6 @@ test "an unreachable device pauses the queue once per outage with unreachable st
     _ = try hub.devices.set(gpa, .{ .list = &list });
     hub.devices.remotes[0].paired = true;
     _ = hub.devices.apply(gpa, "phone", .{ .is_unreachable = true });
-    _ = try hub.queue.submit(gpa, &job, null);
     const tick = struct {
         fn tick(h: *Hub, l: *Local, dir: Io.Dir) bool {
             run(std.testing.io, h, l, null, dir, 0);
@@ -149,6 +148,8 @@ test "an unreachable device pauses the queue once per outage with unreachable st
     try std.testing.expect(!tick(&hub, &local, tmp.dir));
 
     _ = try hub.devices.set(gpa, .{ .list = &list, .on_unreachable = .stop });
+    try std.testing.expect(!tick(&hub, &local, tmp.dir));
+    _ = try hub.queue.submit(gpa, &job, null);
     try std.testing.expect(tick(&hub, &local, tmp.dir));
     _ = hub.queue.setPaused(false);
     try std.testing.expect(!tick(&hub, &local, tmp.dir));

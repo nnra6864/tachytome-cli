@@ -217,7 +217,7 @@ Both add the same rule and share the record `firewall` in the state dir: `ufw <p
 - A device turned off gets no new job, it finishes the one it has.
 - Until a device's capabilities are known, jobs wait for it.
 - `queue_pause` stops handing out jobs, it doesn't touch running ones.
-- A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop`, once each time the device goes away, so resuming goes on with the others.
+- A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop` and a job waits, once each time the device goes away, so resuming goes on with the others.
 
 ### Shared files
 

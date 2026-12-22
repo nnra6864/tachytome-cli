@@ -334,6 +334,12 @@ pub fn isEmpty(q: *const Queue) bool {
     return q.jobs.items.len == 0;
 }
 
+/// True while a job waits for a machine to render it.
+pub fn hasWaiting(q: *const Queue) bool {
+    for (q.jobs.items) |*job| if (job.state == .waiting) return true;
+    return false;
+}
+
 /// The JSON of `queue.json`, caller frees.
 pub fn render(q: *const Queue, gpa: Allocator) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
