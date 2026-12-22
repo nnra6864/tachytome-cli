@@ -115,6 +115,9 @@ pub const cut_claim_wait_ms: i64 = 20 * 1000;
 /// How often the client files are checked.
 pub const clients_check_interval_ms: i64 = 1000;
 
+/// The wall clock going ahead by more than this between two ticks means the machine slept or the time was set.
+pub const clock_jump_ms: i64 = 1000;
+
 /// With `--exit-when-idle`, the daemon exits after this long with no client and no job.
 pub const idle_exit_ms: i64 = 60 * 1000;
 

@@ -141,7 +141,7 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
 fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
-    var last_clients_ms: i64 = 0;
+    var client_checks: ClientChecks = .{};
     var cuts: Cuts = .{};
     defer cuts.deinit(gpa);
     var first = true;
@@ -152,10 +152,8 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
             status.write(io, dirs.daemon, pid, parts.pairing.port, unix) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
             last_beat_ms = now_ms;
         }
-        if (first or now_ms - last_clients_ms >= constants.clients_check_interval_ms) {
-            checkClients(io, gpa, dirs.clients, hub, Io.Clock.real.now(io).toMilliseconds());
-            last_clients_ms = now_ms;
-        }
+        const unix_ms = Io.Clock.real.now(io).toMilliseconds();
+        if (client_checks.isDue(now_ms, unix_ms)) checkClients(io, gpa, dirs.clients, hub, unix_ms);
         inbox.drain(io, dirs.in, gpa, hub);
         parts.local.poll(io, hub, dirs.jobs);
         parts.prober.poll(io, now_ms, hub);
@@ -192,12 +190,32 @@ fn pollDevices(io: Io, dir: Io.Dir, now_ms: i64, hub: *Hub, parts: Parts) void {
     if (parts.pairing.has_keys and !is_default) parts.default_prober.poll(io, now_ms, hub);
 }
 
+/// When the client files are looked at. After the wall clock jumped every file looks old, so the clients get
+/// time to touch theirs again first.
+const ClientChecks = struct {
+    next_ms: ?i64 = null,
+    offset_ms: i64 = 0,
+
+    /// Call every tick with the awake and the wall clock.
+    fn isDue(checks: *ClientChecks, now_ms: i64, unix_ms: i64) bool {
+        const offset_ms = unix_ms - now_ms;
+        const jumped = offset_ms - checks.offset_ms > constants.clock_jump_ms;
+        checks.offset_ms = offset_ms;
+        if (checks.next_ms) |next_ms| {
+            if (jumped) checks.next_ms = now_ms + constants.client_stale_ms;
+            if (jumped or now_ms < next_ms) return false;
+        }
+        checks.next_ms = now_ms + constants.clients_check_interval_ms;
+        return true;
+    }
+};
+
 fn checkClients(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub, unix_ms: i64) void {
     hub.clients.refresh(gpa, io, dir, unix_ms) catch |e| {
         log.warn("cannot read {s}: {t}", .{ constants.clients_dir_name, e });
         return;
     };
-    hub.releaseGoneClaims();
+    hub.releaseGone();
 }
 
 /// Reads `queue.json` into `hub`. A missing file is an empty queue, an unreadable one is logged and ignored.
@@ -346,6 +364,19 @@ test "files are written only when something changed" {
     try tmp.dir.deleteFile(io, constants.queue_name);
     saveChanged(io, tmp.dir, &hub);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.queue_name, .{}));
+}
+
+test "after the machine slept the clients get time to touch their files" {
+    const unix: i64 = 1_700_000_000_000;
+    var checks: ClientChecks = .{};
+    try std.testing.expect(checks.isDue(1000, unix));
+    try std.testing.expect(!checks.isDue(1250, unix + 250));
+    try std.testing.expect(checks.isDue(2000, unix + 1000));
+    // An hour asleep, the awake clock stood still.
+    const later = unix + 3_600_000;
+    try std.testing.expect(!checks.isDue(3000, later));
+    try std.testing.expect(!checks.isDue(17_999, later + 14_999));
+    try std.testing.expect(checks.isDue(18_000, later + 15_000));
 }
 
 test "a claim is released once its client file goes stale" {

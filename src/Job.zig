@@ -47,7 +47,8 @@ settings: ?[]const u8,
 can_cut: bool = false,
 cut: ?Cut = null,
 state: State = .waiting,
-held: bool = false,
+/// Pid of the client that keeps it from starting while it edits it.
+held_by: ?u32 = null,
 claimed: ?u32 = null,
 running_on: ?[]const u8 = null,
 /// Pid of the ffmpeg rendering it here, so a restart can find one that outlived the daemon.
@@ -79,7 +80,8 @@ pub fn fromSaved(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fie
     var job = try fromObject(arena, obj, diag);
     const state_text = try fields.string(obj, "state", diag);
     job.state = std.meta.stringToEnum(State, state_text) orelse return fields.fail(diag, "state", error.WrongType);
-    job.held = try fields.optionalBoolean(obj, "held", diag) orelse false;
+    // Older versions saved only `held`, nobody could release that one any more.
+    job.held_by = try fields.optionalInt(u32, obj, "held_by", diag);
     job.claimed = try fields.optionalInt(u32, obj, "claimed", diag);
     job.running_on = try fields.optionalString(obj, "running_on", diag);
     job.pid = try fields.optionalInt(u32, obj, "pid", diag);
@@ -239,7 +241,9 @@ pub fn write(job: *const Job, jw: *Stringify) Stringify.Error!void {
     try jw.objectField("state");
     try jw.write(@tagName(job.state));
     try jw.objectField("held");
-    try jw.write(job.held);
+    try jw.write(job.held_by != null);
+    try jw.objectField("held_by");
+    try jw.write(job.held_by);
     try jw.objectField("claimed");
     try jw.write(job.claimed);
     try jw.objectField("running_on");
@@ -332,7 +336,7 @@ test "a job with a path input writes the documented fields" {
     );
     defer job.deinit(std.testing.allocator);
     try expectWritten(&job,
-        \\{"id":"a","owner":7,"args":["ffmpeg","-i","{input}","{output}"],"input":{"path":"/v/a.mkv"},"temp":"/t/a.tmp","device":"phone","state":"waiting","held":false,"claimed":null,"running_on":null,"pid":null,"error":null}
+        \\{"id":"a","owner":7,"args":["ffmpeg","-i","{input}","{output}"],"input":{"path":"/v/a.mkv"},"temp":"/t/a.tmp","device":"phone","state":"waiting","held":false,"held_by":null,"claimed":null,"running_on":null,"pid":null,"error":null}
     );
 }
 
@@ -374,14 +378,14 @@ test "a job without headers was not queued with any" {
 test "fromSaved reads the daemon's own fields back" {
     const gpa = std.testing.allocator;
     const text =
-        \\{"id":"a","owner":1,"args":["f"],"input":{"url":"https://x/v","had_headers":true},"temp":"t","state":"done","held":true,"claimed":9,"running_on":"local","pid":321,"error":"x"}
+        \\{"id":"a","owner":1,"args":["f"],"input":{"url":"https://x/v","had_headers":true},"temp":"t","state":"done","held":true,"held_by":8,"claimed":9,"running_on":"local","pid":321,"error":"x"}
     ;
     var parsed = try std.json.parseFromSlice(Value, gpa, text, fields.parse_options);
     defer parsed.deinit();
     var diag: fields.Diagnostic = .{};
     const job = try fromSaved(parsed.arena.allocator(), parsed.value.object, &diag);
     try std.testing.expectEqual(State.done, job.state);
-    try std.testing.expect(job.held);
+    try std.testing.expectEqual(@as(?u32, 8), job.held_by);
     try std.testing.expectEqual(@as(?u32, 9), job.claimed);
     try std.testing.expectEqualStrings("local", job.running_on.?);
     try std.testing.expectEqual(@as(?u32, 321), job.pid);

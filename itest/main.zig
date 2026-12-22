@@ -138,6 +138,28 @@ test "a held waiting job is never started until unheld" {
     try std.testing.expectEqual(frames, try h.countFrames(temp));
 }
 
+test "a held job starts once the client that held it is gone, also over a restart" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const input = try h.makeInput("in.mkv");
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+
+    try h.send("queue_pause", "");
+    try h.submit("h2", &.{ "ffmpeg", "-y", "-i", "{input}", "-c:v", "libx264", "-preset", "ultrafast", "{output}" }, input, temp, null);
+    try h.waitFor("h2", .{ .state = "waiting" });
+    try h.send("hold", "\"id\":\"h2\"");
+    try h.send("queue_resume", "");
+    try h.sleep(1000);
+    try h.restart();
+    try h.sleep(1500);
+    try h.waitFor("h2", .{ .state = "waiting" });
+    try h.leaveClient();
+    try h.waitFor("h2", .{ .state = "done" });
+    try std.testing.expectEqual(frames, try h.countFrames(temp));
+}
+
 test "queue_pause keeps a submitted job waiting until queue_resume" {
     var h = try Harness.start();
     defer h.deinit();

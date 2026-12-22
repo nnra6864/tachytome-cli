@@ -91,7 +91,7 @@ pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, li
     var failed = false;
     var waiting: std.ArrayList(Candidate) = .empty;
     for (q.jobs.items, 0..) |*job, i| {
-        if (job.state != .waiting or job.held) continue;
+        if (job.state != .waiting or job.held_by != null) continue;
         if (!list_known and job.device != null and !isLocal(job.device.?)) continue;
         const needs: ?Needs = parseNeeds(arena, job.needs) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -124,7 +124,7 @@ pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, li
 /// Whether a waiting job is there that isn't held.
 pub fn anyWaiting(q: *const Queue) bool {
     for (q.jobs.items) |job| {
-        if (job.state == .waiting and !job.held) return true;
+        if (job.state == .waiting and job.held_by == null) return true;
     }
     return false;
 }
@@ -279,7 +279,7 @@ test "a slot takes the first waiting job it can render, skipping held, pinned an
     try t.add("ok", ",\"needs\":{\"encoder\":\"libx264\",\"features\":[\"setts\"]},\"device\":\"local\"");
     try t.add("later", "");
     t.q.jobs.items[0].state = .rendering;
-    t.q.jobs.items[1].held = true;
+    t.q.jobs.items[1].held_by = 1;
     const unknown: Slot = .{ .name = "phone", .caps = .{} };
     try t.expectStarts(&.{ t.local(), unknown }, &.{.{ .slot = 0, .job = 4 }});
     try std.testing.expectEqual(Job.State.waiting, t.q.jobs.items[3].state);
@@ -333,7 +333,7 @@ test "a job waits while a device that is off or not known yet might meet it, a h
     var t = try TestQueue.init();
     defer t.deinit();
     try t.add("held", needs_av1);
-    t.q.jobs.items[0].held = true;
+    t.q.jobs.items[0].held_by = 1;
     try t.add("av1", needs_av1);
     const unknown: Slot = .{ .name = "phone", .caps = .{}, .on = false };
     try std.testing.expect(!(try t.pass(&.{ t.local(), unknown }, 0)).failed);

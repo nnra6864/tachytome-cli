@@ -49,7 +49,7 @@ pub fn submit(q: *Queue, gpa: Allocator, job: *const Job, at: ?usize) Error!bool
     var copy = try job.clone(gpa);
     errdefer copy.deinit(gpa);
     copy.state = .waiting;
-    copy.held = false;
+    copy.held_by = null;
     copy.claimed = null;
     copy.running_on = null;
     copy.pid = null;
@@ -68,7 +68,7 @@ pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
     };
     var copy = try job.clone(gpa);
     copy.state = .waiting;
-    copy.held = q.jobs.items[index].held;
+    copy.held_by = q.jobs.items[index].held_by;
     copy.claimed = null;
     copy.running_on = null;
     copy.pid = null;
@@ -108,12 +108,21 @@ pub fn move(q: *Queue, id: []const u8, at: usize) bool {
     return true;
 }
 
-/// Sets or clears `held`.
-pub fn setHeld(q: *Queue, id: []const u8, held: bool) bool {
-    const index = q.find(id) orelse return missing(if (held) "hold" else "unhold", id);
+/// Keeps the job from starting while `client` is alive, the last client to hold it counts.
+pub fn hold(q: *Queue, client: u32, id: []const u8) bool {
+    const index = q.find(id) orelse return missing("hold", id);
     const job = &q.jobs.items[index];
-    if (job.held == held) return false;
-    job.held = held;
+    if (job.held_by == client) return false;
+    job.held_by = client;
+    return true;
+}
+
+/// Lets the job start again, whoever holds it.
+pub fn unhold(q: *Queue, id: []const u8) bool {
+    const index = q.find(id) orelse return missing("unhold", id);
+    const job = &q.jobs.items[index];
+    if (job.held_by == null) return false;
+    job.held_by = null;
     return true;
 }
 
@@ -269,6 +278,19 @@ pub fn releaseClaims(q: *Queue, alive: []const u32) bool {
     return changed;
 }
 
+/// Lets every job start again whose holder is not in `alive`.
+pub fn releaseHolds(q: *Queue, alive: []const u32) bool {
+    var changed = false;
+    for (q.jobs.items) |*job| {
+        const holder = job.held_by orelse continue;
+        if (std.mem.indexOfScalar(u32, alive, holder) != null) continue;
+        log.info("job {s}: client {d} is gone, no longer held", .{ job.id, holder });
+        job.held_by = null;
+        changed = true;
+    }
+    return changed;
+}
+
 /// Fails every unfinished job that was queued with URL headers, which a restart lost. One that another device
 /// has goes on, the device still knows them.
 pub fn failLostHeaders(q: *Queue, gpa: Allocator) Error!bool {
@@ -403,11 +425,11 @@ test "submit starts a job waiting whatever the request said" {
     var job = try test_util.job(gpa, test_util.jobText(&buf, "a"));
     defer job.deinit(gpa);
     job.state = .done;
-    job.held = true;
+    job.held_by = 5;
     job.claimed = 5;
     _ = try q.submit(gpa, &job, null);
     try std.testing.expectEqual(Job.State.waiting, q.jobs.items[0].state);
-    try std.testing.expect(!q.jobs.items[0].held);
+    try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].held_by);
     try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].claimed);
 }
 
@@ -417,7 +439,7 @@ test "replace keeps the position and puts the job back to waiting" {
     defer q.deinit(gpa);
     q.jobs.items[1].state = .done;
     q.jobs.items[1].claimed = 4;
-    q.jobs.items[1].held = true;
+    q.jobs.items[1].held_by = 6;
     var next = try test_util.job(gpa,
         \\{"id":"b","owner":2,"args":["new"],"input":{"path":"/v/new.mkv"},"temp":"/t/new","settings":{"x":1}}
     );
@@ -427,7 +449,7 @@ test "replace keeps the position and puts the job back to waiting" {
     const job = q.jobs.items[1];
     try std.testing.expectEqual(Job.State.waiting, job.state);
     try std.testing.expectEqual(@as(?u32, null), job.claimed);
-    try std.testing.expect(job.held);
+    try std.testing.expectEqual(@as(?u32, 6), job.held_by);
     try std.testing.expectEqualStrings("new", job.args[0]);
     try std.testing.expectEqual(@as(u32, 2), job.owner);
 }
@@ -479,12 +501,34 @@ test "hold and unhold toggle and report no change when already so" {
     const gpa = std.testing.allocator;
     var q = try testQueue(gpa, &.{"a"});
     defer q.deinit(gpa);
-    try std.testing.expect(q.setHeld("a", true));
-    try std.testing.expect(q.jobs.items[0].held);
-    try std.testing.expect(!q.setHeld("a", true));
-    try std.testing.expect(q.setHeld("a", false));
-    try std.testing.expect(!q.setHeld("a", false));
-    try std.testing.expect(!q.setHeld("nope", true));
+    try std.testing.expect(q.hold(10, "a"));
+    try std.testing.expectEqual(@as(?u32, 10), q.jobs.items[0].held_by);
+    try std.testing.expect(!q.hold(10, "a"));
+    try std.testing.expect(q.unhold("a"));
+    try std.testing.expect(!q.unhold("a"));
+    try std.testing.expect(!q.hold(10, "nope"));
+}
+
+test "releaseHolds frees the holds of clients that are not alive, the last holder counts" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    _ = q.hold(10, "a");
+    _ = q.hold(10, "b");
+    try std.testing.expect(q.hold(11, "b"));
+    try std.testing.expect(!q.releaseHolds(&.{ 10, 11 }));
+    try std.testing.expect(q.releaseHolds(&.{11}));
+    try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].held_by);
+    try std.testing.expectEqual(@as(?u32, 11), q.jobs.items[1].held_by);
+}
+
+test "a job an older version left held starts again" {
+    const gpa = std.testing.allocator;
+    var q = try parse(gpa,
+        \\{"version":1,"jobs":[{"id":"a","owner":7,"args":[],"input":{"path":"p"},"temp":"t","state":"waiting","held":true,"claimed":null}]}
+    );
+    defer q.deinit(gpa);
+    try std.testing.expectEqual(@as(?u32, null), q.jobs.items[0].held_by);
 }
 
 test "setSettings swaps the settings and leaves a running job running" {
@@ -598,7 +642,7 @@ test "queue.json round trips every field and a nested settings object" {
     _ = try q.submit(gpa, &b, null);
     q.jobs.items[0].state = .done;
     q.jobs.items[0].claimed = 9;
-    q.jobs.items[1].held = true;
+    q.jobs.items[1].held_by = 6;
     const first = try q.render(gpa);
     defer gpa.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "secret") == null);
@@ -611,7 +655,7 @@ test "queue.json round trips every field and a nested settings object" {
     try std.testing.expectEqualStrings(q.jobs.items[0].settings.?, back.jobs.items[0].settings.?);
     try std.testing.expectEqual(Job.State.done, back.jobs.items[0].state);
     try std.testing.expectEqual(@as(?u32, 9), back.jobs.items[0].claimed);
-    try std.testing.expect(back.jobs.items[1].held);
+    try std.testing.expectEqual(@as(?u32, 6), back.jobs.items[1].held_by);
     try std.testing.expect(back.jobs.items[1].input.url.had_headers);
     try std.testing.expectEqual(@as(usize, 0), back.jobs.items[1].input.url.headers.len);
 }

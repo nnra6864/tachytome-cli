@@ -296,6 +296,13 @@ pub fn touchClient(h: *Harness) !void {
     try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = sub, .data = "" });
 }
 
+/// Deletes this client's file, as a client that quits does.
+pub fn leaveClient(h: *Harness) !void {
+    const sub = try std.fmt.allocPrint(h.gpa, "{s}/clients/{d}", .{ h.daemon_dir, h.client });
+    defer h.gpa.free(sub);
+    try std.Io.Dir.cwd().deleteFile(h.io, sub);
+}
+
 /// An absolute path for a file called `name` in the test's temp dir.
 pub fn path(h: *Harness, name: []const u8) ![]u8 {
     return std.fmt.allocPrint(h.gpa, "{s}/{s}", .{ h.root, name });

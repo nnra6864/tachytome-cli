@@ -65,8 +65,8 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .settings => |set| try q.setSettings(gpa, set.id, set.text),
         .cancel => |id| q.cancel(gpa, id),
         .move => |m| q.move(m.id, m.at),
-        .hold => |id| q.setHeld(id, true),
-        .unhold => |id| q.setHeld(id, false),
+        .hold => |id| q.hold(client, id),
+        .unhold => |id| q.unhold(id),
         .queue_pause => q.setPaused(true),
         .queue_resume => q.setPaused(false),
         .pause => |id| q.pauseJob(id),
@@ -172,9 +172,10 @@ fn rename(hub: *Hub, name: []const u8, wanted: []const u8) Allocator.Error!bool 
     return hub.queue.renameDevice(hub.gpa, name, to);
 }
 
-/// Drops the claims of clients that are gone, run after `Clients.refresh`.
-pub fn releaseGoneClaims(hub: *Hub) void {
-    const changed = hub.queue.releaseClaims(hub.clients.alive.items);
+/// Drops the claims and holds of clients that are gone, run after `Clients.refresh`.
+pub fn releaseGone(hub: *Hub) void {
+    const claims_changed = hub.queue.releaseClaims(hub.clients.alive.items);
+    const changed = hub.queue.releaseHolds(hub.clients.alive.items) or claims_changed;
     hub.queue_dirty = hub.queue_dirty or changed;
 }
 
@@ -305,20 +306,23 @@ test "stay turns the idle exit off" {
     try std.testing.expect(!hub.idle.enabled);
 }
 
-test "releaseGoneClaims frees the claims of clients that are not alive" {
+test "releaseGone frees the claims and holds of clients that are not alive" {
     var hub = init(std.testing.allocator, false);
     defer hub.deinit();
     try hub.handleText(submit_a);
+    try hub.handleText(submit_b);
     hub.queue.jobs.items[0].state = .done;
     try hub.handleText("{\"type\":\"claim\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+    try hub.handleText("{\"type\":\"hold\",\"version\":1,\"client\":7,\"id\":\"b\"}");
     hub.queue_dirty = false;
     try hub.clients.alive.append(hub.gpa, 7);
-    hub.releaseGoneClaims();
+    hub.releaseGone();
     try std.testing.expect(!hub.queue_dirty);
     hub.clients.alive.clearRetainingCapacity();
-    hub.releaseGoneClaims();
+    hub.releaseGone();
     try std.testing.expect(hub.queue_dirty);
     try std.testing.expectEqual(@as(?u32, null), hub.queue.jobs.items[0].claimed);
+    try std.testing.expectEqual(@as(?u32, null), hub.queue.jobs.items[1].held_by);
 }
 
 test "the hub is busy with a client or a job" {

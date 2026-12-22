@@ -87,7 +87,7 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `settings`                    | `id`, `settings`                                        | Swaps only a job's `settings`, in any state, a running job keeps going.     |
 | `cancel`                      | `id`                                                    | Stops the job wherever it is, deletes its temp output, drops it.            |
 | `move`                        | `id`, `at`                                              | Moves a waiting job.                                                        |
-| `hold`, `unhold`              | `id`                                                    | A held job is never started, Tachytome holds one while editing it.          |
+| `hold`, `unhold`              | `id`                                                    | Never started while held, until `unhold` or its client goes away.           |
 | `pause`, `resume`             | `id`                                                    | Pauses or resumes a running job's ffmpeg.                                   |
 | `queue_pause`, `queue_resume` |                                                         | Stops or starts handing out new jobs, running ones go on.                   |
 | `retry`                       | `id`                                                    | A `failed` job goes back to the end of the queue.                           |
@@ -125,7 +125,7 @@ A job with URL headers can't survive a daemon restart, it comes back `failed` wi
 
 ### queue.json
 
-`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null, who finishes it or makes its cut), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, and `cut`: `{path, ready}` once a client makes one.
+`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `held_by` (pid of the client that holds it or null), `claimed` (pid or null, who finishes it or makes its cut), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, and `cut`: `{path, ready}` once a client makes one.
 A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty.
 
 | `state`       | Means                                                                |
@@ -221,6 +221,7 @@ It's made when a device takes the job, so nothing waits for a cut `local` won't 
 - `queue.json` is read back on start.
 - A job left `rendering` locally goes back to the front as `waiting` and its temp output is deleted. If its ffmpeg still runs (pid and program name match), it is killed first.
 - A `cutting` job goes back to the front too, its unfinished cut is deleted.
+- A held job stays held only if its client is still there.
 - A job on a device is asked about when that device reconnects, and goes back to the front if the device lost it or stays away for `grace`.
 - A device goes on with a job whose whole input it has, rendering it from the start. Half an input, or a URL job with headers, is deleted, the host then gives it out again.
 
