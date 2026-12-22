@@ -45,14 +45,14 @@ Any other argument prints usage and exits 2.
 
 ### Attaching
 
-`tachytome` in a terminal starts a daemon in the background if none runs, sends `stay`, and shows the last 20 lines of `daemon.log` and every new one.
+`tachytome` in a terminal starts a daemon in the background if none runs, sends `stay`, and shows the last 100 lines of `daemon.log` and every new one.
+The keys stay on the last line, under the log.
 
 | Does            | Then                                                                                               |
 |-----------------|----------------------------------------------------------------------------------------------------|
 | `d`             | Detaches, the daemon keeps running, also one that would have exited when idle.                     |
 | Terminal closes | Same.                                                                                              |
 | Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves. |
-| Any other key   | Shows the keys.                                                                                    |
 
 - Autostart, a job in a shell's background and redirected output are no terminal, the daemon runs right there.
 - If none can be started in the background it runs right there too, which prints why.

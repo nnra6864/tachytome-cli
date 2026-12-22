@@ -122,7 +122,7 @@ pub const clock_jump_ms: i64 = 1000;
 pub const idle_exit_ms: i64 = 60 * 1000;
 
 /// Lines of the log `tachytome` shows of a daemon that already ran.
-pub const attach_lines: usize = 20;
+pub const attach_lines: usize = 100;
 
 /// Ctrl+C stops a rendering daemon when it's pressed again within this long.
 pub const attach_again_ms: i64 = 10 * 1000;

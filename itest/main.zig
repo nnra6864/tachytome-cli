@@ -893,7 +893,7 @@ test "tachytome in a terminal starts a daemon, d leaves it running, and Ctrl+C i
     var h = try Harness.startInTerminal();
     defer h.deinit();
     errdefer h.dumpLog();
-    try h.waitOutput("Started, d detach, Ctrl+C stop");
+    try h.waitOutput("d detach, Ctrl+C stop");
     try h.waitOutput("remote is on");
     try h.press("d");
     try std.testing.expectEqual(0, try h.waitExit());
@@ -904,7 +904,7 @@ test "tachytome in a terminal starts a daemon, d leaves it running, and Ctrl+C i
     try std.testing.expect(h.pidAlive(daemon));
 
     try h.restart();
-    try h.waitOutput("Attached, d detach, Ctrl+C stop");
+    try h.waitOutput("d detach, Ctrl+C stop");
     try h.waitOutput("remote is on");
     try std.testing.expectEqual(daemon, try h.daemonPid());
     try h.press(ctrl_c);
@@ -941,7 +941,7 @@ test "Ctrl+C asks while it renders, the render starts over with the next daemon"
     // The status follows the queue a moment later.
     try h.sleep(1000);
     try h.press(ctrl_c);
-    try h.waitOutput("It's rendering, press Ctrl+C again to stop it");
+    try h.waitOutput("Rendering, Ctrl+C again to stop it");
     try std.testing.expect(h.pidAlive(ffmpeg));
     try h.press(ctrl_c);
     try std.testing.expectEqual(0, try h.waitExit());

@@ -16,10 +16,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const status_max_bytes = 4096;
-const keys_text = "d detach, Ctrl+C stop\n";
-
 /// What to do about something the user did.
-const Action = enum { none, show_keys, detach, leave, ask_again, stop };
+const Action = enum { none, detach, leave, stop };
 
 /// Remembers what Ctrl+C was already pressed for.
 const Presses = struct {
@@ -29,21 +27,57 @@ const Presses = struct {
     /// `now_ms` is the awake clock, `is_rendering` only matters for Ctrl+C.
     fn next(presses: *Presses, event: Terminal.Event, now_ms: i64, is_rendering: bool) Action {
         switch (event) {
-            .none => return .none,
-            .other_key => return .show_keys,
+            .none, .@"resume" => return .none,
             .detach => return .detach,
             .closed => return .leave,
             .interrupt => {},
         }
         // It takes too long, the daemon goes on stopping without us.
         if (presses.is_stopping) return .leave;
-        const was_asked = if (presses.asked_ms) |at| now_ms - at <= constants.attach_again_ms else false;
-        if (is_rendering and !was_asked) {
+        if (is_rendering and !presses.isAsking(now_ms)) {
             presses.asked_ms = now_ms;
-            return .ask_again;
+            return .none;
         }
         presses.is_stopping = true;
         return .stop;
+    }
+
+    /// What the bottom line says.
+    fn text(presses: *const Presses, now_ms: i64) []const u8 {
+        if (presses.is_stopping) return "Stopping";
+        return if (presses.isAsking(now_ms)) "Rendering, Ctrl+C again to stop it" else "d detach, Ctrl+C stop";
+    }
+
+    fn isAsking(presses: *const Presses, now_ms: i64) bool {
+        const at = presses.asked_ms orelse return false;
+        return now_ms - at <= constants.attach_again_ms;
+    }
+};
+
+/// The log with one line kept below it. Overwrites that line with spaces, which needs no escape sequences.
+const Screen = struct {
+    writer: *Io.Writer,
+    bottom: []const u8 = "",
+
+    /// Adds `lines`, whole ones, and shows `bottom` under them. Does nothing when nothing changed.
+    fn show(screen: *Screen, lines: []const u8, bottom: []const u8) !void {
+        if (lines.len == 0 and std.mem.eql(u8, screen.bottom, bottom)) return;
+        if (screen.bottom.len > 0) {
+            try screen.writer.writeByte('\r');
+            try screen.writer.splatByteAll(' ', screen.bottom.len);
+            try screen.writer.writeByte('\r');
+        }
+        try screen.writer.writeAll(lines);
+        try screen.writer.writeAll(bottom);
+        try screen.writer.flush();
+        screen.bottom = bottom;
+    }
+
+    /// Shows the bottom line again after something else wrote to the terminal.
+    fn redraw(screen: *Screen) !void {
+        const bottom = screen.bottom;
+        screen.bottom = "";
+        try screen.show("", bottom);
     }
 };
 
@@ -63,11 +97,9 @@ pub fn run(init: std.process.Init, terminal: *const Terminal) !?u8 {
     var tail = try LogTail.init(io, dir);
     if (pair_command.daemonRuns(io, gpa, dir)) {
         try tail.rewind(io, dir, constants.attach_lines);
-        try say(io, "Attached, " ++ keys_text);
     } else {
         try pair_command.startDaemon(io);
         if (!try pair_command.waitForDaemon(io, gpa, dir)) return null;
-        try say(io, "Started, " ++ keys_text);
     }
     try dir.createDirPath(io, constants.in_dir_name);
     var in_dir = try dir.openDir(io, constants.in_dir_name, .{});
@@ -80,13 +112,18 @@ pub fn run(init: std.process.Init, terminal: *const Terminal) !?u8 {
 fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, terminal: *const Terminal) !u8 {
     var buf: [4096]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buf);
+    var screen: Screen = .{ .writer = &out.interface };
+    var lines: Io.Writer.Allocating = .init(gpa);
+    defer lines.deinit();
     var presses: Presses = .{};
     var daemon: status.Running = .{ .pid = 0, .is_rendering = false };
     var seen_ms = awakeMs(io);
     while (true) {
-        try tail.poll(io, dir, &out.interface);
-        try out.interface.flush();
+        lines.clearRetainingCapacity();
+        try tail.poll(io, dir, &lines.writer);
+        try screen.show(lines.written(), presses.text(awakeMs(io)));
         const event = try terminal.read(constants.tick_ms);
+        if (event == .@"resume") try screen.redraw();
         const now_ms = awakeMs(io);
         switch (look(io, gpa, dir)) {
             .running => |running| {
@@ -95,30 +132,29 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
             },
             // Right after the machine slept the beat is old until the daemon writes the next one.
             .stale => if (now_ms - seen_ms > constants.attach_gone_ms) {
-                try say(io, "The daemon is gone\n");
+                try screen.show("The daemon is gone\n", "");
                 return 1;
             },
             .stopped => {
                 // Its last lines come after it took the file away.
                 try io.sleep(.fromMilliseconds(constants.tick_ms), .awake);
-                try tail.poll(io, dir, &out.interface);
-                try out.interface.flush();
+                lines.clearRetainingCapacity();
+                try tail.poll(io, dir, &lines.writer);
+                try screen.show(lines.written(), "");
                 return 0;
             },
         }
         switch (presses.next(event, now_ms, daemon.is_rendering)) {
             .none => {},
-            .show_keys => try say(io, keys_text),
             .detach => {
-                try say(io, "Detached, it keeps running\n");
+                try screen.show("Detached, it keeps running\n", "");
                 return 0;
             },
-            .leave => return 0,
-            .ask_again => try say(io, "It's rendering, press Ctrl+C again to stop it\n"),
-            .stop => {
-                try say(io, "Stopping\n");
-                try inbox.writeStop(io, in_dir, unixMs(io), pair_command.ownPid(), daemon.pid);
+            .leave => {
+                try screen.show("", "");
+                return 0;
             },
+            .stop => try inbox.writeStop(io, in_dir, unixMs(io), pair_command.ownPid(), daemon.pid),
         }
     }
 }
@@ -143,10 +179,6 @@ fn unixMs(io: Io) i64 {
     return Io.Clock.real.now(io).toMilliseconds();
 }
 
-fn say(io: Io, text: []const u8) !void {
-    try Io.File.stdout().writeStreamingAll(io, text);
-}
-
 test "Ctrl+C stops an idle daemon right away, a second one leaves it stopping" {
     var presses: Presses = .{};
     try std.testing.expectEqual(.stop, presses.next(.interrupt, 0, false));
@@ -155,14 +187,28 @@ test "Ctrl+C stops an idle daemon right away, a second one leaves it stopping" {
 }
 
 test "Ctrl+C while rendering asks first, again if the last one was long ago" {
+    const later = constants.attach_again_ms + 1;
     var presses: Presses = .{};
-    try std.testing.expectEqual(.ask_again, presses.next(.interrupt, 0, true));
-    try std.testing.expectEqual(.ask_again, presses.next(.interrupt, constants.attach_again_ms + 1, true));
-    try std.testing.expectEqual(.stop, presses.next(.interrupt, constants.attach_again_ms + 2, true));
+    try std.testing.expectEqual(.none, presses.next(.interrupt, 0, true));
+    try std.testing.expectEqualStrings("Rendering, Ctrl+C again to stop it", presses.text(1));
+    try std.testing.expectEqualStrings("d detach, Ctrl+C stop", presses.text(later));
+    try std.testing.expectEqual(.none, presses.next(.interrupt, later, true));
+    try std.testing.expectEqual(.stop, presses.next(.interrupt, later + 1, true));
+    try std.testing.expectEqualStrings("Stopping", presses.text(later + 1));
 }
 
-test "d detaches also while it stops, other keys show the keys" {
+test "d detaches also while it stops" {
     var presses: Presses = .{ .is_stopping = true };
-    try std.testing.expectEqual(.show_keys, presses.next(.other_key, 0, true));
     try std.testing.expectEqual(.detach, presses.next(.detach, 0, true));
+}
+
+test "the bottom line stays under the log and is only written when something changed" {
+    var written: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer written.deinit();
+    var screen: Screen = .{ .writer = &written.writer };
+    try screen.show("a\n", "keys");
+    try screen.show("", "keys");
+    try screen.show("b\n", "keys");
+    try screen.show("", "");
+    try std.testing.expectEqualStrings("a\nkeys\r    \rb\nkeys\r    \r", written.written());
 }

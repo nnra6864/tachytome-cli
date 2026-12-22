@@ -8,7 +8,8 @@ const Io = std.Io;
 /// Severity shown in each line.
 pub const Level = enum { info, warn, err };
 
-const line_max = 1024;
+/// No line is longer, with its newline.
+pub const line_max = 1024;
 
 var io_handle: ?Io = null;
 var log_dir: ?Io.Dir = null;

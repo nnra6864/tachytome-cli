@@ -13,7 +13,7 @@ const windows = std.os.windows;
 const is_windows = builtin.os.tag == .windows;
 
 /// What the user did.
-pub const Event = enum { none, detach, other_key, interrupt, closed };
+pub const Event = enum { none, detach, interrupt, closed, @"resume" };
 
 const State = if (is_windows) windows.HANDLE else posix.termios;
 
@@ -76,7 +76,10 @@ pub fn read(terminal: *const Terminal, timeout_ms: u31) !Event {
     if (signals.takeHangup()) return .closed;
     if (signals.takeStop()) return .interrupt;
     // The shell had the terminal while this was suspended.
-    if (!is_windows and signals.takeContinued()) try terminal.takeKeys();
+    if (!is_windows and signals.takeContinued()) {
+        try terminal.takeKeys();
+        return .@"resume";
+    }
     return key;
 }
 
@@ -98,12 +101,12 @@ fn readWindows(terminal: *const Terminal, timeout_ms: u31) Event {
     const key = records[0].event.key;
     // Shift and the like come without a character.
     if (key.down == 0 or key.char == 0) return .none;
-    return if (key.char == 'd') .detach else .other_key;
+    return if (key.char == 'd') .detach else .none;
 }
 
 /// Only `d` detaches, not text with one in it, like a paste or what an arrow key sends.
 fn eventOf(typed: []const u8) Event {
-    for (typed) |byte| if (byte != 'd') return .other_key;
+    for (typed) |byte| if (byte != 'd') return .none;
     return .detach;
 }
 
@@ -117,7 +120,7 @@ fn isInForeground() bool {
 
 test "d detaches, a paste or an arrow key doesn't" {
     try std.testing.expectEqual(.detach, eventOf("d"));
-    try std.testing.expectEqual(.other_key, eventOf("q"));
-    try std.testing.expectEqual(.other_key, eventOf("cd dir"));
-    try std.testing.expectEqual(.other_key, eventOf("\x1b[D"));
+    try std.testing.expectEqual(.none, eventOf("q"));
+    try std.testing.expectEqual(.none, eventOf("cd dir"));
+    try std.testing.expectEqual(.none, eventOf("\x1b[D"));
 }

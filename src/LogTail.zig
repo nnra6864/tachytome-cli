@@ -2,12 +2,13 @@
 
 const std = @import("std");
 const constants = @import("constants.zig");
+const log = @import("log.zig");
 
 const LogTail = @This();
 const Io = std.Io;
 
-/// How much of the end of the log `rewind` looks at.
-const rewind_max_bytes = 16 * 1024;
+/// How much of the end of the log `rewind` looks at, enough for the lines `tachytome` shows.
+const rewind_max_bytes = constants.attach_lines * log.line_max;
 const chunk_bytes = 4096;
 
 /// The log that was read last, null while there was none.
