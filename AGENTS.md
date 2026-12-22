@@ -10,7 +10,7 @@ Read `doc/DESIGN.md` before touching anything, it is the contract with Tachytome
 
 ## Hard rules
 
-1. **Never push**, never branch, tag, rebase or amend. Commit each verified step on `master`.
+1. **Never push**, never branch, rebase or amend. Commit each verified step on `master`.
 2. **One step at a time.** Do exactly one step from `TODO.md`, make its "Done when" pass, tick it, commit, then stop and report.
 3. **Don't trust your memory of Zig.** Std changes between versions. Look up every API you are not sure of in the std source (`zig env`, `.std_dir`) or `doc/generated/zig/` (`./fetch-docs.sh` makes it). Read `doc/ZIG_NOTES.md` first, add a line when you hit a gotcha.
 4. **No dependencies** without asking. Std has what this needs: `std.Io.net`, `std.process`, `std.crypto` (X25519, Ristretto255, ChaCha20-Poly1305, BLAKE3, HKDF), `std.json`.
