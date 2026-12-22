@@ -74,6 +74,8 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .retry => |id| q.retry(id),
         .claim => |id| q.claim(client, id),
         .ack => |id| q.ack(gpa, client, id),
+        .cut_claim => |c| try q.claimCut(gpa, client, c.id, c.path),
+        .cut => |c| q.finishCut(client, c.id, c.path, c.ok),
         .devices => |config| blk: {
             if (try hub.devices.set(gpa, config)) {
                 hub.devices_dirty = true;

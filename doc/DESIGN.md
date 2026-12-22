@@ -93,6 +93,8 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `retry`                       | `id`                                                    | A `failed` job goes back to the end of the queue.                           |
 | `claim`                       | `id`                                                    | This client finishes a `done` job, see Finishing.                           |
 | `ack`                         | `id`                                                    | The client finished the job, the daemon drops it.                           |
+| `cut_claim`                   | `id`, `path`                                            | This client makes the cut of a `cutting` job, see Cutting.                  |
+| `cut`                         | `id`, `path`, `ok`                                      | That cut is finished, or can't be made.                                     |
 | `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | Tachytome's device list, in order, `local` included.                        |
 | `pair`                        | `address`, `code`                                       | Pairs with the device at `address`.                                         |
 | `pair_code`                   |                                                         | Opens pairing on this machine for 2 minutes, see Pairing.                   |
@@ -116,18 +118,20 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `temp`     | Host path the output is written to, Tachytome renames it when finishing.                                                                                   |
 | `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, ...) `args` rely on.                                                                      |
 | `device`   | Pinned device name, or missing for any.                                                                                                                    |
+| `can_cut`  | True when a client can make a smaller input of just the cut, see Cutting. Missing is false.                                                                |
 | `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                                                                           |
 
 A job with URL headers can't survive a daemon restart, it comes back `failed` with `error: "headers"`, Tachytome queues it again.
 
 ### queue.json
 
-`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`.
+`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `claimed` (pid or null, who finishes it or makes its cut), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, and `cut`: `{path, ready}` once a client makes one.
 A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty.
 
 | `state`       | Means                                                                |
 |---------------|----------------------------------------------------------------------|
 | `waiting`     | In line.                                                             |
+| `cutting`     | A device has it, a client makes the cut to send it.                  |
 | `uploading`   | Sending the input to a device.                                       |
 | `rendering`   | ffmpeg runs.                                                         |
 | `paused`      | ffmpeg is paused.                                                    |
@@ -192,10 +196,26 @@ The daemon never trashes, renames or counts stats, Tachytome does when it finish
 2. A claimed job whose client goes away before `ack` is unclaimed.
 3. `ack` drops it from the queue, and on a device deletes its files.
 
+## Cutting
+
+Local renders read the source, a device only needs the part the render reads. Tachytome cuts that out, with stream copy and every timestamp kept, so `args` work on it unchanged.
+It's made when a device takes the job, so nothing waits for a cut `local` won't use, and only jobs being sent take up disk space.
+
+1. A device takes a job with `can_cut`, the job gets `cutting` and keeps the device busy.
+2. The owner sends `cut_claim` with the path it will write to if it's alive, otherwise the first client to see it. It starts once `claimed` is its pid.
+3. `cut` with `ok` sends that file. Without `ok` the whole input is sent, e.g. for a source that can't be cut exactly.
+
+- With no client alive, or none that claims it in 20 s, the whole input is sent.
+- A claim whose client goes away is released, another one can claim it with another path.
+- The daemon owns the file from the claim on. It deletes it once the job is done, failed, cancelled, replaced or has another one, and an unfinished one when the job goes back in line. A client that sees its claim gone stops cutting.
+- A finished one is kept while the job goes back in line, the next device gets it too.
+- A client sends a path once, so the cut of an edited job is never mixed up with the one before.
+
 ## Restarts
 
 - `queue.json` is read back on start.
 - A job left `rendering` locally goes back to the front as `waiting` and its temp output is deleted. If its ffmpeg still runs (pid and program name match), it is killed first.
+- A `cutting` job goes back to the front too, its unfinished cut is deleted.
 - A job on a device is asked about when that device reconnects, and goes back to the front if the device lost it or stays away for `grace`.
 - A device goes on with a job whose whole input it has, rendering it from the start. Half an input, or a URL job with headers, is deleted, the host then gives it out again.
 
@@ -382,7 +402,7 @@ A device whose host is gone for `grace` drops an unfinished upload or a paused j
 
 ## Jobs on devices
 
-1. Tachytome extracts the cut with stream copy, keeping timestamps, so `args` work on it unchanged, and submits that as the input. A URL input is sent as the URL and its headers, and the device fetches it itself.
+1. The input is the cut a client made, see Cutting, or the whole file. A URL input is sent as the URL and its headers, and the device fetches it itself.
 2. Upload in 1 MiB chunks, one has to get through in 15 s. On reconnect the device says how many bytes it has and the host resumes there. The device checks the BLAKE3 hash of the whole file before starting.
 3. The device fills `{input}` and `{output}` with paths inside `work/<id>/`. Arguments with other absolute paths, `..` or a URL other than the input are refused, except as the text after `-metadata`, `-referer` and `-user_agent`. The host checks the same and keeps such a job on `local`. The program is the device's `ffmpeg`, and it runs inside `work/<id>/`. Job ids are up to 48 letters, digits, `-` and `_`. Pairing a device trusts it to run ffmpeg as its user, nothing more.
 4. ffmpeg runs with `-progress pipe:1`, the device forwards each block.

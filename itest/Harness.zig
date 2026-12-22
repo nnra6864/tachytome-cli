@@ -46,6 +46,8 @@ client: u32,
 port: ?u16 = null,
 kind: Kind = .daemon_hello,
 sequence: u32 = 0,
+/// Whether the next job sent can be cut, see `submitCuttable`.
+can_cut: bool = false,
 stopped: bool = false,
 
 /// Starts `tachytome --exit-when-idle` with a fresh state dir and remote on, touches this process's client file and says hello.
@@ -373,6 +375,28 @@ pub fn replace(h: *Harness, id: []const u8, args: []const []const u8, input: []c
     try h.sendJob("replace", id, args, input, temp, null);
 }
 
+/// Like `submit`, for a job whose cut this client makes when a device takes it.
+pub fn submitCuttable(h: *Harness, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8) !void {
+    h.can_cut = true;
+    defer h.can_cut = false;
+    try h.sendJob("submit", id, args, input, temp, null);
+}
+
+/// Claims the cut of job `id` at `cut`, waits until the daemon agrees.
+pub fn claimCut(h: *Harness, id: []const u8, cut: []const u8) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"id\":\"{s}\",\"path\":\"{s}\"", .{ id, cut });
+    defer h.gpa.free(fields);
+    try h.send("cut_claim", fields);
+    try h.waitFor(id, .{ .claimed_by = h.client });
+}
+
+/// Says that the cut of job `id` at `cut` is there, or can't be made.
+pub fn sendCut(h: *Harness, id: []const u8, cut: []const u8, ok: bool) !void {
+    const fields = try std.fmt.allocPrint(h.gpa, "\"id\":\"{s}\",\"path\":\"{s}\",\"ok\":{}", .{ id, cut, ok });
+    defer h.gpa.free(fields);
+    try h.send("cut", fields);
+}
+
 fn sendJob(h: *Harness, kind: []const u8, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8, encoder: ?[]const u8) !void {
     const job = .{
         .type = kind,
@@ -384,6 +408,7 @@ fn sendJob(h: *Harness, kind: []const u8, id: []const u8, args: []const []const 
         .input = .{ .path = input },
         .temp = temp,
         .needs = if (encoder) |name| .{ .encoder = name } else null,
+        .can_cut = h.can_cut,
     };
     const body = try std.json.Stringify.valueAlloc(h.gpa, job, .{ .emit_null_optional_fields = false });
     defer h.gpa.free(body);

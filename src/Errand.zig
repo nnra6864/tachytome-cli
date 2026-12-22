@@ -65,10 +65,7 @@ pub fn init(gpa: Allocator, io: Io, job: *const Job, grace_s: u32, phase: Phase)
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const input: ?[]const u8 = switch (job.input) {
-        .path => |path| try a.dupe(u8, path),
-        .url => null,
-    };
+    const input: ?[]const u8 = if (job.fileToSend()) |path| try a.dupe(u8, path) else null;
     // The output may be all that is left to fetch, a missing input only matters once it is needed.
     const size: u64 = if (input) |path| if (Io.Dir.cwd().statFile(io, path, .{})) |info| info.size else |e| missing: {
         if (phase == .offering) return e;

@@ -27,6 +27,8 @@ pub const Type = enum {
     retry,
     claim,
     ack,
+    cut_claim,
+    cut,
     devices,
     pair,
     pair_code,
@@ -56,6 +58,19 @@ pub const Move = struct {
 pub const Settings = struct {
     id: []const u8,
     text: []const u8,
+};
+
+/// The client makes the cut of a job at `path`.
+pub const CutClaim = struct {
+    id: []const u8,
+    path: []const u8,
+};
+
+/// The cut at `path` is finished, or couldn't be made.
+pub const Cut = struct {
+    id: []const u8,
+    path: []const u8,
+    ok: bool,
 };
 
 /// Pairing with the device at `address`.
@@ -93,6 +108,8 @@ pub const Body = union(Type) {
     retry: []const u8,
     claim: []const u8,
     ack: []const u8,
+    cut_claim: CutClaim,
+    cut: Cut,
     devices: Devices.Config,
     pair: Pair,
     pair_code,
@@ -173,6 +190,15 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         .retry => .{ .retry = try fields.string(obj, "id", diag) },
         .claim => .{ .claim = try fields.string(obj, "id", diag) },
         .ack => .{ .ack = try fields.string(obj, "id", diag) },
+        .cut_claim => .{ .cut_claim = .{
+            .id = try fields.string(obj, "id", diag),
+            .path = try fields.string(obj, "path", diag),
+        } },
+        .cut => .{ .cut = .{
+            .id = try fields.string(obj, "id", diag),
+            .path = try fields.string(obj, "path", diag),
+            .ok = try fields.boolean(obj, "ok", diag),
+        } },
         .devices => .{ .devices = try parseDevices(arena, obj, diag) },
         .pair => .{ .pair = .{
             .address = try fields.string(obj, "address", diag),
@@ -288,6 +314,17 @@ test "move carries an id and an index" {
     defer req.deinit();
     try std.testing.expectEqualStrings("abc", req.body.move.id);
     try std.testing.expectEqual(@as(usize, 4), req.body.move.at);
+}
+
+test "cut requests carry an id, a path and whether it worked" {
+    var claim = try expectParsed("{\"type\":\"cut_claim\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"/t/c.mkv\"}");
+    defer claim.deinit();
+    try std.testing.expectEqualStrings("/t/c.mkv", claim.body.cut_claim.path);
+    var cut = try expectParsed("{\"type\":\"cut\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"/t/c.mkv\",\"ok\":false}");
+    defer cut.deinit();
+    try std.testing.expectEqualStrings("abc", cut.body.cut.id);
+    try std.testing.expect(!cut.body.cut.ok);
+    try expectFailure(error.MissingField, "ok", "{\"type\":\"cut\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"p\"}");
 }
 
 test "requests with no fields" {

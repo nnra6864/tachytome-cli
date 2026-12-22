@@ -36,7 +36,7 @@ pub fn deleteFile(io: Io, path: []const u8) void {
     };
 }
 
-/// Recovers every job left `rendering` or `paused` on `local`, in queue order, and keeps that order at the
+/// Recovers every job left `rendering` or `paused` on `local`, or `cutting`, in queue order, and keeps that order at the
 /// front. Its ffmpeg is killed only when its pid runs the job's program. `system` needs `isRunning(pid, program)`,
 /// `kill(pid, program)` and `deleteTemp(path)`. True when the queue changed.
 pub fn recover(q: *Queue, system: anytype) bool {
@@ -52,7 +52,8 @@ pub fn recover(q: *Queue, system: anytype) bool {
             }
         }
         system.deleteTemp(job.temp);
-        log.info("job {s}: back to the front, it was rendering when the daemon stopped", .{job.id});
+        if (job.cut) |cut| if (!cut.ready) system.deleteTemp(cut.path);
+        log.info("job {s}: back to the front, it was {t} when the daemon stopped", .{ job.id, job.state });
         q.requeueFront(i);
         if (moved != i) {
             const back = q.jobs.orderedRemove(0);
@@ -64,6 +65,8 @@ pub fn recover(q: *Queue, system: anytype) bool {
 }
 
 fn leftHere(job: *const Job) bool {
+    // The client may be gone too, and no device has any of it yet.
+    if (job.state == .cutting) return true;
     if (job.state != .rendering and job.state != .paused) return false;
     const device = job.running_on orelse return false;
     return std.mem.eql(u8, device, constants.local_device_name);
@@ -136,6 +139,20 @@ test "a pid that runs something else or no pid at all is never killed" {
     try std.testing.expect(recover(&q, &system));
     try std.testing.expectEqual(@as(usize, 0), system.killed_len);
     try std.testing.expectEqual(@as(usize, 2), system.deleted_len);
+}
+
+test "a job left cutting goes back in line and its unfinished cut is deleted" {
+    const gpa = std.testing.allocator;
+    var q = try Queue.parse(gpa,
+        \\{"version":1,"jobs":[
+        \\{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"/t/a","can_cut":true,"cut":{"path":"/t/c","ready":false},"claimed":4,"state":"cutting","running_on":"phone"}]}
+    );
+    defer q.deinit(gpa);
+    var system: FakeSystem = .{ .running = &.{} };
+    try std.testing.expect(recover(&q, &system));
+    try std.testing.expectEqual(Job.State.waiting, q.jobs.items[0].state);
+    try std.testing.expect(q.jobs.items[0].needsCut() and q.jobs.items[0].claimed == null);
+    try std.testing.expectEqualStrings("/t/c", system.deleted[1]);
 }
 
 test "a queue with nothing left rendering is not changed" {

@@ -13,7 +13,7 @@ const ObjectMap = std.json.ObjectMap;
 const Stringify = std.json.Stringify;
 
 /// Where a job is in its life, the names are the ones in `queue.json`.
-pub const State = enum { waiting, uploading, rendering, paused, downloading, done, failed };
+pub const State = enum { waiting, cutting, uploading, rendering, paused, downloading, done, failed };
 
 /// A URL input. The headers are kept in memory only, `had_headers` is what survives a restart.
 pub const Url = struct {
@@ -28,6 +28,13 @@ pub const Input = union(enum) {
     url: Url,
 };
 
+/// A smaller input of just the cut, made by a client.
+pub const Cut = struct {
+    path: []const u8,
+    /// False while the client still writes it.
+    ready: bool,
+};
+
 id: []const u8,
 owner: u32,
 args: []const []const u8,
@@ -36,6 +43,9 @@ temp: []const u8,
 needs: ?[]const u8,
 device: ?[]const u8,
 settings: ?[]const u8,
+/// A client can make a `cut` when a device takes it.
+can_cut: bool = false,
+cut: ?Cut = null,
 state: State = .waiting,
 held: bool = false,
 claimed: ?u32 = null,
@@ -45,6 +55,8 @@ pid: ?u32 = null,
 error_text: ?[]const u8 = null,
 /// Since when the device it is on, or every device that could take it, is out of reach. Not saved.
 out_of_reach_ms: ?i64 = null,
+/// Since when no client makes the cut it needs. Not saved.
+uncut_ms: ?i64 = null,
 memory: ArenaAllocator.State = .init,
 
 /// Reads the Job fields of a request. Everything points into `arena`, such a job is never passed to `deinit`.
@@ -58,6 +70,7 @@ pub fn fromObject(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fi
         .needs = try readRaw(arena, obj, "needs"),
         .device = try fields.optionalString(obj, "device", diag),
         .settings = try readRaw(arena, obj, "settings"),
+        .can_cut = try fields.optionalBoolean(obj, "can_cut", diag) orelse false,
     };
 }
 
@@ -71,6 +84,10 @@ pub fn fromSaved(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fie
     job.running_on = try fields.optionalString(obj, "running_on", diag);
     job.pid = try fields.optionalInt(u32, obj, "pid", diag);
     job.error_text = try fields.optionalString(obj, "error", diag);
+    if (fields.optional(obj, "cut") != null) {
+        const cut = try fields.object(obj, "cut", diag);
+        job.cut = .{ .path = try fields.string(cut, "path", diag), .ready = try fields.boolean(cut, "ready", diag) };
+    }
     if (job.input == .url) {
         const input_obj = try fields.object(obj, "input", diag);
         job.input.url.had_headers = try fields.optionalBoolean(input_obj, "had_headers", diag) orelse false;
@@ -100,14 +117,15 @@ pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
     job.settings = try dupeOptional(a, src.settings);
     job.running_on = try dupeOptional(a, src.running_on);
     job.error_text = try dupeOptional(a, src.error_text);
+    if (src.cut) |cut| job.cut = .{ .path = try a.dupe(u8, cut.path), .ready = cut.ready };
     job.memory = arena.state;
     return job;
 }
 
-/// Whether a device has it, uploading to downloading.
+/// Whether a device has it, cutting to downloading.
 pub fn isUnderway(job: *const Job) bool {
     return switch (job.state) {
-        .uploading, .rendering, .paused, .downloading => true,
+        .cutting, .uploading, .rendering, .paused, .downloading => true,
         .waiting, .done, .failed => false,
     };
 }
@@ -120,6 +138,27 @@ pub fn isOn(job: *const Job, name: []const u8) bool {
 /// Whether it was queued with URL headers that a restart lost.
 pub fn lostHeaders(job: *const Job) bool {
     return job.input == .url and job.input.url.had_headers and job.input.url.headers.len == 0;
+}
+
+/// The file another device gets: the cut once it is there, else the whole input. Null for a URL.
+pub fn fileToSend(job: *const Job) ?[]const u8 {
+    if (job.cut) |cut| if (cut.ready) return cut.path;
+    return switch (job.input) {
+        .path => |path| path,
+        .url => null,
+    };
+}
+
+/// Whether a client should make a cut before another device gets it.
+pub fn needsCut(job: *const Job) bool {
+    return job.can_cut and job.input == .path and !(job.cut != null and job.cut.?.ready);
+}
+
+/// A client writes a cut to a copy of `path`, on a job made by `clone`.
+pub fn startCut(job: *Job, gpa: Allocator, path: []const u8) Allocator.Error!void {
+    var arena = job.memory.promote(gpa);
+    defer job.memory = arena.state;
+    job.cut = .{ .path = try arena.allocator().dupe(u8, path), .ready = false };
 }
 
 /// Sets `running_on` to a copy of `name`, on a job made by `clone`.
@@ -189,6 +228,14 @@ pub fn write(job: *const Job, jw: *Stringify) Stringify.Error!void {
         try jw.write(device);
     }
     if (job.settings) |settings| try writeRawField(jw, "settings", settings);
+    if (job.can_cut) {
+        try jw.objectField("can_cut");
+        try jw.write(true);
+    }
+    if (job.cut) |cut| {
+        try jw.objectField("cut");
+        try jw.write(cut);
+    }
     try jw.objectField("state");
     try jw.write(@tagName(job.state));
     try jw.objectField("held");

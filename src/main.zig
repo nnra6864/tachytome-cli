@@ -55,6 +55,7 @@ test {
     std.testing.refAllDecls(@import("command.zig"));
     std.testing.refAllDecls(@import("constants.zig"));
     std.testing.refAllDecls(@import("CPace.zig"));
+    std.testing.refAllDecls(@import("Cuts.zig"));
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("deadline.zig"));
     std.testing.refAllDecls(@import("Devices.zig"));

@@ -461,6 +461,78 @@ test "a job renders on a device, survives a cut mid upload, mid render and mid d
     try h.expectExists(temp);
 }
 
+const copy_args = [_][]const u8{ "ffmpeg", "-y", "-i", "{input}", "-c", "copy", "{output}" };
+
+fn expectDeleted(h: *Harness, file: []const u8) !void {
+    for (0..100) |_| {
+        h.expectExists(file) catch return;
+        try h.sleep(50);
+    }
+    return error.StillThere;
+}
+
+test "a device gets the cut a client made instead of the whole input, and it's deleted after" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const input = try h.makeInputSecs("in.mkv", 4);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    const cut = try h.path("cut.mkv");
+    defer h.gpa.free(cut);
+    try h.touchClient();
+    try h.sleep(1500);
+    try h.submitCuttable("c1", &copy_args, input, temp);
+    try h.waitFor("c1", .{ .state = "cutting" });
+    try lab.expectOn("c1", lab.name);
+    try h.claimCut("c1", cut);
+    h.gpa.free(try h.makeInputSecs("cut.mkv", 1));
+    try h.sendCut("c1", cut, true);
+    try h.waitFor("c1", .{ .state = "done" });
+    try std.testing.expectEqual(frames, try h.countFrames(temp));
+    try expectDeleted(h, cut);
+    try h.expectExists(input);
+}
+
+test "a device gets the whole input when no client is there or the cut can't be made, a cancelled job deletes its cut" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const secs = 3;
+    const input = try h.makeInputSecs("in.mkv", secs);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    const cut = try h.path("cut.mkv");
+    defer h.gpa.free(cut);
+    try h.submitCuttable("c1", &copy_args, input, temp);
+    try h.waitFor("c1", .{ .state = "done" });
+    try std.testing.expectEqual(secs * frames, try h.countFrames(temp));
+
+    try h.touchClient();
+    try h.sleep(1500);
+    const second = try h.path("out2.mkv");
+    defer h.gpa.free(second);
+    try h.submitCuttable("c2", &copy_args, input, second);
+    try h.waitFor("c2", .{ .state = "cutting" });
+    try h.claimCut("c2", cut);
+    try h.sendCut("c2", cut, false);
+    try h.waitFor("c2", .{ .state = "done" });
+    try std.testing.expectEqual(secs * frames, try h.countFrames(second));
+
+    try h.touchClient();
+    try h.sleep(1500);
+    try h.submitCuttable("c3", &copy_args, input, second);
+    try h.waitFor("c3", .{ .state = "cutting" });
+    try h.claimCut("c3", cut);
+    h.gpa.free(try h.makeInputSecs("cut.mkv", 1));
+    try h.send("cancel", "\"id\":\"c3\"");
+    try h.waitFor("c3", .gone);
+    try expectDeleted(h, cut);
+    try h.waitDevice("idle", true);
+}
+
 test "a device out of reach for the grace loses its job, and its old copy is cancelled when it's back" {
     var lab = try Lab.init(2, true);
     defer lab.deinit();

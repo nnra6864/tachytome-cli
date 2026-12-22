@@ -105,6 +105,10 @@ pub const local_device_name = "local";
 /// A client whose file was not touched for this long is gone.
 pub const client_stale_ms: i64 = 15 * 1000;
 
+/// How long a device waits for a client to start making the cut, a client that hangs counts as gone after
+/// `client_stale_ms`. Then it gets the whole input.
+pub const cut_claim_wait_ms: i64 = 20 * 1000;
+
 /// How often the client files are checked.
 pub const clients_check_interval_ms: i64 = 1000;
 

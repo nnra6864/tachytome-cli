@@ -49,7 +49,7 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
             .name = entry.name,
             .caps = remote.caps,
             .on = entry.on and remote.paired and remote.state != .unpaired,
-            .free = remote.state == .idle and if (targets[i]) |link| link.isFree() else false,
+            .free = remote.state == .idle and hub.queue.runningOn(entry.name) == null and if (targets[i]) |link| link.isFree() else false,
             .is_unreachable = remote.is_unreachable,
         };
         if (config.on_unreachable == .stop and slots[i].on and remote.is_unreachable and !remote.paused_queue and !hub.queue.paused) {
@@ -63,14 +63,33 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
     if (plan.failed) hub.queue_dirty = true;
     for (plan.starts) |start| {
         if (targets[start.slot]) |link| {
-            give(io, hub, link, jobs_dir, &hub.queue.jobs.items[start.job], config.grace_s);
+            const job = &hub.queue.jobs.items[start.job];
+            if (job.needsCut() and hub.clients.alive.items.len > 0) {
+                try waitForCut(io, hub, link.name, jobs_dir, job);
+            } else {
+                give(io, hub, link, jobs_dir, job, config.grace_s);
+            }
         } else {
             local.start(io, hub, jobs_dir, start.job);
         }
     }
 }
 
-fn give(io: Io, hub: *Hub, link: *Link, jobs_dir: Io.Dir, job: *Job, grace_s: u32) void {
+/// Keeps the device `name` for the job while a client makes its cut, `errands` goes on from there.
+fn waitForCut(io: Io, hub: *Hub, name: []const u8, jobs_dir: Io.Dir, job: *Job) Allocator.Error!void {
+    try job.setRunningOn(hub.gpa, name);
+    job.state = .cutting;
+    job.claimed = null;
+    job.uncut_ms = null;
+    job.out_of_reach_ms = null;
+    hub.queue_dirty = true;
+    hub.devices_dirty = true;
+    log.info("job {s}: needs its cut for {s}", .{ job.id, name });
+    job_file.write(io, jobs_dir, hub.gpa, job.id, .{ .state = .cutting, .device = name });
+}
+
+/// Sends `job` to the free `link`, or fails it.
+pub fn give(io: Io, hub: *Hub, link: *Link, jobs_dir: Io.Dir, job: *Job, grace_s: u32) void {
     hub.queue_dirty = true;
     hub.devices_dirty = true;
     // Whatever an older try left there.
@@ -95,7 +114,12 @@ fn give(io: Io, hub: *Hub, link: *Link, jobs_dir: Io.Dir, job: *Job, grace_s: u3
 
 fn giveTo(hub: *Hub, link: *Link, job: *Job, grace_s: u32) !void {
     try job.setRunningOn(hub.gpa, link.name);
-    try link.give(job, grace_s, .offering);
+    link.give(job, grace_s, .offering) catch |e| {
+        if (e != error.FileNotFound or job.cut == null) return e;
+        log.warn("job {s}: its cut is gone, sending the whole input", .{job.id});
+        job.cut = null;
+        try link.give(job, grace_s, .offering);
+    };
 }
 
 const test_util = @import("test_util.zig");

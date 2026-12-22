@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const atomic_file = @import("atomic_file.zig");
 const cli = @import("cli.zig");
 const constants = @import("constants.zig");
+const Cuts = @import("Cuts.zig");
 const dispatch = @import("dispatch.zig");
 const errands = @import("errands.zig");
 const Guests = @import("Guests.zig");
@@ -141,6 +142,8 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
     const pid = processId();
     var last_beat_ms: i64 = 0;
     var last_clients_ms: i64 = 0;
+    var cuts: Cuts = .{};
+    defer cuts.deinit(gpa);
     var first = true;
     while (!signals.stopRequested()) {
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
@@ -162,6 +165,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         if (parts.guests.poll(now_ms, Io.Clock.real.now(io).toSeconds())) hub.devices_dirty = true;
         if (first or hub.devices_dirty) parts.pairing.publish(hub.isRendering(), hub.devices.offered());
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
+        if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
         if (hub.idle.shouldExit(now_ms, hub.isBusy())) {
             log.info("idle for {d} s, exiting", .{@divTrunc(constants.idle_exit_ms, 1000)});
