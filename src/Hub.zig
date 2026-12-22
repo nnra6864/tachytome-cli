@@ -13,6 +13,7 @@ const log = @import("log.zig");
 const pairing_rules = @import("pairing.zig");
 const Pairing = @import("Pairing.zig");
 const Queue = @import("Queue.zig");
+const recovery = @import("recovery.zig");
 const request = @import("request.zig");
 
 const Hub = @This();
@@ -30,6 +31,8 @@ list_changed: bool = false,
 /// Whether this machine talks to others, see remote.zig. Change it with `setRemote`.
 remote: bool = false,
 remote_dirty: bool = false,
+/// Temp outputs of failed jobs that were cancelled, `deleteLeftovers` deletes them.
+leftovers: std.ArrayList([]u8) = .empty,
 /// Set by the daemon, pairing requests are only logged without it.
 pairing: ?*Pairing = null,
 /// Set by the daemon, without it an unpaired device isn't told.
@@ -44,6 +47,8 @@ pub fn init(gpa: Allocator, exit_when_idle: bool) Hub {
 
 /// Frees everything.
 pub fn deinit(hub: *Hub) void {
+    for (hub.leftovers.items) |path| hub.gpa.free(path);
+    hub.leftovers.deinit(hub.gpa);
     hub.queue.deinit(hub.gpa);
     hub.clients.deinit(hub.gpa);
     hub.devices.deinit(hub.gpa);
@@ -63,7 +68,10 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .submit => |s| try q.submit(gpa, &s.job, s.at),
         .replace => |job| try q.replace(gpa, &job),
         .settings => |set| try q.setSettings(gpa, set.id, set.text),
-        .cancel => |id| q.cancel(gpa, id),
+        .cancel => |id| blk: {
+            try hub.noteLeftover(id);
+            break :blk q.cancel(gpa, id);
+        },
         .move => |m| q.move(m.id, m.at),
         .hold => |id| q.hold(client, id),
         .unhold => |id| q.unhold(id),
@@ -133,6 +141,23 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         },
     };
     hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// A running job's temp output is deleted by whoever renders it, a `done` one's belongs to the client.
+fn noteLeftover(hub: *Hub, id: []const u8) Allocator.Error!void {
+    const job = hub.queue.jobs.items[hub.queue.find(id) orelse return];
+    if (job.state != .failed) return;
+    try hub.leftovers.ensureUnusedCapacity(hub.gpa, 1);
+    hub.leftovers.appendAssumeCapacity(try hub.gpa.dupe(u8, job.temp));
+}
+
+/// Deletes the leftovers of the requests just handled, except what another job writes to.
+pub fn deleteLeftovers(hub: *Hub, io: std.Io) void {
+    for (hub.leftovers.items) |path| {
+        if (!hub.queue.writesTo(path)) recovery.deleteFile(io, path);
+        hub.gpa.free(path);
+    }
+    hub.leftovers.clearRetainingCapacity();
 }
 
 /// Turns talking to other machines on or off. The connections to devices follow with the next `Links.sync`.
@@ -244,6 +269,41 @@ test "requests change the queue and mark it dirty only when something changed" {
     try std.testing.expect(hub.queue_dirty);
     try std.testing.expectEqual(@import("Job.zig").State.rendering, hub.queue.jobs.items[1].state);
     try std.testing.expectEqualStrings("ffmpeg", hub.clients.ffmpegOf(7).?);
+}
+
+test "cancelling a failed job deletes its temp output, but not a finished one or one another job uses" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    var hub = init(gpa, false);
+    defer hub.deinit();
+    const jobs = [_]struct { id: []const u8, temp: []const u8 }{
+        .{ .id = "failed", .temp = "failed" },
+        .{ .id = "done", .temp = "done" },
+        .{ .id = "old", .temp = "shared" },
+        .{ .id = "new", .temp = "shared" },
+    };
+    for (jobs) |j| {
+        const text = try std.fmt.allocPrint(gpa, "{{\"id\":\"{s}\",\"owner\":1,\"args\":[],\"input\":{{\"path\":\"p\"}},\"temp\":\"{s}/{s}\"}}", .{ j.id, dir, j.temp });
+        defer gpa.free(text);
+        var job = try @import("test_util.zig").job(gpa, text);
+        defer job.deinit(gpa);
+        _ = try hub.queue.submit(gpa, &job, null);
+        try tmp.dir.writeFile(io, .{ .sub_path = j.temp, .data = "x" });
+    }
+    hub.queue.jobs.items[0].state = .failed;
+    hub.queue.jobs.items[1].state = .done;
+    hub.queue.jobs.items[2].state = .failed;
+    try hub.handleText("{\"type\":\"cancel\",\"version\":1,\"client\":7,\"id\":\"failed\"}");
+    try hub.handleText("{\"type\":\"cancel\",\"version\":1,\"client\":7,\"id\":\"done\"}");
+    try hub.handleText("{\"type\":\"cancel\",\"version\":1,\"client\":7,\"id\":\"old\"}");
+    hub.deleteLeftovers(io);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "failed", .{}));
+    for ([_][]const u8{ "done", "shared" }) |name| _ = try tmp.dir.statFile(io, name, .{});
+    try std.testing.expectEqual(@as(usize, 1), hub.queue.jobs.items.len);
 }
 
 test "claim and ack use the client of the request" {

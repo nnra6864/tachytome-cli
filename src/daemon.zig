@@ -155,6 +155,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         const unix_ms = Io.Clock.real.now(io).toMilliseconds();
         if (client_checks.isDue(now_ms, unix_ms)) checkClients(io, gpa, dirs.clients, hub, unix_ms);
         inbox.drain(io, dirs.in, gpa, hub);
+        hub.deleteLeftovers(io);
         parts.local.poll(io, hub, dirs.jobs);
         parts.prober.poll(io, now_ms, hub);
         pollDevices(io, dirs.daemon, now_ms, hub, parts);

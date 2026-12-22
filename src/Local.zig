@@ -115,6 +115,7 @@ fn finish(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
             job.state = .done;
             l.writeStatusOf(io, jobs_dir, .{ .state = .done, .device = device, .progress = l.lastProgress() });
         } else {
+            recovery.deleteFile(io, l.temp);
             l.fail(job, r);
             l.writeStatusOf(io, jobs_dir, .{
                 .state = .failed,
@@ -427,6 +428,19 @@ test "a failing ffmpeg fails the job with the tail of its stderr, a missing prog
     try r.tick();
     try std.testing.expectEqual(Job.State.failed, r.stateOf("gone").?);
     try std.testing.expectEqualStrings(constants.spawn_error, r.hub.queue.jobs.items[1].error_text.?);
+}
+
+test "a render that fails half way leaves no temp output" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.submit("half", &long_clip, "");
+    try r.untilProgress("half");
+    try std.testing.expect(r.exists("half.mkv"));
+    os_process.killOrphan(r.io, r.hub.queue.jobs.items[0].pid.?, r.ffmpeg);
+    try r.untilState("half", .failed);
+    try r.untilIdle();
+    try std.testing.expect(!r.exists("half.mkv"));
 }
 
 test "cancel kills a running ffmpeg and deletes its temp, replace restarts it" {

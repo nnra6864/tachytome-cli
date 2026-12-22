@@ -308,6 +308,14 @@ pub fn failLostHeaders(q: *Queue, gpa: Allocator) Error!bool {
     return changed;
 }
 
+/// Whether a job has `path` as its temp output.
+pub fn writesTo(q: *const Queue, path: []const u8) bool {
+    for (q.jobs.items) |job| {
+        if (std.mem.eql(u8, job.temp, path)) return true;
+    }
+    return false;
+}
+
 /// True when no job is left.
 pub fn isEmpty(q: *const Queue) bool {
     return q.jobs.items.len == 0;

@@ -139,6 +139,8 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 | `done`        | `temp` holds the finished output, waiting for a client to finish it. |
 | `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file.   |
 
+A failed job leaves no temp output.
+
 | `error`       | Means                                                                     |
 |---------------|---------------------------------------------------------------------------|
 | `ffmpeg`      | ffmpeg failed.                                                            |
