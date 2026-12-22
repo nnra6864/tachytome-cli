@@ -86,7 +86,6 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] `remote`: a switch, off by default, without which nothing listens or is dialed, from Tachytome or `tachytome remote on|off`.
 
 ## Loose ends
-- [ ] The release workflow ran step by step in a container, not on the real runner yet, check the first tag.
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.
 - [ ] A pairing `last` from the same unix second as the daemon's start counts as fresh.
 - [ ] One `zig build test` run failed right after the port change, the last test running was the log rotation test. 38 runs since passed, find it if it fails again.
