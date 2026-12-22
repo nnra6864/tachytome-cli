@@ -10,8 +10,8 @@ const Io = std.Io;
 /// Large enough for the longest name and address.
 pub const buffer_size = 2048;
 
-/// Why an attempt failed. `name_taken` did not really: the key is there, but its name has another, see `Taken`.
-pub const Error = enum { unreachable_host, version, not_open, busy, wrong_code, name_taken, failed };
+/// Why an attempt failed. `off` is remote turned off here. `name_taken` did not really: the key is there, but its name has another, see `Taken`.
+pub const Error = enum { unreachable_host, version, not_open, busy, wrong_code, name_taken, off, failed };
 
 /// A device that paired under a name that has a key already, until Tachytome says what to do with it.
 pub const Taken = struct {

@@ -27,6 +27,9 @@ queue_dirty: bool = false,
 devices_dirty: bool = false,
 /// The device list is new, the main loop syncs the connections with it.
 list_changed: bool = false,
+/// Whether this machine talks to others, see remote.zig. Change it with `setRemote`.
+remote: bool = false,
+remote_dirty: bool = false,
 /// Set by the daemon, pairing requests are only logged without it.
 pairing: ?*Pairing = null,
 /// Set by the daemon, without it an unpaired device isn't told.
@@ -108,8 +111,24 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             break :blk false;
         },
         .rename => |r| try hub.rename(r.name, r.to),
+        .remote => |on| blk: {
+            if (on != hub.remote) {
+                hub.setRemote(on);
+                hub.remote_dirty = true;
+            }
+            break :blk false;
+        },
     };
     hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// Turns talking to other machines on or off. The connections to devices follow with the next `Links.sync`.
+pub fn setRemote(hub: *Hub, on: bool) void {
+    hub.remote = on;
+    hub.list_changed = true;
+    if (hub.links) |links| links.remote = on;
+    if (hub.pairing) |p| p.setRemote(on);
+    log.info("remote is {s}", .{if (on) "on" else "off"});
 }
 
 /// Gives up a pairing whose name was taken, and tells the device.
@@ -254,6 +273,15 @@ test "a device takes a new name, but not local's, a bad one or another device's"
     try std.testing.expectEqualStrings("phone", hub.devices.config.list[0].name);
     try std.testing.expectEqualStrings("nas", hub.devices.config.list[1].name);
     try std.testing.expectEqual(5, hub.devices.remotes[0].last_seen.?);
+}
+
+test "remote is off until asked for, and saved only when it changes" {
+    var hub = init(std.testing.allocator, false);
+    defer hub.deinit();
+    try hub.handleText("{\"type\":\"remote\",\"version\":1,\"client\":7,\"on\":false}");
+    try std.testing.expect(!hub.remote and !hub.remote_dirty);
+    try hub.handleText("{\"type\":\"remote\",\"version\":1,\"client\":7,\"on\":true}");
+    try std.testing.expect(hub.remote and hub.remote_dirty and hub.list_changed);
 }
 
 test "stay turns the idle exit off" {

@@ -6,6 +6,7 @@ const console = @import("console.zig");
 const daemon = @import("daemon.zig");
 const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
+const remote_command = @import("remote_command.zig");
 
 /// Runs what the command line asks for, see `cli.parse`.
 pub fn main(init: std.process.Init) !u8 {
@@ -21,6 +22,14 @@ pub fn main(init: std.process.Init) !u8 {
             log.init(init.io, true);
             return pair_command.run(init) catch |e| {
                 log.err("cannot pair: {t}", .{e});
+                return 1;
+            };
+        },
+        .remote => |on| {
+            console.attachParent();
+            log.init(init.io, true);
+            return remote_command.run(init, on) catch |e| {
+                log.err("cannot turn remote {s}: {t}", .{ if (on) "on" else "off", e });
                 return 1;
             };
         },
@@ -84,6 +93,8 @@ test {
     std.testing.refAllDecls(@import("Progress.zig"));
     std.testing.refAllDecls(@import("Queue.zig"));
     std.testing.refAllDecls(@import("recovery.zig"));
+    std.testing.refAllDecls(@import("remote.zig"));
+    std.testing.refAllDecls(@import("remote_command.zig"));
     std.testing.refAllDecls(@import("Render.zig"));
     std.testing.refAllDecls(@import("request.zig"));
     std.testing.refAllDecls(@import("schedule.zig"));

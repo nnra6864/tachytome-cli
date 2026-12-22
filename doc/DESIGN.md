@@ -37,6 +37,7 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 | `tachytome`                  | Runs the daemon until stopped. What autostart and users run.                           |
 | `tachytome --exit-when-idle` | Same, but exits after 60 s with no live client and no job left. What Tachytome starts. |
 | `tachytome pair`             | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.         |
+| `tachytome remote on\|off`   | Turns remote on or off, see Remote. For machines without mpv open.                     |
 
 Tachytome starts `tachytome --exit-when-idle` in the background when no daemon runs.
 A plain `tachytome` started while an idle-exit one runs sends it `stay` and exits, so it stops exiting when idle.
@@ -62,6 +63,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                           |
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.    |
 | `daemon/id.json`        | daemon | This install's random id, see Ids.                                          |
+| `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                |
 | `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.             |
 | `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.           |
 | `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.     |
@@ -98,6 +100,7 @@ Every request has `type`, `version` (1) and `client` (the mpv's pid). Lua create
 | `pair_drop`                   |                                                         | Gives that key up, the device is told to forget it.                         |
 | `unpair`                      | `name`                                                  | Forgets the device's key on both ends if reachable.                         |
 | `rename`                      | `name`, `to`                                            | Calls a device, or a host paired with this one, `to`, see Keys.             |
+| `remote`                      | `on`                                                    | Turns remote on or off, see Remote.                                         |
 | `stay`                        |                                                         | Stop exiting when idle.                                                     |
 
 ### Job
@@ -158,6 +161,16 @@ A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon sta
 - A device's key is looked up by its `name` in the list, so that has to be the name it paired under, or got by `rename`.
 - `ffmpeg`, `encoders` and `features` stay while a device is offline or off, until the daemon restarts.
 - `last_seen` alone doesn't rewrite the file, it is as fresh as the entry's last other change.
+
+## Remote
+
+Remote is off until the user turns it on, per machine, in `daemon/remote.json`, so a daemon without a client knows it too. A missing or broken file is off.
+While it's off:
+- Nothing listens, no device is dialed, and open connections, a pairing window and a running pairing end at once.
+- `pair` and `pair_code` fail with `off` in `last`. `unpair` only deletes the key here.
+- Keys and the device list stay. Devices show as `offline` without a warning, so `unreachable: stop` doesn't pause the queue.
+- A job a device had goes back in line right away, one only devices can render waits.
+- A render for a host goes on, the host fetches it once remote is on again.
 
 ## Scheduling
 
@@ -254,7 +267,7 @@ Unknown types are ignored.
 A wrong code closes the pairing window, so a code can be guessed once, not a million times. Checked against the CPace draft's Ristretto255 test vectors.
 
 A device's name is its hostname, letters, digits, `.`, `_` and `-` kept, anything else becomes `-`, at most 63 bytes, `device` if empty. `local` is refused.
-The daemon listens on `TACHYTOME_PORT`, else `23800`, while a pairing window is open or it has a key.
+With remote on, the daemon listens on `TACHYTOME_PORT`, else `23800`, while a pairing window is open or it has a key.
 
 | Step           | Bytes                                                                                                                              |
 |----------------|------------------------------------------------------------------------------------------------------------------------------------|
@@ -299,6 +312,7 @@ The name is only this machine's name for the peer, `rename` changes it here and 
 | `busy`        | The device is pairing with another host.  |
 | `wrong_code`  | The code or the tag didn't match.         |
 | `name_taken`  | Paired, but another device has that name. |
+| `off`         | Remote is off on this machine.            |
 | `failed`      | Anything else, the reason is in the log.  |
 
 On the host, pairing never overwrites another device's key. When the name is taken by one, the new key stays in memory, `taken` shows the device, and Tachytome asks:

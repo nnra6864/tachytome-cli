@@ -20,6 +20,7 @@ const pairing_file = @import("pairing_file.zig");
 const Prober = @import("Prober.zig");
 const Queue = @import("Queue.zig");
 const recovery = @import("recovery.zig");
+const remote = @import("remote.zig");
 const signals = @import("signals.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
@@ -101,6 +102,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     defer links.deinit();
     hub.links = &links;
     defer hub.links = null;
+    hub.setRemote(remote.read(io, dir));
     const dirs: Dirs = .{ .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
     mainLoop(io, init.gpa, dirs, &hub, .{
         .prober = &prober,
@@ -221,11 +223,15 @@ pub fn loadQueue(io: Io, dir: Io.Dir, hub: *Hub) void {
     log.info("{d} jobs read from {s}", .{ queue.jobs.items.len, constants.queue_name });
 }
 
-/// Writes `queue.json` and `devices.json` when they changed, each once. A failed write is logged, the next change retries.
+/// Writes `queue.json`, `devices.json` and `remote.json` when they changed, each once. A failed write is logged, the next change retries.
 pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     if (hub.queue_dirty) {
         hub.queue_dirty = false;
         saveFile(io, dir, hub.gpa, constants.queue_name, hub.queue.render(hub.gpa));
+    }
+    if (hub.remote_dirty) {
+        hub.remote_dirty = false;
+        remote.write(io, dir, hub.remote) catch |e| log.warn("could not write {s}: {t}", .{ constants.remote_name, e });
     }
     if (hub.devices_dirty) {
         hub.devices_dirty = false;

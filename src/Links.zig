@@ -17,6 +17,8 @@ const secureZero = std.crypto.secureZero;
 
 shared: Link.Shared,
 list: std.ArrayList(*Link) = .empty,
+/// Remote is on. Off, `sync` closes every connection and no device is dialed.
+remote: bool = false,
 
 /// `keys_dir` and `own_name` must outlive the links.
 pub fn init(gpa: Allocator, io: Io, keys_dir: Io.Dir, own_name: []const u8) Links {
@@ -38,7 +40,7 @@ pub fn sync(l: *Links, devices: *Devices, q: *const Queue) bool {
     var i: usize = 0;
     while (i < l.list.items.len) {
         const link = l.list.items[i];
-        if (link.isLeaving() or l.isWanted(link, devices, q)) {
+        if (l.remote and (link.isLeaving() or l.isWanted(link, devices, q))) {
             i += 1;
             continue;
         }
@@ -52,7 +54,7 @@ pub fn sync(l: *Links, devices: *Devices, q: *const Queue) bool {
         defer if (psk) |*key| secureZero(u8, key);
         changed = changed or remote.paired != (psk != null);
         remote.paired = psk != null;
-        if (!isUsed(entry, q) or psk == null) {
+        if (!l.remote or !isUsed(entry, q) or psk == null) {
             changed = devices.setOffline(entry.name) or changed;
         } else if (l.findNamed(entry.name)) |link| {
             link.setAddresses(entry.addresses) catch |e| log.warn("cannot use the new addresses of {s}: {t}", .{ entry.name, e });
@@ -125,6 +127,7 @@ pub fn takeKeysChanged(l: *Links) bool {
 }
 
 fn start(l: *Links, entry: Devices.Entry, psk: [keys.psk_length]u8, leaving: bool) void {
+    if (!l.remote) return;
     l.list.ensureUnusedCapacity(l.shared.gpa, 1) catch |e| return warnStart(entry.name, e);
     const link = Link.create(&l.shared, entry.name, entry.addresses, psk, leaving) catch |e| return warnStart(entry.name, e);
     l.list.appendAssumeCapacity(link);
@@ -176,6 +179,8 @@ const TestSide = struct {
         errdefer side.guests.deinit();
         side.pairing = try Pairing.init(gpa, std.testing.io, side.tmp.dir, name, port, &side.guests);
         side.links = .init(gpa, std.testing.io, side.pairing.keys_dir, side.pairing.ownName());
+        side.pairing.setRemote(true);
+        side.links.remote = true;
         side.hub = .init(gpa, false);
         side.hub.pairing = &side.pairing;
         side.hub.links = &side.links;
@@ -271,6 +276,28 @@ test "a device's status reaches the host, and changes follow" {
     try pair.stepUntil(.idle);
     try std.testing.expectEqualStrings("9.0", pair.remote().caps.ffmpeg.?);
     try std.testing.expect(pair.remote().rtt_ms != null);
+}
+
+test "turning remote off closes every connection, on dials again" {
+    var pair: TestPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try pair.stepUntil(.busy);
+    const host = &pair.host;
+    host.hub.queue = try Queue.parse(std.testing.allocator,
+        \\{"version":1,"jobs":[{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"rendering","running_on":"device"}]}
+    );
+    host.hub.setRemote(false);
+    try std.testing.expect(host.links.sync(&host.hub.devices, &host.hub.queue));
+    try std.testing.expectEqual(0, host.links.list.items.len);
+    try std.testing.expectEqual(.offline, pair.remote().state);
+    try std.testing.expect(pair.remote().paired);
+    host.links.unpair(&host.hub.devices, "device");
+    try std.testing.expectEqual(0, host.links.list.items.len);
+
+    host.hub.setRemote(true);
+    _ = host.links.sync(&host.hub.devices, &host.hub.queue);
+    try pair.stepUntil(.busy);
 }
 
 test "turning a device off closes its connection" {

@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const constants = @import("constants.zig");
 const inbox = @import("inbox.zig");
+const pairing_file = @import("pairing_file.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
 
@@ -110,6 +111,10 @@ fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, start_s: i64) !u8 {
                     return 0;
                 },
                 .failed => |reason| {
+                    if (std.mem.eql(u8, reason, @tagName(pairing_file.Error.off))) {
+                        try say(io, "Not paired: remote is off, turn it on with: tachytome remote on\n");
+                        return failed_exit_code;
+                    }
                     var buf: [128]u8 = undefined;
                     try say(io, try std.fmt.bufPrint(&buf, "Not paired: {s}\n", .{reason}));
                     return failed_exit_code;
@@ -124,7 +129,8 @@ fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, start_s: i64) !u8 {
     }
 }
 
-fn daemonRuns(io: Io, gpa: std.mem.Allocator, dir: Io.Dir) bool {
+/// Whether a daemon runs on the state in `dir`.
+pub fn daemonRuns(io: Io, gpa: std.mem.Allocator, dir: Io.Dir) bool {
     const text = dir.readFileAlloc(io, constants.status_name, gpa, .limited(file_max_bytes)) catch return false;
     defer gpa.free(text);
     return status.isRunning(gpa, text, Io.Clock.real.now(io).toSeconds());
@@ -158,7 +164,8 @@ fn say(io: Io, text: []const u8) !void {
     try Io.File.stdout().writeStreamingAll(io, text);
 }
 
-fn ownPid() u32 {
+/// This process's id.
+pub fn ownPid() u32 {
     return switch (builtin.os.tag) {
         .linux => @intCast(std.os.linux.getpid()),
         .windows => std.os.windows.GetCurrentProcessId(),

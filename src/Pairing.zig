@@ -64,6 +64,8 @@ own_name_length: u8,
 own_id: peer_id.Id,
 port: u16,
 has_keys: bool,
+/// Remote is on, see `setRemote`. Off, the port stays closed and nothing pairs.
+remote: bool = false,
 /// Keys were stored or deleted since the last `poll`.
 keys_changed: bool = false,
 hosts: Hosts,
@@ -115,9 +117,36 @@ pub fn portFrom(value: ?[]const u8) u16 {
     };
 }
 
+/// Turning it off closes the port with every connection on it, the window and a running pairing. Keys stay.
+pub fn setRemote(p: *Pairing, on: bool) void {
+    p.remote = on;
+    if (on) return;
+    if (p.window.isActive(p.io)) {
+        p.window.close(p.io);
+        p.record(.{ .error_kind = .off }, null);
+    }
+    if (p.pairer.isRunning()) {
+        var buffer: [constants.address_max_bytes]u8 = undefined;
+        const device_address = buffer[0..p.pairer.address().len];
+        @memcpy(device_address, p.pairer.address());
+        p.pairer.deinit(p.io);
+        p.pairer = .{};
+        p.record(.{ .error_kind = .off }, device_address);
+    }
+    p.closePort();
+}
+
+fn closePort(p: *Pairing) void {
+    const listener = if (p.listener) |*l| l else return;
+    listener.stop(p.io);
+    p.listener = null;
+    log.info("port {d} closed", .{p.port});
+}
+
 /// `pair_code`: opens the window with a fresh code, replacing an open one, and the port if it is closed.
 /// A port that cannot be opened fails the window right away.
 pub fn openWindow(p: *Pairing) void {
+    if (!p.remote) return p.record(.{ .error_kind = .off }, null);
     p.window.openFresh(p.io, Io.Clock.awake.now(p.io).toMilliseconds(), Io.Clock.real.now(p.io).toSeconds());
     p.dirty = true;
     if (p.listener == null) p.listen() catch |e| {
@@ -131,6 +160,7 @@ pub fn openWindow(p: *Pairing) void {
 
 /// `pair`: starts pairing with the device at `device_address`. Refused while another pairing runs.
 pub fn pair(p: *Pairing, device_address: []const u8, code: []const u8) void {
+    if (!p.remote) return p.record(.{ .error_kind = .off }, if (device_address.len > constants.address_max_bytes) "" else device_address);
     p.pairer.start(p.io, p.keys_dir, p.ownName(), p.own_id, device_address, code) catch |e| {
         log.info("not pairing with {s}: {t}", .{ device_address, e });
         const kind: pairing_file.Error = switch (e) {
@@ -284,12 +314,9 @@ pub fn ownName(p: *const Pairing) []const u8 {
 }
 
 fn updateListener(p: *Pairing, now_ms: i64) void {
-    const wanted = p.has_keys or p.window.isActive(p.io) or p.hosts.anyLeaving();
-    if (p.listener) |*listener| {
-        if (wanted) return;
-        listener.stop(p.io);
-        p.listener = null;
-        log.info("port {d} closed", .{p.port});
+    const wanted = p.remote and (p.has_keys or p.window.isActive(p.io) or p.hosts.anyLeaving());
+    if (p.listener != null) {
+        if (!wanted) p.closePort();
         return;
     }
     if (!wanted) return;
@@ -349,6 +376,7 @@ const TestSide = struct {
         side.guests = try .init(std.testing.allocator, std.testing.io, side.tmp.dir);
         errdefer side.guests.deinit();
         side.pairing = try Pairing.init(std.testing.allocator, std.testing.io, side.tmp.dir, name, port, &side.guests);
+        side.pairing.setRemote(true);
     }
 
     fn deinit(side: *TestSide) void {
@@ -387,6 +415,53 @@ fn pollUntilDone(device: *TestSide, host: *TestSide) !void {
     }
     device.poll();
     host.poll();
+}
+
+test "with remote off nothing listens or pairs, and turning it off closes what is open" {
+    var device: TestSide = undefined;
+    try device.init("device", 0);
+    defer device.deinit();
+    const p = &device.pairing;
+    var buf: [pairing_file.buffer_size]u8 = undefined;
+    try keys.save(std.testing.io, p.keys_dir, "host", @splat(3));
+    p.refreshKeys();
+    p.openWindow();
+    device.poll();
+    try std.testing.expect(p.listener != null);
+
+    p.setRemote(false);
+    try std.testing.expectEqual(null, p.listener);
+    try std.testing.expect(!p.isBusy());
+    device.poll();
+    try std.testing.expectEqual(null, p.listener);
+    try std.testing.expect(contains(try device.file(&buf), "\"code\":null"));
+    try std.testing.expect(contains(try device.file(&buf), "\"error\":\"off\""));
+
+    p.openWindow();
+    try std.testing.expect(!p.isBusy());
+    p.pair("127.0.0.1:1", "123456");
+    try std.testing.expect(!p.isBusy());
+    device.poll();
+    try std.testing.expect(contains(try device.file(&buf), "\"address\":\"127.0.0.1:1\",\"ok\":false,\"error\":\"off\""));
+
+    // The key is still there, so the port opens again.
+    p.setRemote(true);
+    device.poll();
+    try std.testing.expect(p.listener != null);
+}
+
+test "turning remote off ends a running pairing" {
+    var silent = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(std.testing.io, .{});
+    defer silent.deinit(std.testing.io);
+    var host: TestSide = undefined;
+    try host.init("host", 0);
+    defer host.deinit();
+    var buffer: [32]u8 = undefined;
+    host.pairing.pair(try std.fmt.bufPrint(&buffer, "127.0.0.1:{d}", .{silent.socket.address.getPort()}), "123456");
+    try std.testing.expect(host.pairing.isBusy());
+    host.pairing.setRemote(false);
+    try std.testing.expect(!host.pairing.isBusy());
+    try std.testing.expectEqual(.off, host.pairing.last.?.outcome.error_kind.?);
 }
 
 fn contains(text: []const u8, part: []const u8) bool {

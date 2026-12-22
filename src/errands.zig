@@ -49,6 +49,10 @@ fn endUnwanted(io: Io, hub: *Hub, link: *Link) void {
 fn follow(io: Io, hub: *Hub, links: *Links, jobs_dir: Io.Dir, job: *Job, now_ms: i64) bool {
     const name = job.running_on.?;
     const link = links.findNamed(name) orelse {
+        if (!links.remote) {
+            log.info("job {s}: remote is off, taken back from {s}", .{ job.id, name });
+            return false;
+        }
         // Without a list yet, the device may still come.
         if (hub.devices.config.list.len > 0 and !isPaired(hub, name)) {
             log.info("job {s}: {s} is not in the list or not paired any more", .{ job.id, name });

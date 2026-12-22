@@ -85,6 +85,14 @@ pub fn writePairCode(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32) !void {
     try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
 }
 
+/// Asks a running daemon to turn remote on or off.
+pub fn writeRemote(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, on: bool) !void {
+    var name_buf: [64]u8 = undefined;
+    var body_buf: [96]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"type\":\"remote\",\"version\":{d},\"client\":{d},\"on\":{}}}\n", .{ constants.request_version, pid, on });
+    try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
+}
+
 fn nameLessThan(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
 }

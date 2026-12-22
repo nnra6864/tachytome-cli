@@ -84,7 +84,7 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Several addresses per device, e.g. its LAN and its NetBird one: the host tries them in order and uses the first that answers with the device's key, `devices` and `devices.json` carry the list, and a job goes on when the address changes.
 - [ ] Pairing by request: the host dials an address, the device asks its user to accept, both show the same short number to compare, nobody types a code. Needs a protocol in DESIGN first, the number has to catch someone in the middle: both sides commit to their keys before it can be known, so an attacker gets one blind guess per request. One request at a time, it expires, and nothing is stored before both accept.
 - [ ] [?] A request needs the port open before any pairing, today it's only open with a key or a pairing window. And how a device without mpv open or a screen accepts.
-- [ ] Remote off: no listening, no dialing, open connections close, only `local` renders, keys stay.
+- [x] `remote`: a switch, off by default, without which nothing listens or is dialed, from Tachytome or `tachytome remote on|off`.
 
 ## Loose ends
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.

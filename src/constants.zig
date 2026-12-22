@@ -33,6 +33,12 @@ pub const status_name = "daemon.json";
 /// Pairing file read by Tachytome.
 pub const pairing_name = "pairing.json";
 
+/// Whether remote is on, see remote.zig.
+pub const remote_name = "remote.json";
+
+/// Version of the remote file format.
+pub const remote_version: u32 = 1;
+
 /// This install's id, see `peer_id_length`.
 pub const id_name = "id.json";
 

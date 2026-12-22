@@ -34,6 +34,7 @@ pub const Type = enum {
     pair_drop,
     unpair,
     rename,
+    remote,
     stay,
 };
 
@@ -92,6 +93,8 @@ pub const Body = union(Type) {
     pair_drop,
     unpair: []const u8,
     rename: Rename,
+    /// On or off.
+    remote: bool,
     stay,
 };
 
@@ -172,6 +175,7 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .name = try fields.string(obj, "name", diag),
             .to = try fields.string(obj, "to", diag),
         } },
+        .remote => .{ .remote = try fields.boolean(obj, "on", diag) },
         .stay => .stay,
     };
 }
