@@ -2,6 +2,8 @@
 //! Needs `ffmpeg` and `ffprobe` on PATH, Linux only.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const Harness = @import("Harness.zig");
 const Proxy = @import("Proxy.zig");
 
@@ -960,4 +962,124 @@ test "Ctrl+C asks while it renders, the render starts over with the next daemon"
     try h.waitDead(daemon);
     try h.waitDead(ffmpeg);
     try std.testing.expectEqual(1, try h.countJobs("a"));
+}
+
+/// A copy of the daemon's program with a state dir of its own, and a server on `port` with one release of it.
+const Updater = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    server: std.process.Child,
+
+    const port = 23995;
+    const address = std.fmt.comptimePrint("http://127.0.0.1:{d}/me/tachytome-cli", .{port});
+    const asset = "tachytome-linux-" ++ @tagName(builtin.cpu.arch);
+    const files = "www/me/tachytome-cli/releases/download/3.0.7";
+    const tags = "www/api/v1/repos/me/tachytome-cli";
+    const new_program = "the new one";
+
+    fn init() !Updater {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        errdefer std.testing.allocator.free(root);
+        try tmp.dir.createDirPath(io, files);
+        try tmp.dir.createDirPath(io, tags);
+        try tmp.dir.writeFile(io, .{ .sub_path = tags ++ "/tags", .data = "[{\"name\":\"4.0.0\"},{\"name\":\"3.0.7\"},{\"name\":\"0.0.1\"}]" });
+        try tmp.dir.writeFile(io, .{ .sub_path = files ++ "/" ++ asset, .data = new_program });
+        var u: Updater = .{ .tmp = tmp, .root = root, .server = undefined };
+        try u.writeSums(new_program);
+        try u.putProgram();
+        var port_buf: [8]u8 = undefined;
+        u.server = try std.process.spawn(io, .{
+            .argv = &.{ "python3", "-m", "http.server", "--bind", "127.0.0.1", try std.fmt.bufPrint(&port_buf, "{d}", .{port}) },
+            .cwd = .{ .dir = try tmp.dir.openDir(io, "www", .{}) },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        return u;
+    }
+
+    fn deinit(u: *Updater) void {
+        u.server.kill(std.testing.io);
+        std.testing.allocator.free(u.root);
+        u.tmp.cleanup();
+    }
+
+    fn putProgram(u: *Updater) !void {
+        const io = std.testing.io;
+        try std.Io.Dir.cwd().copyFile(build_options.daemon_path, u.tmp.dir, "tachytome", io, .{ .permissions = .executable_file });
+    }
+
+    fn writeSums(u: *Updater, content: []const u8) !void {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
+        var buf: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{x}  {s}\n", .{ &hash, asset });
+        try u.tmp.dir.writeFile(std.testing.io, .{ .sub_path = files ++ "/SHA256SUMS", .data = text });
+    }
+
+    /// Runs it with `args` until the server answers, fails unless it prints `part` and exits with `code`.
+    fn expect(u: *Updater, args: []const []const u8, code: u8, part: []const u8) !void {
+        const io = std.testing.io;
+        const gpa = std.testing.allocator;
+        const program = try std.fmt.allocPrint(gpa, "{s}/tachytome", .{u.root});
+        defer gpa.free(program);
+        var argv: [3][]const u8 = undefined;
+        argv[0] = program;
+        @memcpy(argv[1..][0..args.len], args);
+        const state = try std.fmt.allocPrint(gpa, "{s}/state", .{u.root});
+        defer gpa.free(state);
+        var env = try std.testing.environ.createMap(gpa);
+        defer env.deinit();
+        try env.put("XDG_STATE_HOME", state);
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            const result = try std.process.run(gpa, io, .{ .argv = argv[0 .. args.len + 1], .environ_map = &env });
+            defer gpa.free(result.stdout);
+            defer gpa.free(result.stderr);
+            // The server takes a moment to start.
+            if (tries < 50 and std.mem.find(u8, result.stdout, "Failed to connect") != null) {
+                try io.sleep(.fromMilliseconds(100), .awake);
+                continue;
+            }
+            errdefer std.debug.print("printed: {s}{s}\n", .{ result.stdout, result.stderr });
+            try std.testing.expect(std.mem.find(u8, result.stdout, part) != null);
+            try std.testing.expectEqual(code, result.term.exited);
+            return;
+        }
+    }
+
+    fn isNew(u: *Updater) !bool {
+        const gpa = std.testing.allocator;
+        const text = try u.tmp.dir.readFileAlloc(std.testing.io, "tachytome", gpa, .limited(64 * 1024 * 1024));
+        defer gpa.free(text);
+        return std.mem.eql(u8, text, new_program);
+    }
+};
+
+test "update replaces the program with the newest one of its major and remembers the address" {
+    var u = try Updater.init();
+    defer u.deinit();
+    try u.expect(&.{ "update", Updater.address ++ ".git" }, 0, "Updated to 3.0.7");
+    try std.testing.expect(try u.isNew());
+    const stat = try u.tmp.dir.statFile(std.testing.io, "tachytome", .{});
+    try std.testing.expect(stat.permissions.toMode() & 0o100 != 0);
+    try u.putProgram();
+    try u.expect(&.{"update"}, 0, "3.0.7 from " ++ Updater.address);
+    try std.testing.expect(try u.isNew());
+    try std.testing.expectError(error.FileNotFound, u.tmp.dir.statFile(std.testing.io, "state/tachytome/daemon/update.new", .{}));
+}
+
+test "update leaves the program alone when the download is wrong, and an address without releases isn't remembered" {
+    var u = try Updater.init();
+    defer u.deinit();
+    try u.writeSums("something else");
+    try u.expect(&.{ "update", Updater.address }, 1, "It doesn't match SHA256SUMS");
+    try std.testing.expect(!try u.isNew());
+    try u.expect(&.{ "update", Updater.address ++ "-wrong" }, 1, "No release at");
+    try u.expect(&.{ "update", "git@host:me/x" }, 1, "Not an http address");
+    try u.writeSums(Updater.new_program);
+    try u.expect(&.{"update"}, 0, "Updated to 3.0.7");
 }

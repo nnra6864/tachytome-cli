@@ -25,6 +25,7 @@ const remote = @import("remote.zig");
 const signals = @import("signals.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
+const version = @import("version.zig");
 
 const Io = std.Io;
 
@@ -75,7 +76,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     try log.attachFile(dir);
     defer log.deinit();
     signals.install();
-    log.info("started, pid {d}, state dir {s}", .{ processId(), state });
+    log.info("started {s}, pid {d}, state dir {s}", .{ version.current, processId(), state });
     state_dir.makePrivate(io, dir) catch |e| log.warn("other users may be able to read {s}: {t}", .{ daemon_path, e });
     var hub = Hub.init(init.gpa, options.exit_when_idle);
     defer hub.deinit();

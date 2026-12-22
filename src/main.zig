@@ -9,6 +9,8 @@ const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
 const remote_command = @import("remote_command.zig");
 const Terminal = @import("Terminal.zig");
+const update_command = @import("update_command.zig");
+const version = @import("version.zig");
 
 /// Runs what the command line asks for, see `cli.parse`.
 pub fn main(init: std.process.Init) !u8 {
@@ -34,6 +36,19 @@ pub fn main(init: std.process.Init) !u8 {
                 log.err("cannot turn remote {s}: {t}", .{ if (on) "on" else "off", e });
                 return 1;
             };
+        },
+        .update => |address| {
+            console.attachParent();
+            log.init(init.io, true);
+            return update_command.run(init, address) catch |e| {
+                log.err("cannot update: {t}", .{e});
+                return 1;
+            };
+        },
+        .version => {
+            console.attachParent();
+            try std.Io.File.stdout().writeStreamingAll(init.io, version.current ++ "\n");
+            return 0;
         },
         .daemon => |options| {
             log.init(init.io, !options.exit_when_idle);
@@ -82,6 +97,7 @@ test {
     std.testing.refAllDecls(@import("ffmpeg_output.zig"));
     std.testing.refAllDecls(@import("fields.zig"));
     std.testing.refAllDecls(@import("firewall.zig"));
+    std.testing.refAllDecls(@import("Forge.zig"));
     std.testing.refAllDecls(@import("Guest.zig"));
     std.testing.refAllDecls(@import("Guests.zig"));
     std.testing.refAllDecls(@import("Hosts.zig"));
@@ -122,12 +138,15 @@ test {
     std.testing.refAllDecls(@import("schedule.zig"));
     std.testing.refAllDecls(@import("Session.zig"));
     std.testing.refAllDecls(@import("signals.zig"));
+    std.testing.refAllDecls(@import("source.zig"));
     std.testing.refAllDecls(@import("state_dir.zig"));
     std.testing.refAllDecls(@import("status.zig"));
     std.testing.refAllDecls(@import("StderrTail.zig"));
     std.testing.refAllDecls(@import("tcp.zig"));
     std.testing.refAllDecls(@import("Terminal.zig"));
     std.testing.refAllDecls(@import("test_util.zig"));
+    std.testing.refAllDecls(@import("update_command.zig"));
+    std.testing.refAllDecls(@import("version.zig"));
     std.testing.refAllDecls(@import("Window.zig"));
     std.testing.refAllDecls(@import("wire.zig"));
 }

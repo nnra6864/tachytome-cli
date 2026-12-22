@@ -38,6 +38,8 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 | `tachytome --exit-when-idle` | Same, but exits after 60 s with no live client and no job left. What Tachytome starts. |
 | `tachytome pair`             | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.         |
 | `tachytome remote on\|off`   | Turns remote on or off, see Remote. For machines without mpv open.                     |
+| `tachytome update [address]` | Replaces it with the newest release, see Updating.                                     |
+| `tachytome version`          | Prints its version, `--version` too.                                                   |
 
 Tachytome starts `tachytome --exit-when-idle` in the background when no daemon runs.
 A plain `tachytome` started while an idle-exit one runs sends it `stay`, so it stops exiting when idle, and exits unless it's in a terminal.
@@ -80,6 +82,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.    |
 | `daemon/id.json`        | daemon | This install's random id, see Ids.                                          |
 | `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                |
+| `daemon/source.json`    | both   | `version`, `url`, where the daemon was downloaded from, see Updating.       |
 | `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.             |
 | `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.           |
 | `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.     |
@@ -458,6 +461,19 @@ A device whose host is gone for `grace` drops an unfinished upload or a paused j
 | x86_64 and aarch64 macOS               |                                                                                                                        |
 
 Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Windows.
+
+## Updating
+
+`tachytome update` replaces the executable it runs as, only when a person runs it. The daemon never looks for updates.
+
+1. The address is the argument, else `url` of `source.json`, else GitHub. `source.json` is `version` 1 and `url`, the web address of this repo there.
+   An address is stored once it has a release, so it's only needed to switch. Tachytome stores it when it downloads the daemon, and its installers do.
+2. The tags come from the forge's API, GitHub, Forgejo or Gitea, or GitLab. The newest one with the same major version or 0 wins, a 0.0.x build takes 3.x.y.
+3. It asks at a terminal, in a script and on Windows it goes on, there the shell keeps the keyboard.
+4. curl downloads the file for this machine to `update.new`, which has to match `SHA256SUMS`. curl brings the system's certificates and proxy settings.
+5. The new file replaces the old one in one step, through `sudo` when the folder needs root. Windows keeps the old one as `.exe.old`, a program that runs can't be deleted there.
+
+A running daemon goes on as the old version until it restarts, so renders aren't touched.
 
 ## Releases
 

@@ -42,6 +42,18 @@ pub const firewall_name = "firewall";
 /// Version of the remote file format.
 pub const remote_version: u32 = 1;
 
+/// Where this program was downloaded from, see source.zig.
+pub const source_name = "source.json";
+
+/// Version of the source file format.
+pub const source_version: u32 = 1;
+
+/// Where updates come from until something else is stored.
+pub const default_source = "https://github.com/nnra6864/tachytome-cli";
+
+/// The download of an update, in the daemon folder.
+pub const update_name = "update.new";
+
 /// This install's id, see `peer_id_length`.
 pub const id_name = "id.json";
 

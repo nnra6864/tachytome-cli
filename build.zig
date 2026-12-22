@@ -1,4 +1,5 @@
 const std = @import("std");
+const zon = @import("build.zig.zon");
 
 /// What a release has a binary for, named `tachytome-<os>-<arch>`.
 const release_targets = [_]std.Target.Query{
@@ -62,6 +63,9 @@ fn addDaemon(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             .strip = strip,
         }),
     });
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", zon.version);
+    exe.root_module.addOptions("build_options", options);
     if (target.result.os.tag == .windows) exe.subsystem = .windows;
     return exe;
 }

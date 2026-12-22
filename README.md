@@ -21,6 +21,8 @@ Then add the machine in Tachytome's Devices, `s-s` `D`, and say yes on both. Whe
 | `tachytome`                | Starts it or attaches to it, `d` detaches, Ctrl+C stops it.       |
 | `tachytome remote on\|off` | Lets paired machines connect, off by default.                     |
 | `tachytome pair`           | Shows a code to pair with, or asks about a machine that wants to. |
+| `tachytome update`         | Updates it, from where it was downloaded or the address you add.  |
+| `tachytome version`        | Prints its version.                                               |
 
 Addresses, firewall and everything else are in the [wiki](https://wiki.tachytome.nnstdios.com/master/en/devices/).
 

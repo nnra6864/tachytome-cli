@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const atomic_file = @import("atomic_file.zig");
 const constants = @import("constants.zig");
 const Pairing = @import("Pairing.zig");
+const root = @import("root.zig");
 
 const Io = std.Io;
 
@@ -40,7 +41,7 @@ pub fn offer(io: Io, gpa: std.mem.Allocator, daemon_dir: Io.Dir, port_text: ?[]c
     }
     var script_buf: [script_max_bytes]u8 = undefined;
     const command = try script(&script_buf, tool, port);
-    if (!runAsRoot(io, command)) {
+    if (!root.run(io, command, &.{})) {
         return say(io, try std.fmt.bufPrint(&buf, "The firewall wasn't changed, let it through with:\nsudo sh -c '{s}'\n", .{command}));
     }
     var new_buf: [64]u8 = undefined;
@@ -94,15 +95,6 @@ fn script(buf: []u8, tool: Tool, port: u16) ![]const u8 {
         .ufw => std.fmt.bufPrint(buf, "printf \"%s\\n\" \"[tachytome]\" \"title=Tachytome\" \"description=Renders for paired machines\" \"ports={d}/tcp\" > " ++ ufw_profile_path ++ " && ufw allow tachytome", .{port}),
         .firewalld => std.fmt.bufPrint(buf, "firewall-cmd --permanent --new-service=tachytome; firewall-cmd --permanent --service=tachytome --add-port={d}/tcp && firewall-cmd --permanent --add-service=tachytome && firewall-cmd --add-port={d}/tcp", .{ port, port }),
     };
-}
-
-/// False when it failed, or there is no sudo. sudo asks for the password on this terminal.
-fn runAsRoot(io: Io, command: []const u8) bool {
-    const as_root = [_][]const u8{ "sudo", "sh", "-c", command };
-    const argv: []const []const u8 = if (std.os.linux.geteuid() == 0) as_root[1..] else &as_root;
-    var child = std.process.spawn(io, .{ .argv = argv }) catch return false;
-    const term = child.wait(io) catch return false;
-    return term.success();
 }
 
 fn readAnswer(io: Io) !Answer {

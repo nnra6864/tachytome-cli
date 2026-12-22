@@ -1,0 +1,258 @@
+//! `tachytome update`: replaces this program with the newest release that goes with the same Tachytome (see
+//! "Updating" in doc/DESIGN.md). curl does the downloads, as it does for Tachytome and its installers.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const constants = @import("constants.zig");
+const Forge = @import("Forge.zig");
+const pair_command = @import("pair_command.zig");
+const root = @import("root.zig");
+const source = @import("source.zig");
+const state_dir = @import("state_dir.zig");
+const version = @import("version.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+const failed_exit_code: u8 = 1;
+const text_max_bytes = 4 * 1024 * 1024;
+const read_buffer_size = 64 * 1024;
+const old_ext = ".old";
+const is_windows = builtin.os.tag == .windows;
+const place_script = "cp \"$1\" \"$2.new\" && chmod 755 \"$2.new\" && mv -f \"$2.new\" \"$2\"";
+
+/// Runs the command, returns the exit code. `address` is kept for the next time once releases were found there,
+/// without one the last is used.
+pub fn run(init: std.process.Init, address: ?[]const u8) !u8 {
+    // Everything here lives until the command ends.
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const state = try state_dir.resolve(arena, builtin.os.tag, init.environ_map);
+    const daemon_path = try Io.Dir.path.join(arena, &.{ state, constants.daemon_dir_name });
+    try Io.Dir.cwd().createDirPath(io, daemon_path);
+    var dir = try Io.Dir.cwd().openDir(io, daemon_path, .{ .iterate = true });
+    defer dir.close(io);
+    try state_dir.makePrivate(io, dir);
+
+    const stored = try source.read(io, arena, dir);
+    const forge = Forge.parse(address orelse stored orelse constants.default_source) orelse {
+        try say(io, arena, "Not an http address: {s}\n", .{address orelse stored.?});
+        return failed_exit_code;
+    };
+    var web: Web = .{ .io = io, .arena = arena };
+    const release = (try findRelease(&web, forge)) orelse {
+        try say(io, arena, "No release at {s}{s}{s}\n", .{ forge.url, if (web.problem.len > 0) ", " else "", web.problem });
+        return failed_exit_code;
+    };
+    if (stored == null or !std.mem.eql(u8, stored.?, forge.url)) try source.write(io, dir, forge.url);
+    if (!version.isNewer(release.tag, version.current)) {
+        try say(io, arena, "Up to date, {s} is the newest at {s}\n", .{ version.current, forge.url });
+        return 0;
+    }
+    const name = assetName() orelse {
+        try say(io, arena, "There are no builds for this machine\n", .{});
+        return failed_exit_code;
+    };
+    try say(io, arena, "{s} -> {s} from {s}\n", .{ version.current, release.tag, forge.url });
+    if (!try isWanted(io, arena)) return 0;
+
+    defer dir.deleteFile(io, constants.update_name) catch {}; // never downloaded
+    const new_path = try Io.Dir.path.join(arena, &.{ daemon_path, constants.update_name });
+    const sums = try web.text(try forge.fileUrl(arena, release.kind, release.tag, "SHA256SUMS"));
+    if (sums == null or !try web.file(try forge.fileUrl(arena, release.kind, release.tag, name), new_path)) {
+        try say(io, arena, "Couldn't download it, {s}\n", .{web.problem});
+        return failed_exit_code;
+    }
+    const expected = hashOf(sums.?, name);
+    if (expected == null or !std.mem.eql(u8, &expected.?, &try hashFile(io, dir, constants.update_name))) {
+        try say(io, arena, "It doesn't match SHA256SUMS, not updated\n", .{});
+        return failed_exit_code;
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const own_path = path_buf[0..try std.process.executablePath(io, &path_buf)];
+    place(io, arena, new_path, own_path) catch |e| {
+        try say(io, arena, "Can't replace {s}: {t}{s}\n", .{ own_path, e, if (is_windows and e == error.AccessDenied) ", run it as admin" else "" });
+        return failed_exit_code;
+    };
+    try say(io, arena, "Updated to {s}\n", .{release.tag});
+    if (pair_command.daemonRuns(io, arena, dir)) try say(io, arena, "The running daemon stays the old one until it restarts\n", .{});
+    return 0;
+}
+
+const Release = struct { kind: Forge.Kind, tag: []const u8 };
+
+fn findRelease(web: *Web, forge: Forge) !?Release {
+    var first_problem: []const u8 = "";
+    for (forge.kinds()) |kind| {
+        web.problem = "";
+        if (try web.text(try forge.tagsUrl(web.arena, kind))) |text| if (parseTags(web.arena, text)) |tags| {
+            return .{ .kind = kind, .tag = version.pick(version.current, tags) orelse return null };
+        };
+        // The likeliest kind is tried first, the others mostly fail because it isn't one.
+        if (first_problem.len == 0) first_problem = web.problem;
+    }
+    web.problem = first_problem;
+    return null;
+}
+
+/// The names in a forge's JSON list of tags, null when it isn't one. `arena` keeps them.
+fn parseTags(arena: Allocator, text: []const u8) ?[]const []const u8 {
+    const Tag = struct { name: []const u8 };
+    const tags = std.json.parseFromSliceLeaky([]const Tag, arena, text, .{ .ignore_unknown_fields = true }) catch return null;
+    const names = arena.alloc([]const u8, tags.len) catch return null;
+    for (names, tags) |*name, tag| name.* = tag.name;
+    return names;
+}
+
+/// Name of the release file for this machine, null when releases have none.
+fn assetName() ?[]const u8 {
+    const has_os = switch (builtin.os.tag) {
+        .linux, .macos, .windows => true,
+        else => false,
+    };
+    const has_arch = switch (builtin.cpu.arch) {
+        .x86_64, .aarch64 => true,
+        else => false,
+    };
+    if (!has_os or !has_arch) return null;
+    return "tachytome-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.cpu.arch) ++ if (is_windows) ".exe" else "";
+}
+
+const Hash = [Sha256.digest_length]u8;
+
+/// The hash of `name` in the text of `SHA256SUMS`.
+fn hashOf(sums: []const u8, name: []const u8) ?Hash {
+    var lines = std.mem.tokenizeAny(u8, sums, "\r\n");
+    while (lines.next()) |line| {
+        var parts = std.mem.tokenizeScalar(u8, line, ' ');
+        const hex = parts.next() orelse continue;
+        const file = parts.next() orelse continue;
+        if (!std.mem.eql(u8, std.mem.cutPrefix(u8, file, "*") orelse file, name)) continue;
+        var hash: Hash = undefined;
+        if (hex.len != hash.len * 2) return null;
+        _ = std.fmt.hexToBytes(&hash, hex) catch return null;
+        return hash;
+    }
+    return null;
+}
+
+fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !Hash {
+    const file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    var hasher = Sha256.init(.{});
+    var buf: [read_buffer_size]u8 = undefined;
+    var pos: u64 = 0;
+    while (true) {
+        const len = try file.readPositionalAll(io, &buf, pos);
+        hasher.update(buf[0..len]);
+        pos += len;
+        if (len < buf.len) return hasher.finalResult();
+    }
+}
+
+/// Puts `new_path` where this program is. A daemon that runs keeps the old file until it ends.
+fn place(io: Io, arena: Allocator, new_path: []const u8, own_path: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    if (is_windows) {
+        // A program that runs can be renamed there, but not replaced.
+        const old_path = try std.mem.concat(arena, u8, &.{ own_path, old_ext });
+        cwd.deleteFile(io, old_path) catch |e| if (e != error.FileNotFound) return e;
+        try cwd.rename(own_path, cwd, old_path, io);
+        cwd.copyFile(new_path, cwd, own_path, io, .{}) catch |e| {
+            try cwd.rename(old_path, cwd, own_path, io);
+            return e;
+        };
+        return;
+    }
+    cwd.copyFile(new_path, cwd, own_path, io, .{ .permissions = .executable_file }) catch |e| switch (e) {
+        error.AccessDenied, error.PermissionDenied => {
+            try say(io, arena, "{s} needs root\n", .{own_path});
+            if (!root.run(io, place_script, &.{ new_path, own_path })) return e;
+        },
+        else => return e,
+    };
+}
+
+/// Asks at a terminal. In a script, and on Windows where the shell keeps the keyboard, running it is the answer.
+fn isWanted(io: Io, arena: Allocator) !bool {
+    if (is_windows or !try Io.File.stdin().isTty(io)) return true;
+    var buffer: [128]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(io, &buffer);
+    while (true) {
+        try say(io, arena, "Update? (y/n)\n", .{});
+        const line = (reader.interface.takeDelimiter('\n') catch return false) orelse return false;
+        switch (pair_command.parseAnswer(line)) {
+            .yes => return true,
+            .no => return false,
+            .none => {},
+        }
+    }
+}
+
+/// Runs curl. After something failed `problem` says why.
+const Web = struct {
+    io: Io,
+    arena: Allocator,
+    problem: []const u8 = "",
+
+    fn text(web: *Web, url: []const u8) !?[]const u8 {
+        return web.curl(&.{ "curl", "-fsSL", "--connect-timeout", "15", url });
+    }
+
+    fn file(web: *Web, url: []const u8, path: []const u8) !bool {
+        return try web.curl(&.{ "curl", "-fsSL", "--connect-timeout", "15", "-o", path, url }) != null;
+    }
+
+    fn curl(web: *Web, argv: []const []const u8) !?[]const u8 {
+        const result = std.process.run(web.arena, web.io, .{ .argv = argv, .stdout_limit = .limited(text_max_bytes) }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => {
+                web.problem = "curl isn't installed";
+                return null;
+            },
+            else => {
+                web.problem = @errorName(e);
+                return null;
+            },
+        };
+        if (result.term.success()) return result.stdout;
+        web.problem = std.mem.trim(u8, result.stderr, " \r\n");
+        return null;
+    }
+};
+
+fn say(io: Io, arena: Allocator, comptime fmt: []const u8, args: anytype) !void {
+    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(arena, fmt, args));
+}
+
+test "a file's hash is read from SHA256SUMS, with and without the binary mark" {
+    const hex: [64]u8 = @splat('a');
+    const sums = "00  other\n" ++ hex ++ "  tachytome-linux-x86_64\r\n" ++ hex ++ " *win.exe\nabcd  short\n";
+    const expected: Hash = @splat(0xaa);
+    try std.testing.expectEqual(expected, hashOf(sums, "tachytome-linux-x86_64").?);
+    try std.testing.expectEqual(expected, hashOf(sums, "win.exe").?);
+    try std.testing.expectEqual(null, hashOf(sums, "short"));
+    try std.testing.expectEqual(null, hashOf(sums, "tachytome-linux"));
+}
+
+test "tags are read from a forge's list, an error page has none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tags = parseTags(arena.allocator(), "[{\"name\":\"3.0.0\",\"commit\":{\"sha\":\"x\"}},{\"name\":\"0.0.1\"}]").?;
+    try std.testing.expectEqual(2, tags.len);
+    try std.testing.expectEqualStrings("3.0.0", tags[0]);
+    try std.testing.expect(parseTags(arena.allocator(), "{\"message\":\"404\"}") == null);
+    try std.testing.expect(parseTags(arena.allocator(), "<html>") == null);
+}
+
+test "a file is hashed whole" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data: [read_buffer_size + 10]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = &data });
+    var expected: Hash = undefined;
+    Sha256.hash(&data, &expected, .{});
+    try std.testing.expectEqual(expected, try hashFile(io, tmp.dir, "f"));
+}

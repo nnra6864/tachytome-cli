@@ -218,7 +218,8 @@ const Question = struct {
 /// The Windows build isn't a console program, the shell doesn't wait for it and keeps the keyboard.
 const can_read_answers = builtin.os.tag != .windows;
 
-fn parseAnswer(line: []const u8) Ask.Answer {
+/// What a typed line says, `.none` when it is neither.
+pub fn parseAnswer(line: []const u8) Ask.Answer {
     const text = std.mem.trim(u8, line, " \t\r");
     if (std.ascii.eqlIgnoreCase(text, "y") or std.ascii.eqlIgnoreCase(text, "yes")) return .yes;
     if (std.ascii.eqlIgnoreCase(text, "n") or std.ascii.eqlIgnoreCase(text, "no")) return .no;
