@@ -423,5 +423,6 @@ Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Wind
 
 - The major version is Tachytome's: 3.x.y works with every Tachytome 3. Minor and patch are the daemon's own, it can release without Tachytome.
   A change that breaks an older Tachytome 3 waits for 4.0.0. The wire and file format versions are separate and only move when the format does.
-- `version` in `build.zig.zon` is the one place it is set. Pushing a tag with that exact version, e.g. `3.0.0`, runs `.forgejo/workflows/release.yaml`, any other tag fails.
+- Until Tachytome 3.0.0 is out it is 0.0.x, test builds that promise nothing. Its 3.0.0 is released right before Tachytome's.
+- `version` in `build.zig.zon` is the one place it is set. Pushing a tag with that exact version, e.g. `0.0.1`, runs `.forgejo/workflows/release.yaml`, any other tag fails.
 - `zig build release` makes `zig-out/release/tachytome-<os>-<arch>` for every target above, `.exe` on Windows. The workflow attaches them and `SHA256SUMS` to the tag's release, one made by hand keeps its text.
