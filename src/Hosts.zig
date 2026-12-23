@@ -23,13 +23,20 @@ io: Io,
 keys_dir: Io.Dir,
 guests: *Guests,
 mutex: Io.Mutex = .init,
-/// Guarded by `mutex`, like `caps` and `generation`.
+/// Guarded by `mutex`, like everything up to `generation`.
 list: std.ArrayList(*Host) = .empty,
-caps: Capabilities = .{},
-/// Counts the published capabilities, 0 is none yet.
+workers: []Worker = &.{},
+is_farm: bool = false,
+/// Counts what was published, 0 is nothing yet.
 generation: u32 = 0,
 /// Set when a host unpaired and its key was deleted here.
 keys_changed: std.atomic.Value(bool) = .init(false),
+
+/// One machine that can render a host's job: this one, on a farm those it hands jobs to.
+pub const Worker = struct {
+    name: []const u8,
+    caps: Capabilities,
+};
 
 /// How often a new connection looks whether the old one of the same host ended.
 const replace_check_ms = 20;
@@ -49,13 +56,14 @@ const Host = struct {
     seen_changes: u64 = 0,
     listed: bool = false,
     mutex: Io.Mutex = .init,
-    /// Guarded by `mutex`, like `dropping`.
-    outgoing: ?Outgoing = null,
+    /// Outputs the host fetches, one after the other, kept until it drops the job. Guarded by `mutex`, like `dropping`.
+    outgoing: std.ArrayList(Outgoing) = .empty,
     /// Jobs whose end the host waits to hear about.
     dropping: std.ArrayList([]u8) = .empty,
 
     fn deinit(host: *Host) void {
-        if (host.outgoing) |*out| out.deinit();
+        for (host.outgoing.items) |*out| out.deinit();
+        host.outgoing.deinit(host.hosts.gpa);
         for (host.dropping.items) |id| host.hosts.gpa.free(id);
         host.dropping.deinit(host.hosts.gpa);
     }
@@ -145,29 +153,42 @@ const Host = struct {
     }
 
     pub fn outgoingFile(host: *Host) ?*Outgoing {
-        return if (host.outgoing) |*out| out else null;
+        for (host.outgoing.items) |*out| if (!out.ended) return out;
+        return null;
+    }
+
+    fn findOutgoing(host: *const Host, id: []const u8) ?usize {
+        for (host.outgoing.items, 0..) |*out, i| if (std.mem.eql(u8, out.jobId(), id)) return i;
+        return null;
+    }
+
+    fn removeOutgoing(host: *Host, index: usize) void {
+        var out = host.outgoing.orderedRemove(index);
+        out.deinit();
     }
 
     /// The output can't be read, so the job failed after all.
     pub fn readFailed(host: *Host) void {
-        const out = &host.outgoing.?;
+        const out = host.outgoingFile().?;
         host.hosts.guests.failOutput(host.name(), out.jobId());
-        out.deinit();
-        host.outgoing = null;
+        host.removeOutgoing(host.findOutgoing(out.jobId()).?);
     }
 
-    fn sendFile(host: *Host, out: Outgoing) !void {
+    /// Takes over `file`, also when it fails.
+    fn sendFile(host: *Host, file: Outgoing) !void {
+        var out = file;
+        errdefer out.deinit();
         try host.mutex.lock(host.hosts.io);
         defer host.mutex.unlock(host.hosts.io);
-        if (host.outgoing) |*old| old.deinit();
-        host.outgoing = out;
+        if (host.findOutgoing(out.jobId())) |old| host.removeOutgoing(old);
+        try host.outgoing.append(host.hosts.gpa, out);
     }
 
     fn confirm(host: *Host, news: wire.Offset) !void {
         try host.mutex.lock(host.hosts.io);
         defer host.mutex.unlock(host.hosts.io);
-        const out = host.outgoingFile() orelse return;
-        if (std.mem.eql(u8, out.jobId(), news.id)) out.confirm(news.bytes);
+        const index = host.findOutgoing(news.id) orelse return;
+        host.outgoing.items[index].confirm(news.bytes);
     }
 
     /// Stops sending the job's output, and remembers to tell the host once it is deleted.
@@ -175,10 +196,7 @@ const Host = struct {
         const gpa = host.hosts.gpa;
         try host.mutex.lock(host.hosts.io);
         defer host.mutex.unlock(host.hosts.io);
-        if (host.outgoing) |*out| if (std.mem.eql(u8, out.jobId(), id)) {
-            out.deinit();
-            host.outgoing = null;
-        };
+        if (host.findOutgoing(id)) |index| host.removeOutgoing(index);
         try host.dropping.ensureUnusedCapacity(gpa, 1);
         host.dropping.appendAssumeCapacity(try gpa.dupe(u8, id));
     }
@@ -199,10 +217,10 @@ pub fn init(gpa: Allocator, io: Io, keys_dir: Io.Dir, guests: *Guests) Hosts {
     return .{ .gpa = gpa, .io = io, .keys_dir = keys_dir, .guests = guests };
 }
 
-/// Frees the capabilities. Every `serve` must have returned.
+/// Frees what was published. Every `serve` must have returned.
 pub fn deinit(hosts: *Hosts) void {
     hosts.list.deinit(hosts.gpa);
-    hosts.caps.deinit(hosts.gpa);
+    freeWorkers(hosts.gpa, hosts.workers);
     hosts.* = undefined;
 }
 
@@ -225,16 +243,49 @@ pub fn serve(hosts: *Hosts, session: *Session, peer: *const keys.Found) void {
     log.info("host {s} disconnected: {t}", .{ peer.name(), reason });
 }
 
-/// Sends every host, connected now or later, what this device can do, if that changed. Whether it has room for a
-/// job they get from `guests`.
-pub fn publish(hosts: *Hosts, caps: Capabilities) Allocator.Error!void {
+/// Sends every host, connected now or later, what `workers` can do for it, if that changed. Whether there is room
+/// for a job they get from `guests`.
+pub fn publish(hosts: *Hosts, workers: []const Worker, is_farm: bool) Allocator.Error!void {
     hosts.mutex.lockUncancelable(hosts.io);
     defer hosts.mutex.unlock(hosts.io);
-    if (hosts.generation > 0 and hosts.caps.eql(caps)) return;
-    const copy = try caps.clone(hosts.gpa);
-    hosts.caps.deinit(hosts.gpa);
-    hosts.caps = copy;
+    if (hosts.generation > 0 and hosts.is_farm == is_farm and sameWorkers(hosts.workers, workers)) return;
+    const copy = try copyWorkers(hosts.gpa, workers);
+    freeWorkers(hosts.gpa, hosts.workers);
+    hosts.workers = copy;
+    hosts.is_farm = is_farm;
     hosts.generation += 1;
+}
+
+fn sameWorkers(a: []const Worker, b: []const Worker) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !x.caps.eql(y.caps)) return false;
+    return true;
+}
+
+fn copyWorkers(gpa: Allocator, workers: []const Worker) Allocator.Error![]Worker {
+    const copy = try gpa.alloc(Worker, workers.len);
+    var count: usize = 0;
+    errdefer {
+        for (copy[0..count]) |*worker| freeWorker(gpa, worker);
+        gpa.free(copy);
+    }
+    for (workers, copy) |from, *to| {
+        const name = try gpa.dupe(u8, from.name);
+        errdefer gpa.free(name);
+        to.* = .{ .name = name, .caps = try from.caps.clone(gpa) };
+        count += 1;
+    }
+    return copy;
+}
+
+fn freeWorkers(gpa: Allocator, workers: []Worker) void {
+    for (workers) |*worker| freeWorker(gpa, worker);
+    gpa.free(workers);
+}
+
+fn freeWorker(gpa: Allocator, worker: *Worker) void {
+    gpa.free(worker.name);
+    worker.caps.deinit(gpa);
 }
 
 /// Tells the host `name` to forget the key, if it is connected, and drops its jobs.
@@ -305,12 +356,19 @@ fn remove(hosts: *Hosts, host: *Host) void {
 
 /// The status if `host` doesn't know it yet. The caller frees it.
 fn nextStatus(hosts: *Hosts, host: *Host) !?[]u8 {
-    const room = hosts.guests.room();
+    const room = hosts.guests.room(host.name());
     hosts.mutex.lockUncancelable(hosts.io);
     defer hosts.mutex.unlock(hosts.io);
     if (hosts.generation == 0) return null;
     if (hosts.generation == host.sent_generation and std.meta.eql(host.sent_room, room)) return null;
-    const text = try device_status.render(hosts.gpa, room, hosts.caps);
+    var arena: std.heap.ArenaAllocator = .init(hosts.gpa);
+    defer arena.deinit();
+    // A farm never sends a job back to its host, so what only that one can do doesn't count.
+    var parts: std.ArrayList(Capabilities) = .empty;
+    for (hosts.workers) |worker| {
+        if (!std.mem.eql(u8, worker.name, host.name())) try parts.append(arena.allocator(), worker.caps);
+    }
+    const text = try device_status.render(hosts.gpa, room, hosts.is_farm, try Capabilities.unite(arena.allocator(), parts.items));
     host.sent_generation = hosts.generation;
     host.sent_room = room;
     return text;

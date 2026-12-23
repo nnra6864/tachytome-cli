@@ -1,6 +1,6 @@
 //! The jobs hosts gave this machine, see "Jobs on devices" in doc/DESIGN.md. The connection tasks bring
-//! offers, input and wishes, the main loop's `poll` renders one at a time and cleans up. This is also where
-//! `local` and the hosts agree on who gets to render next. Must not move once a listener uses it.
+//! offers, input and wishes, the main loop's `poll` renders one at a time and cleans up, on a farm farm.zig has
+//! them rendered instead. This is also where `local` and the hosts agree on who gets to render next. Must not move once a listener uses it.
 
 const std = @import("std");
 const command = @import("command.zig");
@@ -29,10 +29,29 @@ list: std.ArrayList(*Guest) = .empty,
 local_busy: bool = false,
 machine_pause: pausing.Mode = .off,
 stopping: bool = false,
+/// Set on a farm, change it with `setFarm`.
+farm: ?Farm = null,
+farm_memory: std.heap.ArenaAllocator.State = .init,
 /// Counts what hosts should hear about.
 changes: u64 = 0,
 /// Whether this machine became busy or free since the last `poll`.
 busy_changed: bool = false,
+
+/// What a farm has to render with.
+pub const Farm = struct {
+    /// The machines that could take a host's job now, or have one.
+    workers: []const []const u8,
+    /// How many of them have a job of this machine's own.
+    own_jobs: usize,
+    /// None is left because this machine, the last one, is paused.
+    is_paused: bool,
+
+    fn eql(a: Farm, b: Farm) bool {
+        if (a.own_jobs != b.own_jobs or a.is_paused != b.is_paused or a.workers.len != b.workers.len) return false;
+        for (a.workers, b.workers) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        return true;
+    }
+};
 
 /// Opens `work/` in the daemon folder and takes over the jobs the last daemon left there. An ffmpeg of it that
 /// still runs is killed.
@@ -50,6 +69,7 @@ pub fn init(gpa: Allocator, io: Io, daemon_dir: Io.Dir) !Guests {
 pub fn deinit(g: *Guests) void {
     for (g.list.items) |guest| guest.destroy(g.gpa);
     g.list.deinit(g.gpa);
+    g.farm_memory.promote(g.gpa).deinit();
     g.gpa.free(g.work_path);
     g.work.close(g.io);
     g.* = undefined;
@@ -70,11 +90,53 @@ pub fn stop(g: *Guests) void {
     }
 }
 
+/// This machine is a farm with a copy of `farm`, or none.
+pub fn setFarm(g: *Guests, farm: ?Farm) Allocator.Error!void {
+    g.lock();
+    defer g.unlock();
+    if (g.farm == null and farm == null) return;
+    if (g.farm) |old| if (farm) |new| if (old.eql(new)) return;
+    var arena: std.heap.ArenaAllocator = .init(g.gpa);
+    errdefer arena.deinit();
+    var copy = farm;
+    if (copy) |*own| {
+        const workers = try arena.allocator().alloc([]const u8, own.workers.len);
+        for (own.workers, workers) |from, *to| to.* = try arena.allocator().dupe(u8, from);
+        own.workers = workers;
+    }
+    g.farm_memory.promote(g.gpa).deinit();
+    g.farm_memory = arena.state;
+    g.farm = copy;
+}
+
+/// Takes the news about the job `id` for its host. False when it isn't one a farm has, nobody else hears of it then.
+pub fn note(g: *Guests, id: []const u8, status: job_file.Status) bool {
+    g.lock();
+    defer g.unlock();
+    const guest = g.find(id) orelse return false;
+    if (!guest.farmed) return false;
+    if (status.progress) |text| {
+        guest.progress_length = @min(text.len, guest.progress.len);
+        @memcpy(guest.progress[0..guest.progress_length], text[0..guest.progress_length]);
+        g.changed(guest);
+    }
+    if (status.state == .failed) g.failed(guest, status.error_text orelse constants.ffmpeg_error, status.log orelse "");
+    return true;
+}
+
+/// It failed, where doesn't matter. Call with the lock held, like the next ones.
+pub fn failed(g: *Guests, guest: *Guest, error_text: []const u8, log_text: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(g.gpa);
+    defer arena.deinit();
+    guest.fail(g.gpa, error_text, job_file.validUtf8(arena.allocator(), log_text) catch "");
+    g.finished(guest, Io.Clock.real.now(g.io).toSeconds());
+}
+
 /// `local` wants to render: false while a job of a host is here. True keeps hosts out until `releaseLocal`.
 pub fn claimLocal(g: *Guests) bool {
     g.lock();
     defer g.unlock();
-    if (g.active() != null) return false;
+    if (g.isTaken()) return false;
     g.local_busy = true;
     return true;
 }
@@ -90,7 +152,12 @@ pub fn releaseLocal(g: *Guests) void {
 pub fn isBusy(g: *Guests) bool {
     g.lock();
     defer g.unlock();
-    return g.active() != null;
+    return g.isTaken();
+}
+
+/// A farm only renders here itself what it had before it was one.
+fn isTaken(g: *const Guests) bool {
+    return if (g.farm == null) g.active() != null else g.anyRender();
 }
 
 /// Paused, this machine takes no jobs, and `on` also gives back what it has, with the next `poll`.
@@ -102,21 +169,41 @@ pub fn setPause(g: *Guests, mode: pausing.Mode) void {
 
 /// What the hosts hear about whether this machine takes a job. `paused` is only true once nothing renders, until
 /// then it's `busy`, which older hosts know too.
-pub const Room = struct { busy: bool, paused: bool };
+pub const Room = struct {
+    busy: bool,
+    paused: bool,
+    /// How many jobs of that host fit, with the ones it has here already.
+    slots: u32 = 1,
+};
 
-/// Whether there is room for a job right now.
-pub fn room(g: *Guests) Room {
+/// Whether there is room for a job of `host` right now.
+pub fn room(g: *Guests, host: []const u8) Room {
     g.lock();
     defer g.unlock();
-    return g.roomNow();
+    return g.roomNow(host);
 }
 
-fn roomNow(g: *const Guests) Room {
+fn roomNow(g: *const Guests, host: []const u8) Room {
+    if (g.farm) |farm| return g.farmRoom(farm, host);
     const is_rendering = g.local_busy or g.active() != null;
     return .{
         .busy = is_rendering or g.machine_pause != .off,
         .paused = g.machine_pause == .on or (g.machine_pause == .when_done and !is_rendering),
     };
+}
+
+fn farmRoom(g: *const Guests, farm: Farm, host: []const u8) Room {
+    var workers: usize = 0;
+    for (farm.workers) |name| workers += @intFromBool(!std.mem.eql(u8, name, host));
+    var all: usize = 0;
+    var of_host: usize = 0;
+    for (g.list.items) |guest| {
+        if (!guest.isActive()) continue;
+        all += 1;
+        of_host += @intFromBool(std.mem.eql(u8, guest.host, host));
+    }
+    const left = workers -| farm.own_jobs -| all;
+    return .{ .busy = left == 0, .paused = farm.is_paused, .slots = @intCast(of_host + left) };
 }
 
 /// Whether the daemon has to stay: a job is not finished, or its host is connected and may fetch it.
@@ -146,7 +233,7 @@ pub fn offer(g: *Guests, host: []const u8, job: wire.Offer) ?[]const u8 {
     if (!portable.check(job.args)) return constants.args_error;
     g.lock();
     defer g.unlock();
-    if (g.stopping or g.roomNow().busy or g.find(job.id) != null) return constants.busy_error;
+    if (g.stopping or g.roomNow(host).busy or g.find(job.id) != null) return constants.busy_error;
     g.add(host, job) catch |e| {
         log.warn("cannot take job {s} from {s}: {t}", .{ job.id, host, e });
         return constants.transfer_error;
@@ -275,10 +362,13 @@ pub fn poll(g: *Guests, now_ms: i64, unix_s: i64) bool {
     while (i < g.list.items.len) {
         const guest = g.list.items[i];
         expire(guest, now_ms, unix_s);
-        if (g.machine_pause == .on and guest.isActive() and !guest.dropping) g.giveBack(guest);
+        const is_here = g.farm == null or guest.render != null;
+        if (g.machine_pause == .on and is_here and guest.isActive() and !guest.dropping) g.giveBack(guest);
         // Its host finds out when it's back.
         if (guest.returning and !guest.host_here) guest.dropping = true;
-        if (guest.dropping) {
+        if (guest.farmed) {
+            // farm.zig takes it out of the queue first.
+        } else if (guest.dropping) {
             if (g.remove(guest)) {
                 _ = g.list.swapRemove(i);
                 continue;
@@ -287,7 +377,7 @@ pub fn poll(g: *Guests, now_ms: i64, unix_s: i64) bool {
             if (guest.render != null) kill(guest);
         } else if (guest.render != null) {
             g.follow(guest, unix_s);
-        } else if (guest.state == .ready and !g.local_busy and !g.stopping and !g.anyRender()) {
+        } else if (guest.state == .ready and g.farm == null and !g.local_busy and !g.stopping and !g.anyRender()) {
             g.start(guest, unix_s);
         }
         i += 1;
@@ -296,7 +386,8 @@ pub fn poll(g: *Guests, now_ms: i64, unix_s: i64) bool {
     return g.busy_changed;
 }
 
-fn giveBack(g: *Guests, guest: *Guest) void {
+/// Its host puts it back in line.
+pub fn giveBack(g: *Guests, guest: *Guest) void {
     log.info("job {s}: given back to {s}", .{ guest.offer.id, guest.host });
     guest.returning = true;
     g.busy_changed = true;
@@ -405,11 +496,7 @@ fn finish(g: *Guests, guest: *Guest, unix_s: i64) void {
     };
     const size: ?u64 = if (Io.Dir.cwd().statFile(g.io, guest.output, .{})) |info| info.size else |_| null;
     if (ok and size != null) {
-        guest.state = .done;
-        guest.size = size.?;
-        log.info("job {s} of {s}: done", .{ guest.offer.id, guest.host });
-        // Only the output is of use now.
-        if (guest.offer.url == null) Io.Dir.cwd().deleteFile(g.io, guest.input) catch |e| log.warn("cannot delete {s}: {t}", .{ guest.input, e });
+        g.done(guest, size.?);
     } else {
         switch (render.outcome) {
             .term => |term| log.warn("job {s} of {s}: failed, ffmpeg {f}", .{ guest.offer.id, guest.host, term }),
@@ -425,6 +512,15 @@ fn finish(g: *Guests, guest: *Guest, unix_s: i64) void {
     g.finished(guest, unix_s);
 }
 
+/// Its output is there, `size` bytes.
+pub fn done(g: *Guests, guest: *Guest, size: u64) void {
+    guest.state = .done;
+    guest.size = size;
+    log.info("job {s} of {s}: done", .{ guest.offer.id, guest.host });
+    // Only the output is of use now.
+    if (guest.offer.url == null) Io.Dir.cwd().deleteFile(g.io, guest.input) catch |e| log.warn("cannot delete {s}: {t}", .{ guest.input, e });
+}
+
 fn failTransfer(g: *Guests, guest: *Guest, e: anyerror) void {
     log.warn("job {s}: cannot receive its input: {t}", .{ guest.offer.id, e });
     var buffer: [128]u8 = undefined;
@@ -433,14 +529,15 @@ fn failTransfer(g: *Guests, guest: *Guest, e: anyerror) void {
 }
 
 /// It is `done` or `failed` now.
-fn finished(g: *Guests, guest: *Guest, unix_s: i64) void {
+pub fn finished(g: *Guests, guest: *Guest, unix_s: i64) void {
     guest.finished = unix_s;
     g.busy_changed = true;
     g.save(guest);
     g.changed(guest);
 }
 
-fn changed(g: *Guests, guest: *Guest) void {
+/// Its host should hear about it.
+pub fn changed(g: *Guests, guest: *Guest) void {
     g.changes += 1;
     guest.changed_at = g.changes;
 }
@@ -485,7 +582,7 @@ fn loadAll(g: *Guests) !void {
     }
 }
 
-fn save(g: *Guests, guest: *const Guest) void {
+pub fn save(g: *Guests, guest: *const Guest) void {
     guest.save(g.gpa, g.io) catch |e| log.warn("cannot save job {s}: {t}", .{ guest.offer.id, e });
 }
 
@@ -520,11 +617,11 @@ fn uploadingOf(g: *const Guests, host: []const u8, id: []const u8) ?*Guest {
     return if (guest.state == .uploading and !guest.dropping and !guest.returning) guest else null;
 }
 
-fn lock(g: *Guests) void {
+pub fn lock(g: *Guests) void {
     g.mutex.lockUncancelable(g.io);
 }
 
-fn unlock(g: *Guests) void {
+pub fn unlock(g: *Guests) void {
     g.mutex.unlock(g.io);
 }
 
@@ -604,25 +701,48 @@ fn expectReport(g: *Guests, host: []const u8, seen: *u64, part: []const u8) !voi
     try std.testing.expect(std.mem.find(u8, text, part) != null);
 }
 
+test "a farm takes as many jobs as it has machines, a host's own machine doesn't count for it" {
+    var w: TestWork = undefined;
+    try w.init();
+    defer w.deinit();
+    const g = &w.guests;
+    try g.setFarm(.{ .workers = &.{ "a", "x", "y" }, .own_jobs = 0, .is_paused = false });
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 2 }, g.room("a"));
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 3 }, g.room("b"));
+    try std.testing.expectEqual(null, g.offer("b", testOffer("1")));
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 1 }, g.room("a"));
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 3 }, g.room("b"));
+    try std.testing.expectEqual(null, g.offer("a", testOffer("2")));
+    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", testOffer("3")).?);
+    try std.testing.expectEqual(null, g.offer("b", testOffer("3")));
+    try std.testing.expectEqual(Room{ .busy = true, .paused = false, .slots = 2 }, g.room("b"));
+    // None of them is rendered here.
+    try std.testing.expect(!g.isBusy() and g.claimLocal());
+    try g.setFarm(.{ .workers = &.{ "a", "x", "y" }, .own_jobs = 1, .is_paused = false });
+    try std.testing.expect(g.room("b").busy);
+    try g.setFarm(null);
+    try std.testing.expect(g.isBusy());
+}
+
 test "a paused machine takes nothing and gives its job back, when done it keeps the one it has" {
     var w: TestWork = undefined;
     try w.init();
     defer w.deinit();
     const g = &w.guests;
     var seen: u64 = 0;
-    try std.testing.expectEqual(Room{ .busy = false, .paused = false }, g.room());
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false }, g.room("a"));
     try std.testing.expectEqual(null, g.offer("a", testOffer("1")));
     g.setHere("a", true);
     try expectReport(g, "a", &seen, "uploading");
 
     g.setPause(.when_done);
     _ = g.poll(0, 0);
-    try std.testing.expectEqual(Room{ .busy = true, .paused = false }, g.room());
+    try std.testing.expectEqual(Room{ .busy = true, .paused = false }, g.room("a"));
     try std.testing.expectEqual(1, g.write("a", .{ .id = "1", .offset = 0, .data = "x" }).?);
 
     g.setPause(.on);
     try std.testing.expect(g.poll(0, 0));
-    try std.testing.expectEqual(Room{ .busy = true, .paused = true }, g.room());
+    try std.testing.expectEqual(Room{ .busy = true, .paused = true }, g.room("a"));
     try std.testing.expectEqual(null, g.write("a", .{ .id = "1", .offset = 1, .data = "y" }));
     // It stays until its host was told.
     _ = g.poll(0, 0);

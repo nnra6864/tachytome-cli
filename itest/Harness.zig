@@ -717,6 +717,34 @@ pub fn listDevices(h: *Harness, name: []const u8, device_port: u16, grace_s: u32
     try h.send("devices", fields);
 }
 
+/// Makes this machine a farm that hands jobs to `name`, listening on `device_port`, and renders some itself.
+pub fn makeFarm(h: *Harness, name: []const u8, device_port: u16) !void {
+    const file = try h.path("state/tachytome/device_list.json");
+    defer h.gpa.free(file);
+    const text = try std.fmt.allocPrint(h.gpa, "{{\"version\":1,\"list\":[{{\"name\":\"{s}\",\"addresses\":[\"127.0.0.1:{d}\"],\"on\":true}},{{\"name\":\"local\",\"addresses\":[],\"on\":true}}]}}", .{ name, device_port });
+    defer h.gpa.free(text);
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = file, .data = text });
+    try h.send("farm", "\"on\":true");
+}
+
+/// Runs `tachytome` with `args` on this machine's state, fails unless it exits with `code` and prints `part`.
+pub fn command(h: *Harness, args: []const []const u8, code: u8, part: []const u8) !void {
+    var argv: [4][]const u8 = undefined;
+    argv[0] = build_options.daemon_path;
+    @memcpy(argv[1..][0..args.len], args);
+    const state_home = try std.fmt.allocPrint(h.gpa, "{s}/state", .{h.root});
+    defer h.gpa.free(state_home);
+    var env = try std.testing.environ.createMap(h.gpa);
+    defer env.deinit();
+    try env.put("XDG_STATE_HOME", state_home);
+    const result = try std.process.run(h.gpa, h.io, .{ .argv = argv[0 .. args.len + 1], .environ_map = &env });
+    defer h.gpa.free(result.stdout);
+    defer h.gpa.free(result.stderr);
+    errdefer std.debug.print("{s} printed: {s}{s}\n", .{ args[0], result.stdout, result.stderr });
+    try std.testing.expect(std.mem.find(u8, result.stdout, part) != null);
+    try std.testing.expectEqual(code, result.term.exited);
+}
+
 /// Sends a device list of the one device `name`, which listens on both `ports` of this machine.
 pub fn listTwoPorts(h: *Harness, name: []const u8, ports: [2]u16) !void {
     const fields = try std.fmt.allocPrint(h.gpa, "\"grace\":60,\"unreachable\":\"next\",\"list\":[{{\"name\":\"{s}\",\"addresses\":[\"127.0.0.1:{d}\",\"127.0.0.1:{d}\"],\"on\":true}}]", .{ name, ports[0], ports[1] });

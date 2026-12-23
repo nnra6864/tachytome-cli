@@ -8,6 +8,7 @@ const Incoming = @import("Incoming.zig");
 const Job = @import("Job.zig");
 const job_file = @import("job_file.zig");
 const Outgoing = @import("Outgoing.zig");
+const schedule = @import("schedule.zig");
 const wire = @import("wire.zig");
 
 const Errand = @This();
@@ -80,6 +81,11 @@ pub fn init(gpa: Allocator, io: Io, job: *const Job, grace_s: u32, phase: Phase)
         .input_ext = if (input) |path| wire.extension(path) else "",
         .output_ext = wire.extension(job.temp),
         .grace_s = grace_s,
+        // One that can't be read never gets this far.
+        .needs = schedule.parseNeeds(a, job.needs) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidNeeds => .{},
+        },
     };
     var errand: Errand = .{
         .gpa = gpa,

@@ -60,6 +60,29 @@ pub fn clone(src: Capabilities, gpa: Allocator) Allocator.Error!Capabilities {
     };
 }
 
+/// What all of `parts` together can do, with the version of the first that knows its own. Lives in `arena`.
+pub fn unite(arena: Allocator, parts: []const Capabilities) Allocator.Error!Capabilities {
+    var all: Capabilities = .{};
+    var encoders: std.ArrayList([]const u8) = .empty;
+    var found: std.ArrayList([]const u8) = .empty;
+    for (parts) |part| {
+        if (all.ffmpeg == null) all.ffmpeg = part.ffmpeg;
+        try addNew(arena, &encoders, part.encoders);
+        try addNew(arena, &found, part.features);
+    }
+    all.encoders = encoders.items;
+    all.features = found.items;
+    return all;
+}
+
+fn addNew(arena: Allocator, list: *std.ArrayList([]const u8), names: []const []const u8) Allocator.Error!void {
+    for (names) |name| {
+        for (list.items) |known| {
+            if (std.mem.eql(u8, known, name)) break;
+        } else try list.append(arena, name);
+    }
+}
+
 fn dupeStrings(arena: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
     const copy = try arena.alloc([]const u8, list.len);
     for (list, copy) |from, *to| to.* = try arena.dupe(u8, from);
@@ -81,6 +104,18 @@ fn eqlStrings(a: []const []const u8, b: []const []const u8) bool {
         if (!std.mem.eql(u8, x, y)) return false;
     }
     return true;
+}
+
+test "united capabilities have everything once" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const all = try unite(arena.allocator(), &.{
+        .{},
+        .{ .ffmpeg = "8.0", .encoders = &.{ "libx264", "aac" }, .features = &.{"setts"} },
+        .{ .ffmpeg = "9.0", .encoders = &.{ "aac", "av1_vaapi" } },
+    });
+    try std.testing.expect(all.eql(.{ .ffmpeg = "8.0", .encoders = &.{ "libx264", "aac", "av1_vaapi" }, .features = &.{"setts"} }));
+    try std.testing.expectEqual(null, (try unite(arena.allocator(), &.{})).ffmpeg);
 }
 
 const sample_version = @embedFile("testdata/ffmpeg_8_0_version.txt");

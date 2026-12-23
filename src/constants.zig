@@ -54,6 +54,9 @@ pub const device_list_max_bytes: usize = 1024 * 1024;
 /// In the state dir itself, shared with Tachytome: the firewall rule that was added, or not to ask.
 pub const firewall_name = "firewall";
 
+/// How long `tachytome add` waits for the other machine.
+pub const add_wait_ms: i64 = 30_000;
+
 /// Version of the files `switch_file` reads.
 pub const switch_version: u32 = 1;
 

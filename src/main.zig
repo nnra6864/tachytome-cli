@@ -5,6 +5,7 @@ const attach = @import("attach.zig");
 const cli = @import("cli.zig");
 const console = @import("console.zig");
 const daemon = @import("daemon.zig");
+const device_command = @import("device_command.zig");
 const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
 const switch_command = @import("switch_command.zig");
@@ -33,6 +34,14 @@ pub fn main(init: std.process.Init) !u8 {
             console.attachParent();
             log.init(init.io, true);
             return switch_command.run(init, wish) catch |e| {
+                log.err("cannot do that: {t}", .{e});
+                return 1;
+            };
+        },
+        .devices => |wish| {
+            console.attachParent();
+            log.init(init.io, true);
+            return device_command.run(init, wish) catch |e| {
                 log.err("cannot do that: {t}", .{e});
                 return 1;
             };
@@ -90,7 +99,10 @@ test {
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("deadline.zig"));
     std.testing.refAllDecls(@import("Devices.zig"));
+    std.testing.refAllDecls(@import("device_command.zig"));
+    std.testing.refAllDecls(@import("device_list.zig"));
     std.testing.refAllDecls(@import("device_status.zig"));
+    std.testing.refAllDecls(@import("farm.zig"));
     std.testing.refAllDecls(@import("dispatch.zig"));
     std.testing.refAllDecls(@import("Errand.zig"));
     std.testing.refAllDecls(@import("errands.zig"));

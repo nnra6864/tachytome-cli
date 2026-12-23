@@ -1,5 +1,5 @@
 //! The host's connection to one device: dials its addresses in order, keeps the session up and redials with
-//! backoff, on its own task, and moves the one job the device has, its `Errand`. The main loop takes what changed with `take`, and
+//! backoff, on its own task, and moves the jobs the device has, its `Errand`s, usually one, a farm takes several. The main loop takes what changed with `take`, and
 //! gives, follows and ends jobs. Lives on the heap, the task holds a pointer to it.
 
 const std = @import("std");
@@ -57,7 +57,7 @@ connected_at: []const u8 = "",
 /// The device told all the jobs of ours it has, they are in `held`.
 listed: bool = false,
 held: std.ArrayList(Held) = .empty,
-errand: ?Errand = null,
+errands: std.ArrayList(Errand) = .empty,
 /// Only the task uses the rest.
 opened: bool = false,
 told: bool = false,
@@ -98,7 +98,8 @@ pub fn destroy(link: *Link) void {
     const gpa = link.shared.gpa;
     link.task.cancel(link.shared.io);
     link.update.deinit(gpa);
-    if (link.errand) |*errand| errand.deinit();
+    for (link.errands.items) |*errand| errand.deinit();
+    link.errands.deinit(gpa);
     link.forgetHeld();
     link.held.deinit(gpa);
     secureZero(u8, &link.psk);
@@ -115,7 +116,7 @@ pub fn rename(link: *Link, to: []const u8) Allocator.Error!void {
     link.shared.gpa.free(link.name);
     link.name = copy;
     // `jobs/<id>.json` has the name too.
-    if (link.errand) |*errand| errand.changed = true;
+    for (link.errands.items) |*errand| errand.changed = true;
 }
 
 /// Uses `addresses` from now on. A connection to one of them stays, another one ends and the device is dialed
@@ -189,11 +190,11 @@ pub fn take(link: *Link) ?Devices.Update {
     return link.update;
 }
 
-/// Whether the device can get a job: connected, without one of ours, and nothing left to clean up.
+/// Whether the device can get a job: connected, and nothing left to clean up. How many it takes the caller knows.
 pub fn isFree(link: *Link) bool {
     link.lock();
     defer link.unlock();
-    if (link.session == null or !link.listed or link.errand != null) return false;
+    if (link.session == null or !link.listed) return false;
     for (link.held.items) |held| {
         if (held.dropping) return false;
     }
@@ -207,54 +208,74 @@ pub fn isConnected(link: *Link) bool {
     return link.session != null;
 }
 
-/// Gives the device `job`, or with `asking` one it got before a restart. It must not have another.
+/// Gives the device `job`, or with `asking` one it got before a restart. It must not have it already.
 pub fn give(link: *Link, job: *const Job, grace_s: u32, phase: Errand.Phase) !void {
     var errand = try Errand.init(link.shared.gpa, link.shared.io, job, grace_s, phase);
+    errdefer errand.deinit();
     link.lock();
     defer link.unlock();
-    std.debug.assert(link.errand == null);
+    std.debug.assert(link.findErrand(job.id) == null);
     // The device's jobs were told already, so it is known whether this one is there.
     if (link.listed) errand.listed();
-    link.errand = errand;
+    try link.errands.append(link.shared.gpa, errand);
 }
 
 /// Whether the job `id` is with the device.
 pub fn hasErrand(link: *Link, id: []const u8) bool {
     link.lock();
     defer link.unlock();
-    const errand = link.errand orelse return false;
-    return std.mem.eql(u8, errand.id, id);
+    return link.findErrand(id) != null;
 }
 
-/// Whether the device has any job of ours that isn't finished.
-pub fn hasAnyErrand(link: *Link) bool {
+/// Calls `use(context, *Errand)` with the errand of the job `id`, if there is one.
+pub fn withErrand(link: *Link, id: []const u8, context: anytype, comptime use: anytype) void {
     link.lock();
     defer link.unlock();
-    return link.errand != null;
+    if (link.findErrand(id)) |index| use(context, &link.errands.items[index]);
 }
 
-/// Calls `use(context, *Errand)` with the errand, if there is one.
-pub fn withErrand(link: *Link, context: anytype, comptime use: anytype) void {
+/// Forgets the errand of the job `id`. What the device has of it is dropped by `dropUnwanted`.
+pub fn endErrand(link: *Link, id: []const u8) void {
     link.lock();
     defer link.unlock();
-    if (link.errand) |*errand| use(context, errand);
+    link.removeErrand(link.findErrand(id) orelse return);
 }
 
-/// Forgets the errand. What the device has of it is dropped by `dropUnwanted`.
-pub fn endErrand(link: *Link) void {
+/// Forgets every errand for which `isUnwanted(context, *Errand)` is true. Returns whether there was one.
+pub fn endErrands(link: *Link, context: anytype, comptime isUnwanted: anytype) bool {
     link.lock();
     defer link.unlock();
-    if (link.errand) |*errand| errand.deinit();
-    link.errand = null;
+    var ended = false;
+    var i = link.errands.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (!isUnwanted(context, &link.errands.items[i])) continue;
+        link.removeErrand(i);
+        ended = true;
+    }
+    return ended;
 }
 
-/// Tells the device to delete the jobs that aren't the errand or waiting in `q` to be acknowledged.
+fn removeErrand(link: *Link, index: usize) void {
+    // The order is the one they are sent in.
+    var errand = link.errands.orderedRemove(index);
+    errand.deinit();
+}
+
+fn findErrand(link: *const Link, id: []const u8) ?usize {
+    for (link.errands.items, 0..) |errand, i| {
+        if (std.mem.eql(u8, errand.id, id)) return i;
+    }
+    return null;
+}
+
+/// Tells the device to delete the jobs that aren't an errand or waiting in `q` to be acknowledged.
 pub fn dropUnwanted(link: *Link, q: *const Queue) void {
     link.lock();
     defer link.unlock();
     for (link.held.items) |*held| {
         if (held.dropping) continue;
-        if (link.errand) |errand| if (std.mem.eql(u8, errand.id, held.id)) continue;
+        if (link.findErrand(held.id) != null) continue;
         if (q.find(held.id)) |index| {
             const job = &q.jobs.items[index];
             if (job.state == .done and job.isOn(link.name)) continue;
@@ -343,7 +364,7 @@ fn attach(link: *Link, session: *Session, address: []const u8) Allocator.Error!v
     link.session = session;
     link.listed = false;
     link.forgetHeld();
-    if (link.errand) |*errand| errand.reconnect();
+    for (link.errands.items) |*errand| errand.reconnect();
 }
 
 fn detach(link: *Link) void {
@@ -387,6 +408,8 @@ pub fn handle(link: *Link, session: *Session, message: Session.Message) !void {
             if (link.update.caps) |*unread| unread.deinit(shared.gpa);
             link.update.caps = status.caps;
             link.update.state = if (status.room.paused) .paused else if (status.room.busy) .busy else .idle;
+            link.update.slots = status.room.slots;
+            link.update.is_farm = status.is_farm;
             link.update.last_seen = Io.Clock.real.now(io).toSeconds();
             link.update.is_unreachable = false;
             link.changed = true;
@@ -428,7 +451,7 @@ fn handleJob(link: *Link, session: *Session, arena: Allocator, kind: wire.Kind, 
             link.lock();
             defer link.unlock();
             link.listed = true;
-            if (link.errand) |*errand| errand.listed();
+            for (link.errands.items) |*errand| errand.listed();
         },
         .dropped => link.takeDropped((try wire.parse(wire.Named, arena, body)).id),
         .received => {
@@ -481,12 +504,11 @@ fn write(link: *Link, chunk: Session.Chunk) ?u64 {
     return errand.write(link.shared.io, chunk.offset, chunk.data);
 }
 
-/// The errand if it is the job `id` and the device isn't dropping an older version of it.
+/// The errand of the job `id` if the device isn't dropping an older version of it.
 fn errandOf(link: *Link, id: []const u8) ?*Errand {
-    const errand = if (link.errand) |*errand| errand else return null;
-    if (!std.mem.eql(u8, errand.id, id)) return null;
+    const at = link.findErrand(id) orelse return null;
     if (link.findHeld(id)) |index| if (link.held.items[index].dropping) return null;
-    return errand;
+    return &link.errands.items[at];
 }
 
 fn hold(link: *Link, id: []const u8) Allocator.Error!void {
@@ -519,15 +541,22 @@ pub fn pump(link: *Link, session: *Session) !void {
     return Outgoing.pump(link, &link.mutex, session);
 }
 
-/// For `Outgoing.pump`.
+/// For `Outgoing.pump`. One input after the other, so the first render starts as soon as it can.
 pub fn outgoingFile(link: *Link) ?*Outgoing {
-    const errand = if (link.errand) |*errand| errand else return null;
-    return if (errand.outgoing) |*out| out else null;
+    const errand = link.sending() orelse return null;
+    return &errand.outgoing.?;
 }
 
 /// For `Outgoing.pump`.
 pub fn readFailed(link: *Link) void {
-    link.errand.?.failSending();
+    link.sending().?.failSending();
+}
+
+fn sending(link: *Link) ?*Errand {
+    for (link.errands.items) |*errand| {
+        if (errand.outgoing) |out| if (!out.ended) return errand;
+    }
+    return null;
 }
 
 /// The next thing to tell the device, sent without holding the mutex. Drops go before the offer, which may be
@@ -542,19 +571,20 @@ fn nextMessage(link: *Link) !?struct { kind: wire.Kind, text: []u8 } {
         held.told = true;
         return .{ .kind = .drop, .text = text };
     }
-    const errand = if (link.errand) |*errand| errand else return null;
-    if (errand.phase == .offering and link.listed and !errand.offer_sent) {
-        const text = try gpa.dupe(u8, errand.offer);
-        errdefer gpa.free(text);
-        // The device has it from here on, a cancel or an edit before its first report has to drop it too.
-        try link.hold(errand.id);
-        errand.offer_sent = true;
-        return .{ .kind = .offer, .text = text };
-    }
-    if (errand.phase == .rendering and errand.want_paused != errand.told_paused) {
-        const text = try wire.render(gpa, wire.Pause{ .id = errand.id, .paused = errand.want_paused });
-        errand.told_paused = errand.want_paused;
-        return .{ .kind = .pause, .text = text };
+    for (link.errands.items) |*errand| {
+        if (errand.phase == .offering and link.listed and !errand.offer_sent) {
+            const text = try gpa.dupe(u8, errand.offer);
+            errdefer gpa.free(text);
+            // The device has it from here on, a cancel or an edit before its first report has to drop it too.
+            try link.hold(errand.id);
+            errand.offer_sent = true;
+            return .{ .kind = .offer, .text = text };
+        }
+        if (errand.phase == .rendering and errand.want_paused != errand.told_paused) {
+            const text = try wire.render(gpa, wire.Pause{ .id = errand.id, .paused = errand.want_paused });
+            errand.told_paused = errand.want_paused;
+            return .{ .kind = .pause, .text = text };
+        }
     }
     return null;
 }
@@ -601,16 +631,53 @@ test "a job edited before the device's first report is dropped and offered again
     try link.give(&job, 60, .offering);
     try expectNext(link, .offer);
 
-    link.endErrand();
+    link.endErrand("a");
     link.dropUnwanted(&.{});
     try link.give(&job, 60, .offering);
     try expectNext(link, .drop);
     var session: Session = undefined;
     try std.testing.expectEqual(null, try link.takeReport(&session, .{ .id = "a", .state = .done, .bytes = 5 }));
-    try std.testing.expectEqual(.offering, link.errand.?.phase);
+    try std.testing.expectEqual(.offering, link.errands.items[0].phase);
     link.takeDropped("a");
     _ = try link.takeReport(&session, .{ .id = "a", .state = .rendering });
-    try std.testing.expectEqual(.rendering, link.errand.?.phase);
+    try std.testing.expectEqual(.rendering, link.errands.items[0].phase);
+}
+
+test "several jobs are offered one by one, and their inputs go one after the other" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var shared: Shared = .{ .gpa = gpa, .io = std.testing.io, .keys_dir = tmp.dir, .own_name = "host" };
+    const link = try create(&shared, "farm", &.{}, @splat(1), false);
+    defer link.destroy();
+    link.listed = true;
+    const input = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(input);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.mkv", .data = "12345" });
+    for ([_][]const u8{ "a", "b" }) |id| {
+        const text = try std.fmt.allocPrint(gpa,
+            \\{{"id":"{s}","owner":1,"args":["ffmpeg"],"input":{{"path":"{s}/in.mkv"}},"temp":"/nonexistent/{s}.mkv"}}
+        , .{ id, input, id });
+        defer gpa.free(text);
+        var job = try test_util.job(gpa, text);
+        defer job.deinit(gpa);
+        try link.give(&job, 60, .offering);
+    }
+    try expectNext(link, .offer);
+    try expectNext(link, .offer);
+    try std.testing.expectEqual(null, try link.nextMessage());
+
+    link.errands.items[0].outgoing = try .init(gpa, "a", input, 5, 0);
+    link.errands.items[1].outgoing = try .init(gpa, "b", input, 5, 0);
+    try std.testing.expectEqualStrings("a", link.outgoingFile().?.jobId());
+    link.outgoingFile().?.ended = true;
+    try std.testing.expectEqualStrings("b", link.outgoingFile().?.jobId());
+    link.readFailed();
+    try std.testing.expectEqual(.failed, link.errands.items[1].phase);
+    try std.testing.expectEqual(null, link.outgoingFile());
+
+    link.endErrand("a");
+    try std.testing.expect(!link.hasErrand("a") and link.hasErrand("b"));
 }
 
 fn expectNext(link: *Link, kind: wire.Kind) !void {

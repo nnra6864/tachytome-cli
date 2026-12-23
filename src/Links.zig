@@ -207,7 +207,7 @@ const TestSide = struct {
     /// What it tells its hosts, `busy` with a render of its own.
     fn say(side: *TestSide, busy: bool, caps: Capabilities) void {
         if (busy) std.debug.assert(side.guests.claimLocal()) else side.guests.releaseLocal();
-        side.pairing.publish(caps);
+        side.pairing.publish(&.{.{ .name = constants.local_device_name, .caps = caps }}, false);
     }
 
     fn storeKey(side: *TestSide, name: []const u8, psk: [keys.psk_length]u8) !void {

@@ -107,6 +107,28 @@ pub fn writeAskAnswer(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, id: []const u
     try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
 }
 
+/// Sends a running daemon `message`, a struct with the `type` and fields of a request.
+pub fn write(io: Io, gpa: Allocator, dir: Io.Dir, unix_ms: i64, pid: u32, message: anytype) !void {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("version");
+    try jw.write(constants.request_version);
+    try jw.objectField("client");
+    try jw.write(pid);
+    inline for (comptime std.meta.fieldNames(@TypeOf(message))) |name| {
+        try jw.objectField(name);
+        try jw.write(@field(message, name));
+    }
+    try jw.endObject();
+    // Two of one command can come in the same millisecond.
+    var salt: [1]u8 = undefined;
+    io.random(&salt);
+    var name_buf: [64]u8 = undefined;
+    try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, salt[0]), aw.written());
+}
+
 /// Asks a running daemon to turn remote on or off.
 pub fn writeRemote(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, on: bool) !void {
     var name_buf: [64]u8 = undefined;

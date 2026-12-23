@@ -7,7 +7,9 @@ const cli = @import("cli.zig");
 const constants = @import("constants.zig");
 const Cuts = @import("Cuts.zig");
 const dispatch = @import("dispatch.zig");
+const device_list = @import("device_list.zig");
 const errands = @import("errands.zig");
+const farm = @import("farm.zig");
 const Guests = @import("Guests.zig");
 const Hub = @import("Hub.zig");
 const inbox = @import("inbox.zig");
@@ -41,6 +43,7 @@ const Parts = struct {
 };
 
 const Dirs = struct {
+    state: Io.Dir,
     daemon: Io.Dir,
     in: Io.Dir,
     clients: Io.Dir,
@@ -55,6 +58,8 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     const daemon_path = try std.fmt.allocPrint(init.gpa, "{s}{c}{s}", .{ state, Io.Dir.path.sep, constants.daemon_dir_name });
     defer init.gpa.free(daemon_path);
     try Io.Dir.cwd().createDirPath(io, daemon_path);
+    var state_dir_handle = try Io.Dir.cwd().openDir(io, state, .{});
+    defer state_dir_handle.close(io);
     var dir = try Io.Dir.cwd().openDir(io, daemon_path, .{ .iterate = true });
     defer dir.close(io);
     try dir.createDirPath(io, constants.in_dir_name);
@@ -109,7 +114,8 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     hub.setRemote(switch_file.read(io, dir, constants.remote_name));
     if (switch_file.read(io, dir, constants.pause_name)) try pausing.set(&hub, .on);
     hub.pause_dirty = false;
-    const dirs: Dirs = .{ .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
+    if (switch_file.read(io, dir, constants.farm_name)) hub.setFarm(true);
+    const dirs: Dirs = .{ .state = state_dir_handle, .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
     mainLoop(io, init.gpa, dirs, &hub, .{
         .prober = &prober,
         .default_prober = &default_prober,
@@ -164,14 +170,16 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         if (client_checks.isDue(now_ms, unix_ms)) checkClients(io, gpa, dirs.clients, hub, unix_ms);
         takeRequests(io, gpa, dirs, hub);
         hub.deleteLeftovers(io);
+        if (hub.list_file_changed) readList(io, gpa, dirs.state, hub);
         parts.local.poll(io, hub, dirs.jobs);
         parts.prober.poll(io, now_ms, hub);
         pollDevices(io, dirs.daemon, now_ms, hub, parts);
         errands.poll(io, hub, parts.links, dirs.jobs, now_ms);
+        farm.poll(io, hub, parts.local, parts.links);
         dispatch.run(io, hub, parts.local, parts.links, dirs.jobs, now_ms);
         if (parts.guests.poll(now_ms, Io.Clock.real.now(io).toSeconds())) hub.devices_dirty = true;
         pausing.poll(hub);
-        if (first or hub.devices_dirty) parts.pairing.publish(hub.devices.offered());
+        if (first or hub.devices_dirty) publish(gpa, hub, parts.pairing);
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
@@ -192,6 +200,29 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         first = false;
         io.sleep(.fromMilliseconds(constants.tick_ms), .awake) catch return;
     }
+}
+
+/// Takes the list a client or `tachytome add` wrote. The options come from clients, without one they stay.
+fn readList(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub) void {
+    hub.list_file_changed = false;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const list = device_list.read(arena.allocator(), io, dir) catch |e| return log.warn("cannot read {s}: {t}", .{ constants.device_list_name, e });
+    const is_new = hub.devices.set(gpa, .{
+        .list = list,
+        .grace_s = hub.devices.config.grace_s,
+        .on_unreachable = hub.devices.config.on_unreachable,
+    }) catch |e| return log.err("cannot use the device list: {t}", .{e});
+    if (!is_new) return;
+    hub.devices_dirty = true;
+    hub.list_changed = true;
+}
+
+fn publish(gpa: std.mem.Allocator, hub: *const Hub, pairing: *Pairing) void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const workers = farm.workers(arena.allocator(), hub) catch |e| return log.err("cannot tell the hosts what this machine can do: {t}", .{e});
+    pairing.publish(workers, hub.farm);
 }
 
 /// Pairing and the connections to devices, which follow the list and the keys.
@@ -294,7 +325,7 @@ fn takeRequests(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
     inbox.delete(io, dirs.in, names);
 }
 
-/// Writes `queue.json`, `devices.json`, `remote.json` and `pause.json` when they changed, each once. A failed write is logged, the next change retries.
+/// Writes `queue.json`, `devices.json`, `remote.json`, `farm.json` and `pause.json` when they changed, each once. A failed write is logged, the next change retries.
 pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     if (hub.queue_dirty) {
         hub.queue_dirty = false;
@@ -303,6 +334,10 @@ pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     if (hub.remote_dirty) {
         hub.remote_dirty = false;
         saveSwitch(io, dir, constants.remote_name, hub.remote);
+    }
+    if (hub.farm_dirty) {
+        hub.farm_dirty = false;
+        saveSwitch(io, dir, constants.farm_name, hub.farm);
     }
     if (hub.pause_dirty) {
         hub.pause_dirty = false;

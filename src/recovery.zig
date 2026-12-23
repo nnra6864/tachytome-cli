@@ -54,7 +54,7 @@ pub fn recover(q: *Queue, system: anytype) bool {
         system.deleteTemp(job.temp);
         if (job.cut) |cut| if (!cut.ready) system.deleteTemp(cut.path);
         log.info("job {s}: back to the front, it was {t} when the daemon stopped", .{ job.id, job.state });
-        q.requeueFront(i);
+        _ = q.requeueFront(i);
         if (moved != i) {
             const back = q.jobs.orderedRemove(0);
             q.jobs.insertAssumeCapacity(moved, back);

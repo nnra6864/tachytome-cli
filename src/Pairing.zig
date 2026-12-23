@@ -287,9 +287,9 @@ pub fn refreshKeys(p: *Pairing) void {
     };
 }
 
-/// Tells the paired hosts what this device can do, when that changed.
-pub fn publish(p: *Pairing, caps: Capabilities) void {
-    p.hosts.publish(caps) catch |e| log.warn("cannot tell the hosts this device's status: {t}", .{e});
+/// Tells the paired hosts what the `workers` can do, when that changed.
+pub fn publish(p: *Pairing, workers: []const Hosts.Worker, is_farm: bool) void {
+    p.hosts.publish(workers, is_farm) catch |e| log.warn("cannot tell the hosts this device's status: {t}", .{e});
 }
 
 /// Call every tick: closes a window whose time is up, takes finished pairings of both sides, opens the port, and rewrites `pairing.json` in `dir` when something changed. Returns true when keys

@@ -1,5 +1,6 @@
 //! Every job in order, and what a request does to it. The methods only change memory, the caller saves.
 //! Each returns whether it changed something, a bad id is logged and changes nothing.
+//! On a farm the jobs of hosts come after all others, so the indices clients know stay right.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -42,6 +43,12 @@ pub fn find(q: *const Queue, id: []const u8) ?usize {
     return null;
 }
 
+/// How many jobs are this machine's own, the others follow them.
+fn ownCount(q: *const Queue) usize {
+    for (q.jobs.items, 0..) |*job, i| if (job.isGuest()) return i;
+    return q.jobs.items.len;
+}
+
 /// Adds a copy of `job` at index `at`, at the end when `at` is null or past the end. A known id is refused.
 pub fn submit(q: *Queue, gpa: Allocator, job: *const Job, at: ?usize) Error!bool {
     if (q.find(job.id) != null) {
@@ -57,7 +64,8 @@ pub fn submit(q: *Queue, gpa: Allocator, job: *const Job, at: ?usize) Error!bool
     copy.pid = null;
     copy.out_of_reach_ms = null;
     copy.cut = null;
-    try q.jobs.insert(gpa, @min(at orelse q.jobs.items.len, q.jobs.items.len), copy);
+    const end = if (job.isGuest()) q.jobs.items.len else q.ownCount();
+    try q.jobs.insert(gpa, @min(at orelse end, end), copy);
     return true;
 }
 
@@ -104,7 +112,7 @@ pub fn move(q: *Queue, id: []const u8, at: usize) bool {
         log.warn("move: job {s} is not waiting", .{id});
         return false;
     }
-    const target = @min(at, q.jobs.items.len - 1);
+    const target = @min(at, q.ownCount() -| 1);
     if (target == index) return false;
     const job = q.jobs.orderedRemove(index);
     q.jobs.insertAssumeCapacity(target, job);
@@ -146,7 +154,7 @@ pub fn retry(q: *Queue, id: []const u8) bool {
     job.running_on = null;
     job.pid = null;
     job.cut = null;
-    q.jobs.appendAssumeCapacity(job);
+    q.jobs.insertAssumeCapacity(q.ownCount(), job);
     return true;
 }
 
@@ -171,8 +179,9 @@ fn switchRunning(q: *Queue, what: []const u8, id: []const u8, from: Job.State, t
     return true;
 }
 
-/// Puts the job at `index` back in line at the front, waiting and running nowhere. A finished cut stays with it.
-pub fn requeueFront(q: *Queue, index: usize) void {
+/// Puts the job at `index` back in line at the front, a host's before the others of hosts, waiting and running
+/// nowhere. A finished cut stays with it. Returns its new index.
+pub fn requeueFront(q: *Queue, index: usize) usize {
     var job = q.jobs.orderedRemove(index);
     job.state = .waiting;
     job.running_on = null;
@@ -181,7 +190,9 @@ pub fn requeueFront(q: *Queue, index: usize) void {
     job.uncut_ms = null;
     job.claimed = null;
     if (job.needsCut()) job.cut = null;
-    q.jobs.insertAssumeCapacity(0, job);
+    const front = if (job.isGuest()) q.ownCount() else 0;
+    q.jobs.insertAssumeCapacity(front, job);
+    return front;
 }
 
 /// The device `name` is called `to` now. True when a job was on it or pinned to it.
@@ -191,12 +202,27 @@ pub fn renameDevice(q: *Queue, gpa: Allocator, name: []const u8, to: []const u8)
     return changed;
 }
 
+/// Index of the job of this machine's own that `device` has, cutting to downloading.
+pub fn ownOn(q: *const Queue, device: []const u8) ?usize {
+    for (q.jobs.items, 0..) |*job, i| {
+        if (!job.isGuest() and job.isUnderway() and job.isOn(device)) return i;
+    }
+    return null;
+}
+
 /// Index of the job `device` has, cutting to downloading.
 pub fn runningOn(q: *const Queue, device: []const u8) ?usize {
     for (q.jobs.items, 0..) |job, i| {
         if (job.isUnderway() and job.isOn(device)) return i;
     }
     return null;
+}
+
+/// How many jobs `device` has.
+pub fn countOn(q: *const Queue, device: []const u8) usize {
+    var count: usize = 0;
+    for (q.jobs.items) |*job| count += @intFromBool(job.isUnderway() and job.isOn(device));
+    return count;
 }
 
 /// Stops or starts handing out jobs.
@@ -334,13 +360,13 @@ pub fn isEmpty(q: *const Queue) bool {
     return q.jobs.items.len == 0;
 }
 
-/// True while a job waits for a machine to render it.
+/// True while a job of this machine's own waits for one to render it.
 pub fn hasWaiting(q: *const Queue) bool {
-    for (q.jobs.items) |*job| if (job.state == .waiting) return true;
+    for (q.jobs.items) |*job| if (job.state == .waiting and !job.isGuest()) return true;
     return false;
 }
 
-/// The JSON of `queue.json`, caller frees.
+/// The JSON of `queue.json`, without the jobs of hosts, `Guests` keeps those. Caller frees.
 pub fn render(q: *const Queue, gpa: Allocator) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
@@ -352,7 +378,7 @@ pub fn render(q: *const Queue, gpa: Allocator) ![]u8 {
     try jw.write(q.paused);
     try jw.objectField("jobs");
     try jw.beginArray();
-    for (q.jobs.items) |*job| try job.write(&jw);
+    for (q.jobs.items) |*job| if (!job.isGuest()) try job.write(&jw);
     try jw.endArray();
     try jw.endObject();
     try aw.writer.writeByte('\n');
@@ -771,6 +797,47 @@ test "pause and resume switch only a running job" {
     try std.testing.expect(!q.pauseJob("nope"));
 }
 
+fn addGuest(q: *Queue, gpa: Allocator, id: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    var job = try test_util.job(gpa, test_util.jobText(&buf, id));
+    defer job.deinit(gpa);
+    job.guest_of = "desk";
+    try std.testing.expect(try q.submit(gpa, &job, null));
+    // It isn't the test's to free.
+    job.guest_of = null;
+}
+
+test "the jobs of hosts stay behind this machine's own and out of queue.json" {
+    const gpa = std.testing.allocator;
+    var q = try testQueue(gpa, &.{ "a", "b" });
+    defer q.deinit(gpa);
+    try addGuest(&q, gpa, "x");
+    try addGuest(&q, gpa, "y");
+    var buf: [256]u8 = undefined;
+    var job = try test_util.job(gpa, test_util.jobText(&buf, "c"));
+    defer job.deinit(gpa);
+    try std.testing.expect(try q.submit(gpa, &job, 99));
+    try expectOrder(&q, &.{ "a", "b", "c", "x", "y" });
+    try std.testing.expect(q.move("a", 99));
+    try expectOrder(&q, &.{ "b", "c", "a", "x", "y" });
+    q.jobs.items[0].state = .failed;
+    try std.testing.expect(q.retry("b"));
+    try expectOrder(&q, &.{ "c", "a", "b", "x", "y" });
+    try std.testing.expectEqual(3, q.requeueFront(4));
+    try expectOrder(&q, &.{ "c", "a", "b", "y", "x" });
+
+    q.jobs.items[3].state = .rendering;
+    try q.jobs.items[3].setRunningOn(gpa, "local");
+    try std.testing.expectEqual(3, q.runningOn("local"));
+    try std.testing.expectEqual(null, q.ownOn("local"));
+    const text = try q.render(gpa);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "\"id\":\"b\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"id\":\"x\"") == null);
+    try std.testing.expect(try q.renameDevice(gpa, "desk", "tower"));
+    try std.testing.expectEqualStrings("tower", q.jobs.items[4].guest_of.?);
+}
+
 test "requeueFront puts a job first, waiting and running nowhere" {
     const gpa = std.testing.allocator;
     var q = try testQueue(gpa, &.{ "a", "b", "c" });
@@ -779,7 +846,7 @@ test "requeueFront puts a job first, waiting and running nowhere" {
     q.jobs.items[2].running_on = constants.local_device_name;
     q.jobs.items[2].pid = 42;
     try std.testing.expectEqual(@as(?usize, 2), q.runningOn(constants.local_device_name));
-    q.requeueFront(2);
+    _ = q.requeueFront(2);
     try expectOrder(&q, &.{ "c", "a", "b" });
     const job = q.jobs.items[0];
     try std.testing.expectEqual(Job.State.waiting, job.state);
@@ -838,7 +905,7 @@ test "one client makes a cut, which is sent once it's there and stays when the j
     try std.testing.expect(q.finishCut(7, "a", "/t/cut.mkv", true));
     try std.testing.expect(!job.needsCut());
     try std.testing.expectEqual(null, job.claimed);
-    q.requeueFront(0);
+    _ = q.requeueFront(0);
     try std.testing.expectEqualStrings("/t/cut.mkv", job.fileToSend().?);
     const text = try q.render(gpa);
     defer gpa.free(text);
@@ -867,7 +934,7 @@ test "a cut that isn't finished is forgotten when the job goes back in line or i
     var q = try cuttingQueue(gpa);
     defer q.deinit(gpa);
     try std.testing.expect(try q.claimCut(gpa, 7, "a", "/t/cut.mkv"));
-    q.requeueFront(0);
+    _ = q.requeueFront(0);
     try std.testing.expect(q.jobs.items[0].cut == null and q.jobs.items[0].claimed == null and q.jobs.items[0].needsCut());
     q.jobs.items[0].state = .cutting;
     try std.testing.expect(try q.claimCut(gpa, 7, "a", "/t/cut.mkv"));

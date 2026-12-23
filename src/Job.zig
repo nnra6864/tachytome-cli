@@ -46,6 +46,8 @@ settings: ?[]const u8,
 /// The file it reads and the one its finished output replaces, only compared with those of other jobs.
 reads: ?[]const u8 = null,
 writes: ?[]const u8 = null,
+/// The host it came from, on a farm. Never in `queue.json`.
+guest_of: ?[]const u8 = null,
 /// A client can make a `cut` when a device takes it.
 can_cut: bool = false,
 cut: ?Cut = null,
@@ -126,9 +128,15 @@ pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
     job.writes = try dupeOptional(a, src.writes);
     job.running_on = try dupeOptional(a, src.running_on);
     job.error_text = try dupeOptional(a, src.error_text);
+    job.guest_of = try dupeOptional(a, src.guest_of);
     if (src.cut) |cut| job.cut = .{ .path = try a.dupe(u8, cut.path), .ready = cut.ready };
     job.memory = arena.state;
     return job;
+}
+
+/// Whether it is a host's, not one of this machine's clients.
+pub fn isGuest(job: *const Job) bool {
+    return job.guest_of != null;
 }
 
 /// Whether a device has it, cutting to downloading.
@@ -186,15 +194,17 @@ pub fn setRunningOn(job: *Job, gpa: Allocator, name: []const u8) Allocator.Error
     job.running_on = try arena.allocator().dupe(u8, name);
 }
 
-/// The device `name` is called `to` now. True when the job was on it or pinned to it. For a job made by `clone`.
+/// The machine `name` is called `to` now. True when the job was on it, pinned to it or came from it. For a job made by `clone`.
 pub fn renameDevice(job: *Job, gpa: Allocator, name: []const u8, to: []const u8) Allocator.Error!bool {
     const is_pinned = if (job.device) |device| std.mem.eql(u8, device, name) else false;
-    if (!is_pinned and !job.isOn(name)) return false;
+    const is_from = if (job.guest_of) |host| std.mem.eql(u8, host, name) else false;
+    if (!is_pinned and !is_from and !job.isOn(name)) return false;
     var arena = job.memory.promote(gpa);
     defer job.memory = arena.state;
     const copy = try arena.allocator().dupe(u8, to);
     if (job.isOn(name)) job.running_on = copy;
     if (is_pinned) job.device = copy;
+    if (is_from) job.guest_of = copy;
     return true;
 }
 

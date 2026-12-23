@@ -46,6 +46,8 @@ want_paused: bool = false,
 dropping: bool = false,
 /// This machine doesn't want it any more. The host is told to put it back in line, then it is `dropping`.
 returning: bool = false,
+/// It is in the queue of this farm, or a machine still uses its files, see farm.zig.
+farmed: bool = false,
 /// Size of the output once `done`.
 size: u64 = 0,
 error_text: ?[]const u8 = null,
@@ -70,13 +72,14 @@ pub fn create(gpa: Allocator, work_path: []const u8, host: []const u8, offer: wi
     const a = arena.allocator();
     var own = offer;
     own.id = try a.dupe(u8, offer.id);
-    const args = try a.alloc([]const u8, offer.args.len);
-    for (offer.args, args) |arg, *slot| slot.* = try a.dupe(u8, arg);
+    const args = try dupeStrings(a, offer.args);
     args[0] = constants.default_ffmpeg;
     own.args = args;
-    const headers = try a.alloc([]const u8, offer.headers.len);
-    for (offer.headers, headers) |header, *slot| slot.* = try a.dupe(u8, header);
-    own.headers = headers;
+    own.headers = try dupeStrings(a, offer.headers);
+    own.needs = .{
+        .encoder = if (offer.needs.encoder) |encoder| try a.dupe(u8, encoder) else null,
+        .features = try dupeStrings(a, offer.needs.features),
+    };
     own.input_ext = try a.dupe(u8, offer.input_ext);
     own.output_ext = try a.dupe(u8, offer.output_ext);
     if (offer.url) |url| own.url = try a.dupe(u8, url);
@@ -96,6 +99,12 @@ pub fn create(gpa: Allocator, work_path: []const u8, host: []const u8, offer: wi
     if (own.url == null) guest.incoming = try .init(gpa, input, own.size orelse return error.NoInput);
     guest.arena = arena.state;
     return guest;
+}
+
+fn dupeStrings(arena: Allocator, list: []const []const u8) Allocator.Error![][]const u8 {
+    const copy = try arena.alloc([]const u8, list.len);
+    for (list, copy) |from, *to| to.* = try arena.dupe(u8, from);
+    return copy;
 }
 
 /// Frees it, the folder stays. Its render must have been destroyed.

@@ -8,6 +8,7 @@ const Devices = @import("Devices.zig");
 const fields = @import("fields.zig");
 const Guests = @import("Guests.zig");
 const Idle = @import("Idle.zig");
+const job_file = @import("job_file.zig");
 const Links = @import("Links.zig");
 const log = @import("log.zig");
 const pairing_rules = @import("pairing.zig");
@@ -29,9 +30,14 @@ queue_dirty: bool = false,
 devices_dirty: bool = false,
 /// The device list is new, the main loop syncs the connections with it.
 list_changed: bool = false,
+/// The list in the state dir is newer, the main loop reads it.
+list_file_changed: bool = false,
 /// Whether this machine talks to others, see "Remote" in doc/DESIGN.md. Change it with `setRemote`.
 remote: bool = false,
 remote_dirty: bool = false,
+/// Whether hosts' jobs go on to the devices in the list, see "Farms" in doc/DESIGN.md. Change it with `setFarm`.
+farm: bool = false,
+farm_dirty: bool = false,
 /// Whether this machine renders at all. Change it with `pausing.set`.
 pause: pausing.Mode = .off,
 pause_dirty: bool = false,
@@ -170,6 +176,17 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             }
             break :blk false;
         },
+        .list => blk: {
+            hub.list_file_changed = true;
+            break :blk false;
+        },
+        .farm => |on| blk: {
+            if (on != hub.farm) {
+                hub.setFarm(on);
+                hub.farm_dirty = true;
+            }
+            break :blk false;
+        },
     };
     hub.queue_dirty = hub.queue_dirty or changed;
 }
@@ -198,6 +215,20 @@ pub fn setRemote(hub: *Hub, on: bool) void {
     if (hub.links) |links| links.remote = on;
     if (hub.pairing) |p| p.setRemote(on);
     log.info("remote is {s}", .{if (on) "on" else "off"});
+}
+
+/// Turns handing on the jobs of hosts on or off, `farm.poll` moves the ones that are here.
+pub fn setFarm(hub: *Hub, on: bool) void {
+    hub.farm = on;
+    if (on) hub.list_file_changed = true;
+    hub.devices_dirty = true;
+    log.info("farm is {s}", .{if (on) "on" else "off"});
+}
+
+/// Tells whoever waits for the job `id` how it's doing: clients through `jobs/<id>.json`, or its host.
+pub fn report(hub: *Hub, io: std.Io, jobs_dir: std.Io.Dir, id: []const u8, status: job_file.Status) void {
+    if (hub.guests) |guests| if (guests.note(id, status)) return;
+    job_file.write(io, jobs_dir, hub.gpa, id, status);
 }
 
 /// Takes over `id`, allocated with `gpa`.
@@ -251,13 +282,9 @@ pub fn isRendering(hub: *const Hub) bool {
     return hub.queue.runningOn(constants.local_device_name) != null or hub.hasGuest();
 }
 
-/// Whether an ffmpeg runs here, or is about to, that a pause has to stop or wait for.
-pub fn rendersHere(hub: *const Hub) bool {
-    return hub.isRendering();
-}
-
 /// Whether a host's job takes up this machine.
 pub fn hasGuest(hub: *const Hub) bool {
+    if (hub.queue.runningOn(constants.local_device_name)) |index| if (hub.queue.jobs.items[index].isGuest()) return true;
     return if (hub.guests) |guests| guests.isBusy() else false;
 }
 

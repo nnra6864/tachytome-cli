@@ -37,6 +37,10 @@ pub const Remote = struct {
     address: ?[]u8 = null,
     rtt_ms: ?u32 = null,
     last_seen: ?i64 = null,
+    /// How many jobs of this machine it takes at once.
+    slots: u32 = 1,
+    /// It hands its jobs on to other machines.
+    is_farm: bool = false,
     /// The last dial failed, so jobs skip it.
     is_unreachable: bool = false,
     /// The queue was paused for that already, see `OnUnreachable.stop`.
@@ -55,6 +59,8 @@ pub const Update = struct {
     address: ?[]u8 = null,
     rtt_ms: ?u32 = null,
     last_seen: ?i64 = null,
+    slots: u32 = 1,
+    is_farm: bool = false,
     is_unreachable: bool = false,
 
     /// Frees what `apply` would take over.
@@ -161,6 +167,8 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, update: Update) bool
     const remote = &d.remotes[index];
     remote.state = update.state;
     remote.rtt_ms = update.rtt_ms;
+    remote.slots = update.slots;
+    remote.is_farm = update.is_farm;
     remote.is_unreachable = update.is_unreachable;
     if (isConnected(update.state)) remote.paused_queue = false;
     if (update.last_seen) |at| remote.last_seen = at;
@@ -256,7 +264,7 @@ pub fn render(d: *const Devices, gpa: Allocator, q: *const Queue, here: Here) ![
     try jw.objectField("devices");
     try jw.beginArray();
     for (d.config.list, d.remotes) |entry, remote| {
-        const job = if (q.runningOn(entry.name)) |index| q.jobs.items[index].id else null;
+        const job = if (q.ownOn(entry.name)) |index| q.jobs.items[index].id else null;
         try writeEntry(&jw, entry, remote, d.local, job, here);
     }
     try jw.endArray();
@@ -268,7 +276,9 @@ pub fn render(d: *const Devices, gpa: Allocator, q: *const Queue, here: Here) ![
 fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities, job: ?[]const u8, here: Here) !void {
     const is_local = std.mem.eql(u8, entry.name, constants.local_device_name);
     const local_state: []const u8 = if (here.is_paused) "paused" else if (job != null or here.has_guest) "busy" else "idle";
-    const remote_state: []const u8 = if (remote.paired) @tagName(remote.state) else "unpaired";
+    // A farm with one of our jobs may still have room for more.
+    const known_state: RemoteState = if (remote.state == .idle and job != null) .busy else remote.state;
+    const remote_state: []const u8 = if (remote.paired) @tagName(known_state) else "unpaired";
     const state: []const u8 = if (!entry.on) "off" else if (is_local) local_state else remote_state;
     const warning: ?[]const u8 = if (entry.on and remote.paired and remote.is_unreachable) constants.unreachable_error else null;
     const caps = if (is_local) local else remote.caps;

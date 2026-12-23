@@ -41,6 +41,8 @@ pub const Type = enum {
     unpair,
     rename,
     remote,
+    farm,
+    list,
     stay,
     stop,
 };
@@ -132,6 +134,9 @@ pub const Body = union(Type) {
     rename: Rename,
     /// On or off.
     remote: bool,
+    farm: bool,
+    /// The device list in the state dir changed.
+    list,
     stay,
     /// The pid of the daemon to stop.
     stop: u32,
@@ -233,6 +238,8 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .to = try fields.string(obj, "to", diag),
         } },
         .remote => .{ .remote = try fields.boolean(obj, "on", diag) },
+        .list => .list,
+        .farm => .{ .farm = try fields.boolean(obj, "on", diag) },
         .stay => .stay,
         .stop => .{ .stop = try fields.int(u32, obj, "pid", diag) },
     };

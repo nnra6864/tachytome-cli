@@ -4,7 +4,6 @@ const std = @import("std");
 const constants = @import("constants.zig");
 const Hub = @import("Hub.zig");
 const Job = @import("Job.zig");
-const job_file = @import("job_file.zig");
 const Link = @import("Link.zig");
 const Links = @import("Links.zig");
 const Local = @import("Local.zig");
@@ -32,7 +31,8 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
     const local_slot: schedule.Slot = .{
         .name = constants.local_device_name,
         .caps = hub.devices.local,
-        .free = hub.pause == .off and local.isFree() and !hub.hasGuest(),
+        .guest_caps = hub.devices.offered(),
+        .room = @intFromBool(hub.pause == .off and local.isFree() and !hub.hasGuest()),
     };
     targets[0] = null;
     slots[0] = local_slot;
@@ -49,8 +49,9 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
             .name = entry.name,
             .caps = remote.caps,
             .on = entry.on and remote.paired and remote.state != .unpaired,
-            .free = remote.state == .idle and hub.queue.runningOn(entry.name) == null and if (targets[i]) |link| link.isFree() else false,
+            .room = if (remote.state == .idle and targets[i] != null and targets[i].?.isFree()) remote.slots -| hub.queue.countOn(entry.name) else 0,
             .is_unreachable = remote.is_unreachable,
+            .is_farm = remote.is_farm,
         };
         if (config.on_unreachable == .stop and hub.queue.hasWaiting() and slots[i].on and remote.is_unreachable and !remote.paused_queue and !hub.queue.paused) {
             // Once per outage, so resuming the queue goes on with the others.
@@ -85,7 +86,7 @@ fn waitForCut(io: Io, hub: *Hub, name: []const u8, jobs_dir: Io.Dir, job: *Job) 
     hub.queue_dirty = true;
     hub.devices_dirty = true;
     log.info("job {s}: needs its cut for {s}", .{ job.id, name });
-    job_file.write(io, jobs_dir, hub.gpa, job.id, .{ .state = .cutting, .device = name });
+    hub.report(io, jobs_dir, job.id, .{ .state = .cutting, .device = name });
 }
 
 /// Sends `job` to the free `link`, or fails it.
@@ -101,7 +102,7 @@ pub fn give(io: Io, hub: *Hub, link: *Link, jobs_dir: Io.Dir, job: *Job, grace_s
         job.setError(hub.gpa, constants.transfer_error) catch |oom| log.err("job {s}: {t}", .{ job.id, oom });
         var buffer: [128]u8 = undefined;
         const text = std.fmt.bufPrint(&buffer, "cannot send the input: {t}", .{e}) catch "cannot send the input";
-        job_file.write(io, jobs_dir, hub.gpa, job.id, .{ .state = .failed, .device = link.name, .error_text = constants.transfer_error, .log = text });
+        hub.report(io, jobs_dir, job.id, .{ .state = .failed, .device = link.name, .error_text = constants.transfer_error, .log = text });
         return;
     };
     // A URL has nothing to upload.
@@ -109,7 +110,7 @@ pub fn give(io: Io, hub: *Hub, link: *Link, jobs_dir: Io.Dir, job: *Job, grace_s
     job.pid = null;
     job.out_of_reach_ms = null;
     log.info("job {s}: given to {s}", .{ job.id, link.name });
-    job_file.write(io, jobs_dir, hub.gpa, job.id, .{ .state = job.state, .device = link.name });
+    hub.report(io, jobs_dir, job.id, .{ .state = job.state, .device = link.name });
 }
 
 fn giveTo(hub: *Hub, link: *Link, job: *Job, grace_s: u32) !void {

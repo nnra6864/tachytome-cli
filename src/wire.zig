@@ -28,6 +28,12 @@ pub const Kind = enum(u8) {
     dropped = 12,
 };
 
+/// What a job's `args` rely on.
+pub const Needs = struct {
+    encoder: ?[]const u8 = null,
+    features: []const []const u8 = &.{},
+};
+
 /// A job for the device. A file input has `size`, a URL input has `url` and `headers`.
 pub const Offer = struct {
     id: []const u8,
@@ -38,6 +44,8 @@ pub const Offer = struct {
     input_ext: []const u8 = "",
     output_ext: []const u8 = "",
     grace_s: u32 = constants.default_grace_s,
+    /// Only a farm asks, it has to pick a machine.
+    needs: Needs = .{},
 };
 
 pub const Named = struct { id: []const u8 };

@@ -7,7 +7,6 @@ const dispatch = @import("dispatch.zig");
 const Errand = @import("Errand.zig");
 const Hub = @import("Hub.zig");
 const Job = @import("Job.zig");
-const job_file = @import("job_file.zig");
 const Link = @import("Link.zig");
 const Links = @import("Links.zig");
 const log = @import("log.zig");
@@ -29,21 +28,21 @@ pub fn poll(io: Io, hub: *Hub, links: *Links, jobs_dir: Io.Dir, now_ms: i64) voi
     for (links.list.items) |link| link.dropUnwanted(&hub.queue);
 }
 
-/// Ends the errand of a job that was cancelled or replaced, or whose device is being unpaired.
+/// Ends the errands of jobs that were cancelled or replaced, or whose device is being unpaired.
 fn endUnwanted(io: Io, hub: *Hub, link: *Link) void {
-    var check: struct { io: Io, link: *Link, q: *const Queue, unwanted: bool = false } = .{ .io = io, .link = link, .q = &hub.queue };
-    link.withErrand(&check, struct {
-        fn use(c: anytype, errand: *Errand) void {
+    const check: struct { io: Io, link: *Link, q: *const Queue } = .{ .io = io, .link = link, .q = &hub.queue };
+    const ended = link.endErrands(check, struct {
+        fn isUnwanted(c: anytype, errand: *Errand) bool {
             if (!c.link.isLeaving()) if (c.q.find(errand.id)) |index| {
                 const job = &c.q.jobs.items[index];
-                if (job.isUnderway() and job.isOn(c.link.name)) return;
+                if (job.isUnderway() and job.isOn(c.link.name)) return false;
             };
-            c.unwanted = true;
             log.info("job {s}: taken back from {s}", .{ errand.id, c.link.name });
             recovery.deleteFile(c.io, errand.temp);
+            return true;
         }
-    }.use);
-    if (check.unwanted) end(hub, link);
+    }.isUnwanted);
+    if (ended) noteFree(hub);
 }
 
 /// Follows a job another device has. False when it has to go back in line.
@@ -63,29 +62,28 @@ fn follow(io: Io, hub: *Hub, links: *Links, jobs_dir: Io.Dir, job: *Job, now_ms:
     };
     if (job.state == .cutting) return awaitCut(io, hub, link, jobs_dir, job, now_ms);
     if (!link.hasErrand(job.id)) {
-        if (link.hasAnyErrand()) return false;
         link.give(job, hub.devices.config.grace_s, .asking) catch |e| {
             log.warn("job {s}: cannot ask {s} about it: {t}", .{ job.id, name, e });
             return false;
         };
     }
     var news: News = .{ .io = io, .hub = hub, .jobs_dir = jobs_dir, .job = job };
-    link.withErrand(&news, News.take);
+    link.withErrand(job.id, &news, News.take);
     switch (news.phase) {
         .done => {
             // `running_on` stays, so the device keeps its copy until the job is acknowledged.
-            end(hub, link);
+            end(hub, link, job.id);
             return true;
         },
         .failed => {
             recovery.deleteFile(io, job.temp);
             job.running_on = null;
-            end(hub, link);
+            end(hub, link, job.id);
             return true;
         },
         .returned => {
             recovery.deleteFile(io, job.temp);
-            end(hub, link);
+            end(hub, link, job.id);
             return false;
         },
         else => {},
@@ -96,7 +94,7 @@ fn follow(io: Io, hub: *Hub, links: *Links, jobs_dir: Io.Dir, job: *Job, now_ms:
     }
     if (!isGone(hub, job, name, now_ms)) return true;
     recovery.deleteFile(io, job.temp);
-    end(hub, link);
+    end(hub, link, job.id);
     return false;
 }
 
@@ -151,7 +149,7 @@ const News = struct {
         }
         const failed = errand.phase == .failed;
         if (failed) job.setError(news.hub.gpa, errand.error_text) catch |e| log.err("job {s}: {t}", .{ job.id, e });
-        job_file.write(news.io, news.jobs_dir, news.hub.gpa, job.id, .{
+        news.hub.report(news.io, news.jobs_dir, job.id, .{
             .state = state,
             .device = job.running_on.?,
             .moved = errand.moved(),
@@ -176,17 +174,20 @@ fn isGone(hub: *const Hub, job: *Job, name: []const u8, now_ms: i64) bool {
     return true;
 }
 
-/// The device is free, and one that is off can be left alone now.
-fn end(hub: *Hub, link: *Link) void {
-    link.endErrand();
+fn end(hub: *Hub, link: *Link, id: []const u8) void {
+    link.endErrand(id);
+    noteFree(hub);
+}
+
+/// The device has room, and one that is off can be left alone now.
+fn noteFree(hub: *Hub) void {
     hub.devices_dirty = true;
     hub.list_changed = true;
 }
 
 /// Puts the job back in line at the front. One whose URL headers a restart lost can't be rendered again.
 fn giveBack(hub: *Hub, index: usize) void {
-    hub.queue.requeueFront(index);
-    const job = &hub.queue.jobs.items[0];
+    const job = &hub.queue.jobs.items[hub.queue.requeueFront(index)];
     hub.queue_dirty = true;
     hub.devices_dirty = true;
     if (!job.lostHeaders()) return log.info("job {s}: back to the front", .{job.id});

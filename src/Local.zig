@@ -58,6 +58,11 @@ pub fn isFree(l: *const Local) bool {
     return l.render == null;
 }
 
+/// Whether the job `id` still has an ffmpeg here.
+pub fn has(l: *const Local, id: []const u8) bool {
+    return l.render != null and std.mem.eql(u8, l.job_id, id);
+}
+
 /// Ends a running job for a clean stop: kills its ffmpeg, waits for it, deletes its temp output and puts it
 /// back at the front, waiting, so the next start runs it again. One that just finished is kept `done`.
 pub fn stop(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
@@ -69,7 +74,7 @@ pub fn stop(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
     recovery.deleteFile(io, l.temp);
     if (index) |i| {
         log.info("job {s}: stopped, back to the front", .{l.job_id});
-        hub.queue.requeueFront(i);
+        _ = hub.queue.requeueFront(i);
         hub.queue_dirty = true;
     }
     l.release(hub);
@@ -113,11 +118,11 @@ fn finish(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
         if (l.succeeded(io, r)) {
             log.info("job {s}: done", .{l.job_id});
             job.state = .done;
-            l.writeStatusOf(io, jobs_dir, .{ .state = .done, .device = device, .progress = l.lastProgress() });
+            l.writeStatusOf(io, hub, jobs_dir, .{ .state = .done, .device = device, .progress = l.lastProgress() });
         } else {
             recovery.deleteFile(io, l.temp);
             l.fail(job, r);
-            l.writeStatusOf(io, jobs_dir, .{
+            l.writeStatusOf(io, hub, jobs_dir, .{
                 .state = .failed,
                 .device = device,
                 .progress = l.lastProgress(),
@@ -186,16 +191,18 @@ fn begin(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir, job: *Job) void {
     hub.queue_dirty = true;
     var arena: std.heap.ArenaAllocator = .init(l.gpa);
     defer arena.deinit();
-    const argv = command.build(arena.allocator(), job) catch |e| return l.failStart(io, jobs_dir, job, e);
-    const id = l.gpa.dupe(u8, job.id) catch |e| return l.failStart(io, jobs_dir, job, e);
+    const argv = command.build(arena.allocator(), job) catch |e| return l.failStart(io, hub, jobs_dir, job, e);
+    const id = l.gpa.dupe(u8, job.id) catch |e| return l.failStart(io, hub, jobs_dir, job, e);
     const temp = l.gpa.dupe(u8, job.temp) catch |e| {
         l.gpa.free(id);
-        return l.failStart(io, jobs_dir, job, e);
+        return l.failStart(io, hub, jobs_dir, job, e);
     };
-    const r = Render.start(l.gpa, io, argv, null) catch |e| {
+    // What a host's job writes besides its output stays in its folder.
+    const cwd = if (job.isGuest()) Io.Dir.path.dirname(job.temp) else null;
+    const r = Render.start(l.gpa, io, argv, cwd) catch |e| {
         l.gpa.free(id);
         l.gpa.free(temp);
-        return l.failStart(io, jobs_dir, job, e);
+        return l.failStart(io, hub, jobs_dir, job, e);
     };
     l.render = r;
     l.job_id = id;
@@ -208,13 +215,13 @@ fn begin(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir, job: *Job) void {
     l.writeStatus(io, hub, jobs_dir);
 }
 
-fn failStart(l: *Local, io: Io, jobs_dir: Io.Dir, job: *Job, e: anyerror) void {
+fn failStart(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir, job: *Job, e: anyerror) void {
     log.warn("job {s}: cannot start {s}: {t}", .{ job.id, if (job.args.len > 0) job.args[0] else "nothing", e });
     job.state = .failed;
     job.setError(l.gpa, constants.spawn_error) catch |oom| log.err("job {s}: {t}", .{ job.id, oom });
     var buf: [spawn_log_max]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "cannot start ffmpeg: {t}", .{e}) catch "cannot start ffmpeg";
-    job_file.write(io, jobs_dir, l.gpa, job.id, .{ .state = .failed, .device = device, .error_text = constants.spawn_error, .log = text });
+    hub.report(io, jobs_dir, job.id, .{ .state = .failed, .device = device, .error_text = constants.spawn_error, .log = text });
 }
 
 fn lastProgress(l: *const Local) ?[]const u8 {
@@ -224,11 +231,11 @@ fn lastProgress(l: *const Local) ?[]const u8 {
 fn writeStatus(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir) void {
     const index = hub.queue.find(l.job_id) orelse return;
     const state = hub.queue.jobs.items[index].state;
-    l.writeStatusOf(io, jobs_dir, .{ .state = state, .device = device, .progress = l.lastProgress() });
+    l.writeStatusOf(io, hub, jobs_dir, .{ .state = state, .device = device, .progress = l.lastProgress() });
 }
 
-fn writeStatusOf(l: *Local, io: Io, jobs_dir: Io.Dir, status: job_file.Status) void {
-    job_file.write(io, jobs_dir, l.gpa, l.job_id, status);
+fn writeStatusOf(l: *Local, io: Io, hub: *Hub, jobs_dir: Io.Dir, status: job_file.Status) void {
+    hub.report(io, jobs_dir, l.job_id, status);
 }
 
 const Capabilities = @import("Capabilities.zig");

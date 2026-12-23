@@ -68,7 +68,7 @@ pub fn confirm(out: *Outgoing, bytes: u64) void {
 
 /// Sends `owner.outgoingFile() ?*Outgoing` until it has to wait, ended or is null, and calls
 /// `owner.readFailed() void` when the file can't be read. Both run under `mutex`, which is not held while
-/// sending, so the file may be another one, or none, after every chunk.
+/// sending, so the file may be another one, or none, after every chunk. An `ended` one must not be returned again.
 pub fn pump(owner: anytype, mutex: *Io.Mutex, session: *Session) !void {
     const io = session.io;
     const buffer = try session.chunkBuffer();

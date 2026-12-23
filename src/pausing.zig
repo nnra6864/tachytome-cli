@@ -23,7 +23,7 @@ pub fn set(hub: *Hub, mode: Mode) std.mem.Allocator.Error!void {
 
 /// Call every tick, after the renders were followed: `when_done` becomes `on` once nothing renders here.
 pub fn poll(hub: *Hub) void {
-    if (hub.pause == .when_done and !hub.rendersHere()) change(hub, .on);
+    if (hub.pause == .when_done and !hub.isRendering()) change(hub, .on);
 }
 
 fn change(hub: *Hub, mode: Mode) void {
@@ -41,6 +41,11 @@ fn change(hub: *Hub, mode: Mode) void {
 fn freeze(hub: *Hub) std.mem.Allocator.Error!void {
     const index = hub.queue.runningOn(constants.local_device_name) orelse return;
     const job = &hub.queue.jobs.items[index];
+    if (job.isGuest()) {
+        // Another machine of the farm can take it.
+        _ = hub.queue.requeueFront(index);
+        return;
+    }
     // One the user paused stays paused later.
     if (job.state != .rendering) return;
     hub.setFrozen(try hub.gpa.dupe(u8, job.id));
@@ -94,7 +99,7 @@ test "a render that left while the machine was paused stays as it is" {
     var hub = try testHub("rendering");
     defer hub.deinit();
     try set(&hub, .on);
-    hub.queue.requeueFront(0);
+    _ = hub.queue.requeueFront(0);
     try set(&hub, .off);
     try std.testing.expectEqual(.waiting, hub.queue.jobs.items[0].state);
     try set(&hub, .on);
