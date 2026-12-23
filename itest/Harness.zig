@@ -778,7 +778,7 @@ fn hasKeyOf(h: *Harness, name: []const u8) !bool {
 
 /// Runs `tachytome` with `args` on this machine's state, fails unless it exits with `code` and prints `part`.
 pub fn command(h: *Harness, args: []const []const u8, code: u8, part: []const u8) !void {
-    var argv: [4][]const u8 = undefined;
+    var argv: [6][]const u8 = undefined;
     argv[0] = build_options.daemon_path;
     @memcpy(argv[1..][0..args.len], args);
     const state_home = try std.fmt.allocPrint(h.gpa, "{s}/state", .{h.root});

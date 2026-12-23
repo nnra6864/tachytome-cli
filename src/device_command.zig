@@ -7,6 +7,7 @@ const constants = @import("constants.zig");
 const device_list = @import("device_list.zig");
 const inbox = @import("inbox.zig");
 const pair_command = @import("pair_command.zig");
+const pairing = @import("pairing.zig");
 const pairing_file = @import("pairing_file.zig");
 const state_dir = @import("state_dir.zig");
 
@@ -17,8 +18,8 @@ const failed_exit_code: u8 = 1;
 
 /// What to do with the list.
 pub const Wish = union(enum) {
-    /// `code` is the one `tachytome pair` shows on that machine.
-    add: struct { address: []const u8, code: []const u8 },
+    /// `code` is the one `tachytome pair` shows on that machine, `name` what to call it if not by its own.
+    add: struct { address: []const u8, code: []const u8, name: ?[]const u8 = null },
     remove: []const u8,
     show,
 };
@@ -77,10 +78,15 @@ const Command = struct {
         try c.send(.{ .type = "list" });
     }
 
-    fn add(c: *const Command, address: []const u8, code: []const u8) !u8 {
+    fn add(c: *const Command, address: []const u8, code: []const u8, wanted: ?[]const u8) !u8 {
+        if (wanted) |name| if (!pairing.validName(name) or std.mem.eql(u8, name, constants.local_device_name)) {
+            try c.say("A name has only letters, digits, . _ and -, and isn't {s}\n", .{constants.local_device_name});
+            return failed_exit_code;
+        };
         // Read first, so a broken list is found before anything pairs.
         const list = try device_list.read(c.arena, c.io, c.state);
-        const before = if (c.readFile(Paired, constants.pairing_name)) |paired| paired.last else null;
+        var before = if (c.readFile(Paired, constants.pairing_name)) |paired| paired.last else null;
+        var tries: usize = 0;
         try c.send(.{ .type = "pair", .address = address, .code = code });
         const started_ms = Io.Clock.awake.now(c.io).toMilliseconds();
         while (Io.Clock.awake.now(c.io).toMilliseconds() - started_ms < constants.add_wait_ms) {
@@ -90,14 +96,23 @@ const Command = struct {
             // One without an address is a host that paired with this machine.
             if (last.address == null or (before != null and before.?.eql(last))) continue;
             if (last.ok) {
-                try c.save(try device_list.with(c.arena, list, last.name, address));
-                try c.say("Added {s}\n", .{last.name});
+                const name = wanted orelse last.name;
+                if (!std.mem.eql(u8, name, last.name)) try c.send(.{ .type = "rename", .name = last.name, .to = name });
+                try c.save(try device_list.with(c.arena, list, name, address));
+                try c.say("Added {s}\n", .{name});
                 return 0;
             }
             if (paired.taken) |taken| {
-                try c.send(.{ .type = "pair_drop" });
-                try c.say("Not added: another device is called {s}, remove it first with: tachytome remove {s}\n", .{ taken.name, taken.name });
-                return failed_exit_code;
+                // Containers and phones often share one name, nobody has to pick another.
+                tries += 1;
+                if (tries > constants.add_name_tries or (tries > 1 and wanted != null)) {
+                    try c.send(.{ .type = "pair_drop" });
+                    try c.say("Not added: another device is called {s}\n", .{wanted orelse taken.name});
+                    return failed_exit_code;
+                }
+                before = last;
+                try c.send(.{ .type = "pair_keep", .to = wanted orelse try std.fmt.allocPrint(c.arena, "{s}-{d}", .{ taken.name, tries + 1 }) });
+                continue;
             }
             try c.say("Not added: {s}\n", .{pairing_file.describe(last.@"error" orelse "failed")});
             return failed_exit_code;
@@ -164,7 +179,7 @@ pub fn run(init: std.process.Init, wish: Wish) !u8 {
     defer in.close(io);
     const command: Command = .{ .arena = arena, .io = io, .state = state, .daemon = daemon, .in = in };
     switch (wish) {
-        .add => |device| return command.add(device.address, device.code),
+        .add => |device| return command.add(device.address, device.code, device.name),
         .remove => |name| return command.remove(name),
         .show => {
             // The daemon reads the list by itself only on a farm.

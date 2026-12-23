@@ -1,0 +1,39 @@
+# Builds tachytome from this folder's source and puts it next to ffmpeg. Build it from the root of the repo:
+#   podman build -f container/Containerfile -t localhost/tachytome .
+
+FROM docker.io/library/debian:trixie-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils
+WORKDIR /build
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) hash=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;; \
+        aarch64) hash=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;; \
+        *) echo "No Zig for $(uname -m) here" >&2; exit 1 ;; \
+    esac; \
+    name="zig-$(uname -m)-linux-0.17.1"; \
+    curl -fsSL --retry 3 -o zig.tar.xz "https://ziglang.org/download/0.17.1/$name.tar.xz"; \
+    echo "$hash  zig.tar.xz" | sha256sum -c; \
+    tar -xJf zig.tar.xz; \
+    mv "$name" /opt/zig; \
+    rm zig.tar.xz
+COPY build.zig build.zig.zon ./
+COPY src src
+RUN /opt/zig/zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+
+FROM docker.io/library/debian:trixie-slim
+# The drivers are for hardware encoders, Intel's exist for x86 only. Nvidia's come from the host.
+RUN set -eu; \
+    drivers=mesa-va-drivers; \
+    [ "$(dpkg --print-architecture)" != amd64 ] || drivers="$drivers intel-media-va-driver i965-va-driver"; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates ffmpeg fonts-dejavu-core $drivers; \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=build /build/zig-out/bin/tachytome /usr/local/bin/tachytome
+COPY container/start.sh /usr/local/bin/start-tachytome
+# Everything it keeps is in /state: pairings, the device list and the renders it has.
+ENV XDG_STATE_HOME=/state HOME=/tmp TACHYTOME_IN_CONTAINER=1 TACHYTOME_FARM=off
+VOLUME /state
+EXPOSE 23800
+LABEL com.nnstdios.tachytome=1
+STOPSIGNAL SIGTERM
+CMD ["sh", "/usr/local/bin/start-tachytome"]

@@ -28,6 +28,10 @@ pub fn run(init: std.process.Init, address: ?[]const u8) !u8 {
     // Everything here lives until the command ends.
     const arena = init.arena.allocator();
     const io = init.io;
+    if (init.environ_map.get(constants.container_env) != null) {
+        try say(io, arena, "It runs in a container, get the new source there and build it again: podman compose up -d --build\n", .{});
+        return failed_exit_code;
+    }
     const state = try state_dir.resolve(arena, builtin.os.tag, init.environ_map);
     const daemon_path = try Io.Dir.path.join(arena, &.{ state, constants.daemon_dir_name });
     try Io.Dir.cwd().createDirPath(io, daemon_path);

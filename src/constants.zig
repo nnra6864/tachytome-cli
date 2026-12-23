@@ -57,6 +57,9 @@ pub const firewall_name = "firewall";
 /// How long `tachytome add` waits for the other machine.
 pub const add_wait_ms: i64 = 30_000;
 
+/// How many numbers `tachytome add` puts behind a name that is taken before it gives up.
+pub const add_name_tries: usize = 50;
+
 /// Version of the files `switch_file` reads.
 pub const switch_version: u32 = 1;
 
@@ -262,6 +265,9 @@ pub const name_max_bytes = 63;
 
 /// Environment variable that overrides `default_port`.
 pub const port_env = "TACHYTOME_PORT";
+
+/// Set in the container image, which is updated as a whole.
+pub const container_env = "TACHYTOME_IN_CONTAINER";
 
 /// Digits of a pairing code.
 pub const pair_code_digits = 6;

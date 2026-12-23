@@ -33,20 +33,20 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 
 ## Running
 
-| Command                                | Does                                                                                                                |
-|----------------------------------------|---------------------------------------------------------------------------------------------------------------------|
-| `tachytome`                            | In a terminal attaches, see Attaching. Else runs the daemon until stopped.                                          |
-| `tachytome --exit-when-idle`           | Same, but exits after 60 s with no live client and no job left. What Tachytome starts.                              |
-| `tachytome pair`                       | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.                                      |
-| `tachytome remote on\|off`             | Turns remote on or off, see Remote. For machines without mpv open.                                                  |
-| `tachytome farm on\|off`               | Hands the renders of hosts on to this machine's devices, see Farms.                                                 |
-| `tachytome add <address> <code>`       | Pairs with a device and adds it to the list, `code` is what `tachytome pair` shows there. For machines without mpv. |
-| `tachytome remove <device>`, `devices` | Unpairs a device and takes it off the list, shows the list with its states.                                         |
-| `tachytome pause`                      | Stops rendering on this machine, `pause-when-done` after the render it has, `resume` goes on, see Pausing.          |
-| `tachytome pause-queue`                | Starts no new render on any device until `resume-queue`, running ones finish, see Pausing.                          |
-| `tachytome set [<option> <value>]`     | Shows this machine's options or changes one, see Options.                                                           |
-| `tachytome update [address]`           | Replaces it with the newest release, see Updating.                                                                  |
-| `tachytome version`                    | Prints its version, `--version` too.                                                                                |
+| Command                                   | Does                                                                                                                                                                                      |
+|-------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `tachytome`                               | In a terminal attaches, see Attaching. Else runs the daemon until stopped.                                                                                                                |
+| `tachytome --exit-when-idle`              | Same, but exits after 60 s with no live client and no job left. What Tachytome starts.                                                                                                    |
+| `tachytome pair`                          | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.                                                                                                            |
+| `tachytome remote on\|off`                | Turns remote on or off, see Remote. For machines without mpv open.                                                                                                                        |
+| `tachytome farm on\|off`                  | Hands the renders of hosts on to this machine's devices, see Farms.                                                                                                                       |
+| `tachytome add <address> <code> [<name>]` | Pairs with a device and adds it to the list, `code` is what `tachytome pair` shows there. For machines without mpv. One whose name is taken gets a number behind it, or the `name` given. |
+| `tachytome remove <device>`, `devices`    | Unpairs a device and takes it off the list, shows the list with its states.                                                                                                               |
+| `tachytome pause`                         | Stops rendering on this machine, `pause-when-done` after the render it has, `resume` goes on, see Pausing.                                                                                |
+| `tachytome pause-queue`                   | Starts no new render on any device until `resume-queue`, running ones finish, see Pausing.                                                                                                |
+| `tachytome set [<option> <value>]`        | Shows this machine's options or changes one, see Options.                                                                                                                                 |
+| `tachytome update [address]`              | Replaces it with the newest release, see Updating.                                                                                                                                        |
+| `tachytome version`                       | Prints its version, `--version` too.                                                                                                                                                      |
 
 Tachytome starts `tachytome --exit-when-idle` in the background when no daemon runs.
 A plain `tachytome` started while an idle-exit one runs sends it `stay`, so it stops exiting when idle, and exits unless it's in a terminal.
@@ -544,6 +544,17 @@ A device whose host is gone for `grace` drops an unfinished upload or a paused j
 | x86_64 and aarch64 macOS               |                                                                                                                      |
 
 Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Windows.
+
+## Containers
+
+`container/` has one image for both a device and a farm: the daemon built from source on Debian, with its ffmpeg, VA-API drivers and a font.
+
+- `start.sh` turns remote on, the farm on or off by `TACHYTOME_FARM`, and becomes the daemon. It has no terminal, so it stays in the foreground and its log is the container's.
+- `XDG_STATE_HOME` is `/state`, a volume. Nothing else is written but `/tmp`, so the root file system is read-only.
+- It is root in the container without any capability, which rootless Podman maps to the user who started it.
+- The name for pairing is the container's hostname, `compose.yaml` sets it, a random id would be forgotten with the container.
+- `attach.sh` runs `tachytome` in it with `exec`. The restart policy would bring a daemon stopped with Ctrl+C right back, so it stops the container then, which it sees by the log line.
+- `tachytome update` can't replace the program there and says how to build the image again.
 
 ## Updating
 

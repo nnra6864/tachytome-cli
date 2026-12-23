@@ -1,0 +1,53 @@
+# A machine that renders for others, or a farm that hands renders on to its devices:
+#   podman compose up -d device
+#   podman compose up -d farm
+# Always name one, both want the same port. The same with docker. ./attach.sh is `tachytome` in the container, e.g. ./attach.sh pair
+#
+# Put these in a file called .env next to this one to change them:
+#   TACHYTOME_NAME=nas      what other machines call it
+#   TACHYTOME_PORT=23800    the port it is reached at
+name: tachytome
+
+x-tachytome: &tachytome
+  image: localhost/tachytome:latest
+  build:
+    context: ..
+    dockerfile: container/Containerfile
+  ports:
+    - "${TACHYTOME_PORT:-23800}:23800"
+  restart: always
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges
+  # For hardware encoders uncomment `devices` and what the machine has.
+  # devices:
+  #   - /dev/dri            # AMD and Intel
+  #   - nvidia.com/gpu=all  # Nvidia, needs its container toolkit with CDI
+  # Podman without root also needs this if only a group of yours may use /dev/dri:
+  # group_add:
+  #   - keep-groups
+
+services:
+  device:
+    <<: *tachytome
+    hostname: "${TACHYTOME_NAME:-tachytome-device}"
+    environment:
+      TACHYTOME_FARM: "off"
+    volumes:
+      - device:/state
+
+  farm:
+    <<: *tachytome
+    hostname: "${TACHYTOME_NAME:-tachytome-farm}"
+    environment:
+      TACHYTOME_FARM: "on"
+    volumes:
+      - farm:/state
+
+volumes:
+  device:
+  farm:

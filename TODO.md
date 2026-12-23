@@ -91,8 +91,10 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Options for machines without mpv, `tachytome set`: whether a farm renders too, what a restart does with the jobs of hosts.
 - [x] Farms behind farms, and hosts that are devices of their own farm.
 - [x] Machines of different versions work together, what is too far apart says which side to update.
+- [x] Containers for a device and a farm, with a compose file for Podman and Docker and a script to attach.
+- [x] `tachytome add` numbers a device whose name is taken, or calls it what you say.
 
 ## Loose ends
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.
 - [ ] A pairing `last` from the same unix second as the daemon's start counts as fresh.
-- [ ] One `zig build test` run failed right after the port change, the last test running was the log rotation test. 38 runs since passed, find it if it fails again.
+- [ ] Two `zig build test` runs failed so far, the last test running was the log rotation test. Dozens of others passed, find it if it fails again.

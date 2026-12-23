@@ -1320,6 +1320,43 @@ test "add, devices and remove keep a farm's list from the terminal" {
     try pair.worker.waitNoKeys();
 }
 
+test "machines that share a name are numbered when added, or called what you say" {
+    var farm = try Harness.startOnPort(host_port);
+    defer farm.deinit();
+    errdefer farm.dumpLog();
+    var first = try Harness.startOnPort(device_port);
+    defer first.deinit();
+    var second = try Harness.startOnPort(second_farm_port);
+    defer second.deinit();
+    var third = try Harness.startOnPort(FarmLab.worker_port);
+    defer third.deinit();
+    var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const hostname = try std.posix.gethostname(&host_buf);
+    const cases = [_]struct { device: *Harness, port: u16, name: ?[]const u8 }{
+        .{ .device = &first, .port = device_port, .name = null },
+        .{ .device = &second, .port = second_farm_port, .name = null },
+        .{ .device = &third, .port = FarmLab.worker_port, .name = "nas" },
+    };
+    for (cases, 1..) |case, number| {
+        try case.device.send("pair_code", "");
+        const code = try case.device.pairingCode();
+        var address_buf: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{case.port});
+        var name_buf: [std.posix.HOST_NAME_MAX + 8]u8 = undefined;
+        const name = case.name orelse if (number == 1) hostname else try std.fmt.bufPrint(&name_buf, "{s}-{d}", .{ hostname, number });
+        var said_buf: [std.posix.HOST_NAME_MAX + 32]u8 = undefined;
+        const said = try std.fmt.bufPrint(&said_buf, "Added {s}\n", .{name});
+        if (case.name) |wanted| {
+            try farm.command(&.{ "add", address, &code, "local" }, 1, "A name has only");
+            try farm.command(&.{ "add", address, &code, wanted }, 0, said);
+        } else {
+            try farm.command(&.{ "add", address, &code }, 0, said);
+        }
+        try farm.command(&.{ "farm", "on" }, 0, "This machine is a farm");
+        try farm.waitDeviceNamed(number, name, "idle");
+    }
+}
+
 const ctrl_c = "\x03";
 
 test "tachytome in a terminal starts a daemon, d leaves it running, and Ctrl+C in the next one stops it" {

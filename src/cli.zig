@@ -24,7 +24,7 @@ pub const DaemonOptions = struct {
 };
 
 /// Printed for any argument that is not understood.
-pub const usage_text = "usage: tachytome [--exit-when-idle | pair | remote on|off | farm on|off | set [<option> <value>] | devices | add <address> <code> | remove <device> | pause | pause-when-done | resume | pause-queue | resume-queue | update [address] | version]\n";
+pub const usage_text = "usage: tachytome [--exit-when-idle | pair | remote on|off | farm on|off | set [<option> <value>] | devices | add <address> <code> [<name>] | remove <device> | pause | pause-when-done | resume | pause-queue | resume-queue | update [address] | version]\n";
 
 /// Exit code after `usage_text`.
 pub const usage_exit_code: u8 = 2;
@@ -40,7 +40,9 @@ pub fn parse(args: []const []const u8) Command {
         if (std.mem.eql(u8, args[1], "on")) return .{ .@"switch" = .{ .farm = true } };
         if (std.mem.eql(u8, args[1], "off")) return .{ .@"switch" = .{ .farm = false } };
     }
-    if (args.len == 3 and std.mem.eql(u8, args[0], "add")) return .{ .devices = .{ .add = .{ .address = args[1], .code = args[2] } } };
+    if ((args.len == 3 or args.len == 4) and std.mem.eql(u8, args[0], "add")) {
+        return .{ .devices = .{ .add = .{ .address = args[1], .code = args[2], .name = if (args.len == 4) args[3] else null } } };
+    }
     if (args.len == 3 and std.mem.eql(u8, args[0], "set")) return .{ .set = .{ .name = args[1], .value = args[2] } };
     if (args.len == 2 and std.mem.eql(u8, args[0], "remove")) return .{ .devices = .{ .remove = args[1] } };
     if (args.len == 2 and std.mem.eql(u8, args[0], "update")) return .{ .update = args[1] };
@@ -84,6 +86,7 @@ test "farm, devices, add and remove take what they need" {
     try std.testing.expectEqual(Command{ .@"switch" = .{ .farm = false } }, parse(&.{ "farm", "off" }));
     try std.testing.expectEqual(Command{ .devices = .show }, parse(&.{"devices"}));
     try std.testing.expectEqualStrings("123456", parse(&.{ "add", "10.0.0.2", "123456" }).devices.add.code);
+    try std.testing.expectEqualStrings("nas", parse(&.{ "add", "10.0.0.2", "123456", "nas" }).devices.add.name.?);
     try std.testing.expectEqualStrings("desk", parse(&.{ "remove", "desk" }).devices.remove);
     try std.testing.expectEqual(Command.usage, parse(&.{"farm"}));
     try std.testing.expectEqual(Command.usage, parse(&.{ "add", "10.0.0.2" }));
