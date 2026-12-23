@@ -16,20 +16,22 @@ tachytome
 
 Then add the machine in Tachytome's Devices, `s-s` `D`, and say yes on both. Where mpv isn't open, `tachytome pair` asks in the terminal.
 
-| Command                          | Does                                                                    |
-|----------------------------------|-------------------------------------------------------------------------|
-| `tachytome`                      | Starts it or attaches to it, `p` pauses, `d` detaches, Ctrl+C stops it. |
-| `tachytome remote on\|off`       | Lets paired machines connect, off by default.                           |
-| `tachytome pair`                 | Shows a code to pair with, or asks about a machine that wants to.       |
-| `tachytome farm on\|off`         | Hands renders it gets on to its own devices.                            |
-| `tachytome add <address> <code>` | Adds a device without mpv, with the code from `tachytome pair`.         |
-| `tachytome remove <device>`      | Removes and unpairs it.                                                 |
-| `tachytome devices`              | Lists devices and what they do.                                         |
-| `tachytome pause`                | Stops rendering here until `resume`, other devices go on.               |
-| `tachytome pause-when-done`      | Same, once the current render is done.                                  |
-| `tachytome resume`               | Renders again.                                                          |
-| `tachytome update`               | Updates it, from where it was downloaded or the address you add.        |
-| `tachytome version`              | Prints its version.                                                     |
+| Command                          | Does                                                              |
+|----------------------------------|-------------------------------------------------------------------|
+| `tachytome`                      | Starts it or attaches to it, the last line shows the keys.        |
+| `tachytome remote on\|off`       | Lets paired machines connect, off by default.                     |
+| `tachytome pair`                 | Shows a code to pair with, or asks about a machine that wants to. |
+| `tachytome farm on\|off`         | Hands renders it gets on to its own devices.                      |
+| `tachytome add <address> <code>` | Adds a device without mpv, with the code from `tachytome pair`.   |
+| `tachytome remove <device>`      | Removes and unpairs it.                                           |
+| `tachytome devices`              | Lists devices and what they do.                                   |
+| `tachytome pause`                | Stops rendering here until `resume`, other devices go on.         |
+| `tachytome pause-when-done`      | Same, once the current render is done.                            |
+| `tachytome resume`               | Renders again.                                                    |
+| `tachytome pause-queue`          | Starts no new renders anywhere until `resume-queue`.              |
+| `tachytome set`                  | Shows its options, `tachytome set farm-renders on` changes one.   |
+| `tachytome update`               | Updates it, from where it was downloaded or the address you add.  |
+| `tachytome version`              | Prints its version.                                               |
 
 ## Render farm
 
@@ -43,7 +45,8 @@ tachytome add 192.168.1.22 654321
 tachytome
 ```
 
-It renders too, `tachytome pause` on it leaves that to the others.
+It only hands renders on, `tachytome set farm-renders on` has it render too.<br>
+A farm can have other farms as devices, and the PC you cut on.
 
 Addresses, firewall and everything else are in the [wiki](https://wiki.tachytome.nnstdios.com/master/en/devices/).
 

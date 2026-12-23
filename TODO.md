@@ -87,6 +87,10 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Pausing one machine: `tachytome pause`, `pause-when-done`, `resume` and `p` in the terminal, a host's render goes back to it.
 - [x] Farms: `tachytome farm on|off` hands the jobs of hosts on, several jobs per connection, `add`, `remove` and `devices` for machines without mpv.
 
+- [x] Pausing the queue from a terminal, `P` or `tachytome pause-queue`.
+- [x] Options for machines without mpv, `tachytome set`: whether a farm renders too, what a restart does with the jobs of hosts.
+- [x] Farms behind farms, and hosts that are devices of their own farm.
+
 ## Loose ends
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.
 - [ ] A pairing `last` from the same unix second as the daemon's start counts as fresh.

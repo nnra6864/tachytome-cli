@@ -46,6 +46,8 @@ pub const Offer = struct {
     grace_s: u32 = constants.default_grace_s,
     /// Only a farm asks, it has to pick a machine.
     needs: Needs = .{},
+    /// Ids of the host and the farms it came through, in that order. Empty from a host before 0.0.7.
+    via: []const []const u8 = &.{},
 };
 
 pub const Named = struct { id: []const u8 };

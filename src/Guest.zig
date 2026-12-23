@@ -26,6 +26,7 @@ const Saved = struct {
     log: ?[]const u8 = null,
     pid: ?u32 = null,
     finished: ?i64 = null,
+    on: ?[]const u8 = null,
 };
 
 /// Holds everything below that is a string or a list.
@@ -48,6 +49,8 @@ dropping: bool = false,
 returning: bool = false,
 /// It is in the queue of this farm, or a machine still uses its files, see farm.zig.
 farmed: bool = false,
+/// The device of this farm that has it, it is asked about the job after a restart. Change it with `setOn`.
+on: ?[]const u8 = null,
 /// Size of the output once `done`.
 size: u64 = 0,
 error_text: ?[]const u8 = null,
@@ -80,6 +83,7 @@ pub fn create(gpa: Allocator, work_path: []const u8, host: []const u8, offer: wi
         .encoder = if (offer.needs.encoder) |encoder| try a.dupe(u8, encoder) else null,
         .features = try dupeStrings(a, offer.needs.features),
     };
+    own.via = try dupeStrings(a, offer.via);
     own.input_ext = try a.dupe(u8, offer.input_ext);
     own.output_ext = try a.dupe(u8, offer.output_ext);
     if (offer.url) |url| own.url = try a.dupe(u8, url);
@@ -120,6 +124,16 @@ pub fn setHost(guest: *Guest, gpa: Allocator, name: []const u8) Allocator.Error!
     var arena = guest.arena.promote(gpa);
     defer guest.arena = arena.state;
     guest.host = try arena.allocator().dupe(u8, name);
+}
+
+/// Remembers a copy of `name`, returns whether that is new.
+pub fn setOn(guest: *Guest, gpa: Allocator, name: ?[]const u8) Allocator.Error!bool {
+    if (guest.on == null and name == null) return false;
+    if (guest.on != null and name != null and std.mem.eql(u8, guest.on.?, name.?)) return false;
+    var arena = guest.arena.promote(gpa);
+    defer guest.arena = arena.state;
+    guest.on = if (name) |text| try arena.allocator().dupe(u8, text) else null;
+    return true;
 }
 
 /// Whether it takes up this machine: it arrives, renders or is about to.
@@ -178,6 +192,7 @@ pub fn save(guest: *const Guest, gpa: Allocator, io: Io) !void {
         .log = guest.log,
         .pid = guest.pid,
         .finished = guest.finished,
+        .on = guest.on,
     });
     defer gpa.free(text);
     var dir = try Io.Dir.cwd().openDir(io, guest.dir, .{});
@@ -205,7 +220,9 @@ pub fn load(gpa: Allocator, io: Io, work: Io.Dir, work_path: []const u8, id: []c
     guest.had_headers = saved.had_headers;
     guest.host_here = false;
     guest.state = if (saved.state == .rendering) .ready else saved.state;
-    if (guest.state == .ready and guest.had_headers) return error.HeadersLost;
+    // Another device may still have it with them.
+    if (guest.state == .ready and guest.had_headers and saved.on == null) return error.HeadersLost;
+    _ = try guest.setOn(gpa, saved.on);
     if (saved.state == .failed) guest.fail(gpa, saved.@"error" orelse "", saved.log orelse "");
     guest.size = saved.size;
     guest.pid = saved.pid;

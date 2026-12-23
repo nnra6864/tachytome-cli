@@ -48,6 +48,8 @@ reads: ?[]const u8 = null,
 writes: ?[]const u8 = null,
 /// The host it came from, on a farm. Never in `queue.json`.
 guest_of: ?[]const u8 = null,
+/// Ids of that host and the farms it came through before, the first is where it was queued.
+via: []const []const u8 = &.{},
 /// A client can make a `cut` when a device takes it.
 can_cut: bool = false,
 cut: ?Cut = null,
@@ -129,6 +131,7 @@ pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
     job.running_on = try dupeOptional(a, src.running_on);
     job.error_text = try dupeOptional(a, src.error_text);
     job.guest_of = try dupeOptional(a, src.guest_of);
+    job.via = try dupeStrings(a, src.via);
     if (src.cut) |cut| job.cut = .{ .path = try a.dupe(u8, cut.path), .ready = cut.ready };
     job.memory = arena.state;
     return job;

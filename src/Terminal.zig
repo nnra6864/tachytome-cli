@@ -17,6 +17,7 @@ pub const Event = enum {
     none,
     detach,
     pause,
+    pause_queue,
     cancel,
     wait,
     escape,
@@ -125,6 +126,7 @@ fn keyEvent(char: u16) Event {
     return switch (char) {
         'd' => .detach,
         'p' => .pause,
+        'P' => .pause_queue,
         'c' => .cancel,
         'w' => .wait,
         std.ascii.control_code.esc => .escape,
@@ -143,6 +145,7 @@ fn isInForeground() bool {
 test "a key does something, a paste or an arrow key doesn't" {
     try std.testing.expectEqual(.detach, eventOf("d"));
     try std.testing.expectEqual(.pause, eventOf("pp"));
+    try std.testing.expectEqual(.pause_queue, eventOf("P"));
     try std.testing.expectEqual(.escape, eventOf("\x1b"));
     try std.testing.expectEqual(.none, eventOf("q"));
     try std.testing.expectEqual(.none, eventOf("cd dir"));

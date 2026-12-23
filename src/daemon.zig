@@ -17,10 +17,12 @@ const job_file = @import("job_file.zig");
 const Links = @import("Links.zig");
 const Local = @import("Local.zig");
 const log = @import("log.zig");
+const option_file = @import("options.zig");
 const own_name = @import("own_name.zig");
 const Pairing = @import("Pairing.zig");
 const pairing_file = @import("pairing_file.zig");
 const pausing = @import("pausing.zig");
+const peer_id = @import("peer_id.zig");
 const Prober = @import("Prober.zig");
 const Queue = @import("Queue.zig");
 const recovery = @import("recovery.zig");
@@ -40,6 +42,8 @@ const Parts = struct {
     pairing: *Pairing,
     links: *Links,
     guests: *Guests,
+    /// In hex.
+    own_id: []const u8,
 };
 
 const Dirs = struct {
@@ -107,7 +111,8 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     defer pairing.deinit();
     hub.pairing = &pairing;
     defer hub.pairing = null;
-    var links = Links.init(init.gpa, io, pairing.keys_dir, pairing.ownName());
+    const own_id = peer_id.toHex(pairing.own_id);
+    var links = Links.init(init.gpa, io, pairing.keys_dir, pairing.ownName(), &own_id);
     defer links.deinit();
     hub.links = &links;
     defer hub.links = null;
@@ -115,6 +120,8 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     if (switch_file.read(io, dir, constants.pause_name)) try pausing.set(&hub, .on);
     hub.pause_dirty = false;
     if (switch_file.read(io, dir, constants.farm_name)) hub.setFarm(true);
+    hub.options = option_file.read(io, dir);
+    if (hub.options.on_restart == .@"give-back") guests.giveBackAll();
     const dirs: Dirs = .{ .state = state_dir_handle, .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
     mainLoop(io, init.gpa, dirs, &hub, .{
         .prober = &prober,
@@ -123,6 +130,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
         .pairing = &pairing,
         .links = &links,
         .guests = &guests,
+        .own_id = &own_id,
     });
     removePairingFile(io, dir);
     guests.stop();
@@ -159,7 +167,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
     var first = true;
     while (!signals.stopRequested()) {
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
-        const doing: status.Doing = .{ .is_rendering = hub.isRendering(), .has_guest = hub.hasGuest(), .pause = hub.pause };
+        const doing: status.Doing = .{ .is_rendering = hub.isRendering(), .has_guest = hub.hasGuest(), .pause = hub.pause, .is_queue_paused = hub.queue.paused };
         if (first or !std.meta.eql(doing, was_doing) or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
             const unix = Io.Clock.real.now(io).toSeconds();
             status.write(io, dirs.daemon, pid, parts.pairing.port, unix, doing) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
@@ -171,15 +179,23 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         takeRequests(io, gpa, dirs, hub);
         hub.deleteLeftovers(io);
         if (hub.list_file_changed) readList(io, gpa, dirs.state, hub);
+        if (hub.options_changed) {
+            hub.options_changed = false;
+            hub.options = option_file.read(io, dirs.daemon);
+            log.info("options read", .{});
+        }
+        // Before a device can list the jobs it has from this farm, unknown ones are dropped there.
+        if (first) farm.poll(io, hub, parts.local, parts.links, parts.own_id);
         parts.local.poll(io, hub, dirs.jobs);
         parts.prober.poll(io, now_ms, hub);
         pollDevices(io, dirs.daemon, now_ms, hub, parts);
         errands.poll(io, hub, parts.links, dirs.jobs, now_ms);
-        farm.poll(io, hub, parts.local, parts.links);
+        farm.poll(io, hub, parts.local, parts.links, parts.own_id);
         dispatch.run(io, hub, parts.local, parts.links, dirs.jobs, now_ms);
         if (parts.guests.poll(now_ms, Io.Clock.real.now(io).toSeconds())) hub.devices_dirty = true;
         pausing.poll(hub);
-        if (first or hub.devices_dirty) publish(gpa, hub, parts.pairing);
+        // Which machines of a farm are free changes with every job.
+        if (first or hub.devices_dirty or hub.farm) publish(gpa, hub, parts);
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
@@ -218,11 +234,11 @@ fn readList(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub) void {
     hub.list_changed = true;
 }
 
-fn publish(gpa: std.mem.Allocator, hub: *const Hub, pairing: *Pairing) void {
+fn publish(gpa: std.mem.Allocator, hub: *const Hub, parts: Parts) void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const workers = farm.workers(arena.allocator(), hub) catch |e| return log.err("cannot tell the hosts what this machine can do: {t}", .{e});
-    pairing.publish(workers, hub.farm);
+    const machines = farm.machinesOf(arena.allocator(), hub, parts.own_id) catch |e| return log.err("cannot tell the hosts what this machine can do: {t}", .{e});
+    parts.pairing.publish(hub.devices.offered(), .{ .id = parts.own_id, .machines = machines });
 }
 
 /// Pairing and the connections to devices, which follow the list and the keys.

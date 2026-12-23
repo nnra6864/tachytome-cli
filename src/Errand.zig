@@ -61,8 +61,8 @@ log: []const u8 = "",
 /// Something `Links` should know changed.
 changed: bool = false,
 
-/// For a job to hand out, or with `asking` for one the device got before a restart.
-pub fn init(gpa: Allocator, io: Io, job: *const Job, grace_s: u32, phase: Phase) !Errand {
+/// For a job to hand out, or with `asking` for one the device got before a restart. `own_id` is this install's, in hex.
+pub fn init(gpa: Allocator, io: Io, job: *const Job, own_id: []const u8, grace_s: u32, phase: Phase) !Errand {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -86,6 +86,7 @@ pub fn init(gpa: Allocator, io: Io, job: *const Job, grace_s: u32, phase: Phase)
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidNeeds => .{},
         },
+        .via = try std.mem.concat(a, []const u8, &.{ job.via, &.{own_id} }),
     };
     var errand: Errand = .{
         .gpa = gpa,
@@ -250,7 +251,7 @@ fn testErrand(phase: Phase) !Errand {
         \\{"id":"a","owner":1,"args":["ffmpeg"],"input":{"url":"https://x/v"},"temp":"/nonexistent/a.mkv"}
     );
     defer job.deinit(gpa);
-    return init(gpa, std.testing.io, &job, 60, phase);
+    return init(gpa, std.testing.io, &job, "me", 60, phase);
 }
 
 test "a job the device no longer has goes back, one it never got is offered" {

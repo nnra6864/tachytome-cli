@@ -43,6 +43,7 @@ pub const Type = enum {
     remote,
     farm,
     list,
+    options,
     stay,
     stop,
 };
@@ -137,6 +138,8 @@ pub const Body = union(Type) {
     farm: bool,
     /// The device list in the state dir changed.
     list,
+    /// `options.json` changed.
+    options,
     stay,
     /// The pid of the daemon to stop.
     stop: u32,
@@ -239,6 +242,7 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         } },
         .remote => .{ .remote = try fields.boolean(obj, "on", diag) },
         .list => .list,
+        .options => .options,
         .farm => .{ .farm = try fields.boolean(obj, "on", diag) },
         .stay => .stay,
         .stop => .{ .stop = try fields.int(u32, obj, "pid", diag) },

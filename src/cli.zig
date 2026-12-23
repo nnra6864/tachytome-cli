@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const device_command = @import("device_command.zig");
+const set_command = @import("set_command.zig");
 const switch_command = @import("switch_command.zig");
 
 /// What the arguments ask for.
@@ -10,6 +11,7 @@ pub const Command = union(enum) {
     pair,
     @"switch": switch_command.Wish,
     devices: device_command.Wish,
+    set: set_command.Wish,
     /// Where to get it from, null for where it came from last.
     update: ?[]const u8,
     version,
@@ -22,7 +24,7 @@ pub const DaemonOptions = struct {
 };
 
 /// Printed for any argument that is not understood.
-pub const usage_text = "usage: tachytome [--exit-when-idle | pair | remote on|off | farm on|off | devices | add <address> <code> | remove <device> | pause | pause-when-done | resume | update [address] | version]\n";
+pub const usage_text = "usage: tachytome [--exit-when-idle | pair | remote on|off | farm on|off | set [<option> <value>] | devices | add <address> <code> | remove <device> | pause | pause-when-done | resume | pause-queue | resume-queue | update [address] | version]\n";
 
 /// Exit code after `usage_text`.
 pub const usage_exit_code: u8 = 2;
@@ -39,15 +41,19 @@ pub fn parse(args: []const []const u8) Command {
         if (std.mem.eql(u8, args[1], "off")) return .{ .@"switch" = .{ .farm = false } };
     }
     if (args.len == 3 and std.mem.eql(u8, args[0], "add")) return .{ .devices = .{ .add = .{ .address = args[1], .code = args[2] } } };
+    if (args.len == 3 and std.mem.eql(u8, args[0], "set")) return .{ .set = .{ .name = args[1], .value = args[2] } };
     if (args.len == 2 and std.mem.eql(u8, args[0], "remove")) return .{ .devices = .{ .remove = args[1] } };
     if (args.len == 2 and std.mem.eql(u8, args[0], "update")) return .{ .update = args[1] };
     if (args.len > 1) return .usage;
     if (std.mem.eql(u8, args[0], "--exit-when-idle")) return .{ .daemon = .{ .exit_when_idle = true } };
     if (std.mem.eql(u8, args[0], "pair")) return .pair;
+    if (std.mem.eql(u8, args[0], "set")) return .{ .set = null };
     if (std.mem.eql(u8, args[0], "devices")) return .{ .devices = .show };
     if (std.mem.eql(u8, args[0], "pause")) return .{ .@"switch" = .{ .pause = .on } };
     if (std.mem.eql(u8, args[0], "pause-when-done")) return .{ .@"switch" = .{ .pause = .when_done } };
     if (std.mem.eql(u8, args[0], "resume")) return .{ .@"switch" = .{ .pause = .off } };
+    if (std.mem.eql(u8, args[0], "pause-queue")) return .{ .@"switch" = .{ .queue = .paused } };
+    if (std.mem.eql(u8, args[0], "resume-queue")) return .{ .@"switch" = .{ .queue = .running } };
     if (std.mem.eql(u8, args[0], "update")) return .{ .update = null };
     if (std.mem.eql(u8, args[0], "version") or std.mem.eql(u8, args[0], "--version")) return .version;
     return .usage;
@@ -83,10 +89,18 @@ test "farm, devices, add and remove take what they need" {
     try std.testing.expectEqual(Command.usage, parse(&.{ "add", "10.0.0.2" }));
 }
 
+test "set shows the options or changes one" {
+    try std.testing.expectEqual(Command{ .set = null }, parse(&.{"set"}));
+    try std.testing.expectEqualStrings("on", parse(&.{ "set", "farm-renders", "on" }).set.?.value);
+    try std.testing.expectEqual(Command.usage, parse(&.{ "set", "farm-renders" }));
+}
+
 test "pause stops right away or when the render is done, resume goes on" {
     try std.testing.expectEqual(Command{ .@"switch" = .{ .pause = .on } }, parse(&.{"pause"}));
     try std.testing.expectEqual(Command{ .@"switch" = .{ .pause = .when_done } }, parse(&.{"pause-when-done"}));
     try std.testing.expectEqual(Command{ .@"switch" = .{ .pause = .off } }, parse(&.{"resume"}));
+    try std.testing.expectEqual(Command{ .@"switch" = .{ .queue = .paused } }, parse(&.{"pause-queue"}));
+    try std.testing.expectEqual(Command{ .@"switch" = .{ .queue = .running } }, parse(&.{"resume-queue"}));
     try std.testing.expectEqual(Command.usage, parse(&.{ "pause", "now" }));
 }
 

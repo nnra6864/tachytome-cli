@@ -8,6 +8,7 @@ const constants = @import("constants.zig");
 const Guest = @import("Guest.zig");
 const job_file = @import("job_file.zig");
 const log = @import("log.zig");
+const Machine = @import("Machine.zig");
 const os_process = @import("os_process.zig");
 const pausing = @import("pausing.zig");
 const portable = @import("portable.zig");
@@ -39,16 +40,22 @@ busy_changed: bool = false,
 
 /// What a farm has to render with.
 pub const Farm = struct {
-    /// The machines that could take a host's job now, or have one.
-    workers: []const []const u8,
-    /// How many of them have a job of this machine's own.
-    own_jobs: usize,
-    /// None is left because this machine, the last one, is paused.
+    machines: []const Spot,
+    /// It takes nothing new and gives back what no machine has yet.
     is_paused: bool,
 
+    /// A machine that could take a host's job now, or has one.
+    pub const Spot = struct {
+        /// Ids of the farms on the way to it.
+        via: []const []const u8 = &.{},
+    };
+
     fn eql(a: Farm, b: Farm) bool {
-        if (a.own_jobs != b.own_jobs or a.is_paused != b.is_paused or a.workers.len != b.workers.len) return false;
-        for (a.workers, b.workers) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        if (a.is_paused != b.is_paused or a.machines.len != b.machines.len) return false;
+        for (a.machines, b.machines) |x, y| {
+            if (x.via.len != y.via.len) return false;
+            for (x.via, y.via) |p, q| if (!std.mem.eql(u8, p, q)) return false;
+        }
         return true;
     }
 };
@@ -100,9 +107,13 @@ pub fn setFarm(g: *Guests, farm: ?Farm) Allocator.Error!void {
     errdefer arena.deinit();
     var copy = farm;
     if (copy) |*own| {
-        const workers = try arena.allocator().alloc([]const u8, own.workers.len);
-        for (own.workers, workers) |from, *to| to.* = try arena.allocator().dupe(u8, from);
-        own.workers = workers;
+        const machines = try arena.allocator().alloc(Farm.Spot, own.machines.len);
+        for (own.machines, machines) |from, *to| {
+            const via = try arena.allocator().alloc([]const u8, from.via.len);
+            for (from.via, via) |id, *copy_id| copy_id.* = try arena.allocator().dupe(u8, id);
+            to.* = .{ .via = via };
+        }
+        own.machines = machines;
     }
     g.farm_memory.promote(g.gpa).deinit();
     g.farm_memory = arena.state;
@@ -176,15 +187,15 @@ pub const Room = struct {
     slots: u32 = 1,
 };
 
-/// Whether there is room for a job of `host` right now.
-pub fn room(g: *Guests, host: []const u8) Room {
+/// Whether there is room for a job of `host` right now, `host_id` is its install id in hex or empty.
+pub fn room(g: *Guests, host: []const u8, host_id: []const u8) Room {
     g.lock();
     defer g.unlock();
-    return g.roomNow(host);
+    return g.roomNow(host, host_id);
 }
 
-fn roomNow(g: *const Guests, host: []const u8) Room {
-    if (g.farm) |farm| return g.farmRoom(farm, host);
+fn roomNow(g: *const Guests, host: []const u8, host_id: []const u8) Room {
+    if (g.farm) |farm| return g.farmRoom(farm, host, host_id);
     const is_rendering = g.local_busy or g.active() != null;
     return .{
         .busy = is_rendering or g.machine_pause != .off,
@@ -192,9 +203,10 @@ fn roomNow(g: *const Guests, host: []const u8) Room {
     };
 }
 
-fn farmRoom(g: *const Guests, farm: Farm, host: []const u8) Room {
-    var workers: usize = 0;
-    for (farm.workers) |name| workers += @intFromBool(!std.mem.eql(u8, name, host));
+fn farmRoom(g: *const Guests, farm: Farm, host: []const u8, host_id: []const u8) Room {
+    // Through that host itself its job would go in a circle.
+    var machines: usize = 0;
+    for (farm.machines) |machine| machines += @intFromBool(!Machine.has(machine.via, host_id));
     var all: usize = 0;
     var of_host: usize = 0;
     for (g.list.items) |guest| {
@@ -202,8 +214,8 @@ fn farmRoom(g: *const Guests, farm: Farm, host: []const u8) Room {
         all += 1;
         of_host += @intFromBool(std.mem.eql(u8, guest.host, host));
     }
-    const left = workers -| farm.own_jobs -| all;
-    return .{ .busy = left == 0, .paused = farm.is_paused, .slots = @intCast(of_host + left) };
+    const left = if (farm.is_paused) 0 else machines -| all;
+    return .{ .busy = left == 0, .paused = farm.is_paused and all == 0, .slots = @intCast(of_host + left) };
 }
 
 /// Whether the daemon has to stay: a job is not finished, or its host is connected and may fetch it.
@@ -214,6 +226,13 @@ pub fn needsDaemon(g: *Guests) bool {
         if (guest.isActive() or guest.host_here) return true;
     }
     return false;
+}
+
+/// Gives every job that isn't finished back to its host, for after a restart.
+pub fn giveBackAll(g: *Guests) void {
+    g.lock();
+    defer g.unlock();
+    for (g.list.items) |guest| if (guest.isActive() and !guest.dropping) g.giveBack(guest);
 }
 
 /// The host connected or went away.
@@ -228,13 +247,15 @@ pub fn setHere(g: *Guests, host: []const u8, here: bool) void {
 }
 
 /// Takes a job, or returns the `error` it is refused with.
-pub fn offer(g: *Guests, host: []const u8, job: wire.Offer) ?[]const u8 {
+pub fn offer(g: *Guests, host: []const u8, host_id: []const u8, job: wire.Offer) ?[]const u8 {
     if (!wire.validId(job.id) or !wire.validExtension(job.input_ext) or !wire.validExtension(job.output_ext)) return constants.args_error;
     if (!portable.check(job.args)) return constants.args_error;
     g.lock();
     defer g.unlock();
-    if (g.stopping or g.roomNow(host).busy or g.find(job.id) != null) return constants.busy_error;
-    g.add(host, job) catch |e| {
+    if (g.stopping or g.roomNow(host, host_id).busy or g.find(job.id) != null) return constants.busy_error;
+    var known = job;
+    if (known.via.len == 0 and host_id.len > 0) known.via = &.{host_id};
+    g.add(host, known) catch |e| {
         log.warn("cannot take job {s} from {s}: {t}", .{ job.id, host, e });
         return constants.transfer_error;
     };
@@ -377,6 +398,9 @@ pub fn poll(g: *Guests, now_ms: i64, unix_s: i64) bool {
             if (guest.render != null) kill(guest);
         } else if (guest.render != null) {
             g.follow(guest, unix_s);
+        } else if (guest.state == .ready and guest.had_headers and guest.offer.headers.len == 0 and g.farm == null) {
+            // A device of the farm this was had them, only the host still does.
+            g.giveBack(guest);
         } else if (guest.state == .ready and g.farm == null and !g.local_busy and !g.stopping and !g.anyRender()) {
             g.start(guest, unix_s);
         }
@@ -675,12 +699,12 @@ test "one job at a time, from one host or local, and only its host can touch it"
     defer w.deinit();
     const g = &w.guests;
     try std.testing.expect(g.claimLocal());
-    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", testOffer("1")).?);
+    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", "a", testOffer("1")).?);
     g.releaseLocal();
-    try std.testing.expectEqual(null, g.offer("a", testOffer("1")));
+    try std.testing.expectEqual(null, g.offer("a", "a", testOffer("1")));
     try std.testing.expect(g.isBusy());
     try std.testing.expect(!g.claimLocal());
-    try std.testing.expectEqualStrings(constants.busy_error, g.offer("b", testOffer("2")).?);
+    try std.testing.expectEqualStrings(constants.busy_error, g.offer("b", "b", testOffer("2")).?);
     try std.testing.expectEqual(null, g.write("b", .{ .id = "1", .offset = 0, .data = "x" }));
     g.drop("b", "1");
     _ = g.poll(0, 0);
@@ -701,27 +725,32 @@ fn expectReport(g: *Guests, host: []const u8, seen: *u64, part: []const u8) !voi
     try std.testing.expect(std.mem.find(u8, text, part) != null);
 }
 
-test "a farm takes as many jobs as it has machines, a host's own machine doesn't count for it" {
+test "a farm takes as many jobs as it has machines, those behind a host don't count for it" {
     var w: TestWork = undefined;
     try w.init();
     defer w.deinit();
     const g = &w.guests;
-    try g.setFarm(.{ .workers = &.{ "a", "x", "y" }, .own_jobs = 0, .is_paused = false });
-    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 2 }, g.room("a"));
-    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 3 }, g.room("b"));
-    try std.testing.expectEqual(null, g.offer("b", testOffer("1")));
-    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 1 }, g.room("a"));
-    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 3 }, g.room("b"));
-    try std.testing.expectEqual(null, g.offer("a", testOffer("2")));
-    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", testOffer("3")).?);
-    try std.testing.expectEqual(null, g.offer("b", testOffer("3")));
-    try std.testing.expectEqual(Room{ .busy = true, .paused = false, .slots = 2 }, g.room("b"));
+    const machines = [_]Farm.Spot{ .{ .via = &.{ "x", "a" } }, .{}, .{ .via = &.{"x"} } };
+    try g.setFarm(.{ .machines = &machines, .is_paused = false });
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 2 }, g.room("a", "a"));
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 3 }, g.room("b", "b"));
+    try std.testing.expectEqual(null, g.offer("b", "b", testOffer("1")));
+    try std.testing.expectEqualStrings("b", g.list.items[0].offer.via[0]);
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 1 }, g.room("a", "a"));
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false, .slots = 3 }, g.room("b", "b"));
+    try std.testing.expectEqual(null, g.offer("a", "a", testOffer("2")));
+    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", "a", testOffer("3")).?);
+    try std.testing.expectEqual(null, g.offer("b", "b", testOffer("3")));
+    try std.testing.expectEqual(Room{ .busy = true, .paused = false, .slots = 2 }, g.room("b", "b"));
     // None of them is rendered here.
     try std.testing.expect(!g.isBusy() and g.claimLocal());
-    try g.setFarm(.{ .workers = &.{ "a", "x", "y" }, .own_jobs = 1, .is_paused = false });
-    try std.testing.expect(g.room("b").busy);
-    try g.setFarm(null);
-    try std.testing.expect(g.isBusy());
+    try g.setFarm(.{ .machines = &machines, .is_paused = true });
+    try std.testing.expectEqual(Room{ .busy = true, .paused = false, .slots = 2 }, g.room("b", "b"));
+    g.drop("a", "2");
+    g.drop("b", "1");
+    g.drop("b", "3");
+    _ = g.poll(0, 0);
+    try std.testing.expectEqual(Room{ .busy = true, .paused = true, .slots = 0 }, g.room("b", "b"));
 }
 
 test "a paused machine takes nothing and gives its job back, when done it keeps the one it has" {
@@ -730,19 +759,19 @@ test "a paused machine takes nothing and gives its job back, when done it keeps 
     defer w.deinit();
     const g = &w.guests;
     var seen: u64 = 0;
-    try std.testing.expectEqual(Room{ .busy = false, .paused = false }, g.room("a"));
-    try std.testing.expectEqual(null, g.offer("a", testOffer("1")));
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false }, g.room("a", "a"));
+    try std.testing.expectEqual(null, g.offer("a", "a", testOffer("1")));
     g.setHere("a", true);
     try expectReport(g, "a", &seen, "uploading");
 
     g.setPause(.when_done);
     _ = g.poll(0, 0);
-    try std.testing.expectEqual(Room{ .busy = true, .paused = false }, g.room("a"));
+    try std.testing.expectEqual(Room{ .busy = true, .paused = false }, g.room("a", "a"));
     try std.testing.expectEqual(1, g.write("a", .{ .id = "1", .offset = 0, .data = "x" }).?);
 
     g.setPause(.on);
     try std.testing.expect(g.poll(0, 0));
-    try std.testing.expectEqual(Room{ .busy = true, .paused = true }, g.room("a"));
+    try std.testing.expectEqual(Room{ .busy = true, .paused = true }, g.room("a", "a"));
     try std.testing.expectEqual(null, g.write("a", .{ .id = "1", .offset = 1, .data = "y" }));
     // It stays until its host was told.
     _ = g.poll(0, 0);
@@ -750,10 +779,10 @@ test "a paused machine takes nothing and gives its job back, when done it keeps 
     try expectReport(g, "a", &seen, "\"state\":\"refused\",\"bytes\":0,\"error\":\"busy\"");
     _ = g.poll(0, 0);
     try std.testing.expect(!g.has("a", "1"));
-    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", testOffer("2")).?);
+    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", "a", testOffer("2")).?);
 
     g.setPause(.off);
-    try std.testing.expectEqual(null, g.offer("a", testOffer("2")));
+    try std.testing.expectEqual(null, g.offer("a", "a", testOffer("2")));
     g.setHere("a", false);
     g.setPause(.on);
     _ = g.poll(0, 0);
@@ -765,13 +794,13 @@ test "offers that name other files, odd ids or odd extensions are refused" {
     try w.init();
     defer w.deinit();
     var bad = testOffer("../x");
-    try std.testing.expectEqualStrings(constants.args_error, w.guests.offer("a", bad).?);
+    try std.testing.expectEqualStrings(constants.args_error, w.guests.offer("a", "a", bad).?);
     bad = testOffer("1");
     bad.output_ext = "/../../x";
-    try std.testing.expectEqualStrings(constants.args_error, w.guests.offer("a", bad).?);
+    try std.testing.expectEqualStrings(constants.args_error, w.guests.offer("a", "a", bad).?);
     bad = testOffer("1");
     bad.args = &.{ "ffmpeg", "-i", "/etc/passwd", "{output}" };
-    try std.testing.expectEqualStrings(constants.args_error, w.guests.offer("a", bad).?);
+    try std.testing.expectEqualStrings(constants.args_error, w.guests.offer("a", "a", bad).?);
     try std.testing.expect(!w.guests.isBusy());
 }
 
@@ -781,7 +810,7 @@ test "a wrong hash fails the job and frees the machine" {
     try w.init();
     defer w.deinit();
     const g = &w.guests;
-    try std.testing.expectEqual(null, g.offer("a", testOffer("1")));
+    try std.testing.expectEqual(null, g.offer("a", "a", testOffer("1")));
     _ = g.write("a", .{ .id = "1", .offset = 0, .data = "ab" });
     var buffer: [64]u8 = undefined;
     g.endInput("a", endOf("1", "xy", &buffer));
@@ -798,7 +827,7 @@ test "an upload whose host is gone for its grace is dropped, a returning host st
     try w.init();
     defer w.deinit();
     const g = &w.guests;
-    try std.testing.expectEqual(null, g.offer("a", testOffer("1")));
+    try std.testing.expectEqual(null, g.offer("a", "a", testOffer("1")));
     _ = g.poll(0, 0);
     _ = g.poll(1_000_000, 0);
     try std.testing.expect(g.isBusy());
@@ -821,7 +850,7 @@ test "a restart keeps a job with its whole input, not half of one or one that lo
     try w.init();
     defer w.deinit();
     var buffer: [64]u8 = undefined;
-    try std.testing.expectEqual(null, w.guests.offer("a", testOffer("whole")));
+    try std.testing.expectEqual(null, w.guests.offer("a", "a", testOffer("whole")));
     _ = w.guests.write("a", .{ .id = "whole", .offset = 0, .data = "ab" });
     w.guests.endInput("a", endOf("whole", "ab", &buffer));
     try w.restart();
@@ -831,7 +860,7 @@ test "a restart keeps a job with its whole input, not half of one or one that lo
     w.guests.drop("a", "whole");
     _ = w.guests.poll(0, 0);
 
-    try std.testing.expectEqual(null, w.guests.offer("a", testOffer("half")));
+    try std.testing.expectEqual(null, w.guests.offer("a", "a", testOffer("half")));
     _ = w.guests.write("a", .{ .id = "half", .offset = 0, .data = "a" });
     try w.restart();
     try std.testing.expect(!w.guests.has("a", "half"));
@@ -841,7 +870,7 @@ test "a restart keeps a job with its whole input, not half of one or one that lo
     url.size = null;
     url.url = "https://x/v";
     url.headers = &.{"Cookie: secret"};
-    try std.testing.expectEqual(null, w.guests.offer("a", url));
+    try std.testing.expectEqual(null, w.guests.offer("a", "a", url));
     var file_buffer: [4096]u8 = undefined;
     const saved = try w.guests.work.readFile(io, "url/job.json", &file_buffer);
     try std.testing.expect(std.mem.find(u8, saved, "secret") == null);
@@ -850,11 +879,34 @@ test "a restart keeps a job with its whole input, not half of one or one that lo
     try std.testing.expect(!w.guests.has("a", "url"));
 }
 
+test "after a restart jobs can be given back instead, finished ones stay" {
+    var w: TestWork = undefined;
+    try w.init();
+    defer w.deinit();
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqual(null, w.guests.offer("a", "a", testOffer("1")));
+    _ = w.guests.write("a", .{ .id = "1", .offset = 0, .data = "ab" });
+    w.guests.endInput("a", endOf("1", "ab", &buffer));
+    w.guests.list.items[0].want_paused = true;
+    try w.restart();
+    w.guests.giveBackAll();
+    try std.testing.expect(!w.guests.isBusy());
+    _ = w.guests.poll(0, 0);
+    try std.testing.expect(!w.guests.has("a", "1"));
+
+    try std.testing.expectEqual(null, w.guests.offer("a", "a", testOffer("2")));
+    _ = w.guests.write("a", .{ .id = "2", .offset = 1, .data = "a" });
+    try w.restart();
+    w.guests.giveBackAll();
+    _ = w.guests.poll(0, 0);
+    try std.testing.expect(w.guests.has("a", "2"));
+}
+
 test "a renamed host keeps its jobs, also after a restart" {
     var w: TestWork = undefined;
     try w.init();
     defer w.deinit();
-    try std.testing.expectEqual(null, w.guests.offer("a", testOffer("1")));
+    try std.testing.expectEqual(null, w.guests.offer("a", "a", testOffer("1")));
     var buffer: [64]u8 = undefined;
     try std.testing.expectEqual(2, w.guests.write("a", .{ .id = "1", .offset = 0, .data = "in" }).?);
     w.guests.endInput("a", endOf("1", "in", &buffer));
@@ -871,7 +923,7 @@ test "a finished job nobody fetches is deleted after 7 days" {
     try w.init();
     defer w.deinit();
     const g = &w.guests;
-    try std.testing.expectEqual(null, g.offer("a", testOffer("1")));
+    try std.testing.expectEqual(null, g.offer("a", "a", testOffer("1")));
     // Out of place, so it fails.
     _ = g.write("a", .{ .id = "1", .offset = 1, .data = "a" });
     const at = g.list.items[0].finished.?;

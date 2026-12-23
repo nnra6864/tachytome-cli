@@ -43,6 +43,8 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 | `tachytome add <address> <code>`       | Pairs with a device and adds it to the list, `code` is what `tachytome pair` shows there. For machines without mpv. |
 | `tachytome remove <device>`, `devices` | Unpairs a device and takes it off the list, shows the list with its states.                                         |
 | `tachytome pause`                      | Stops rendering on this machine, `pause-when-done` after the render it has, `resume` goes on, see Pausing.          |
+| `tachytome pause-queue`                | Starts no new render on any device until `resume-queue`, running ones finish, see Pausing.                          |
+| `tachytome set [<option> <value>]`     | Shows this machine's options or changes one, see Options.                                                           |
 | `tachytome update [address]`           | Replaces it with the newest release, see Updating.                                                                  |
 | `tachytome version`                    | Prints its version, `--version` too.                                                                                |
 
@@ -59,6 +61,7 @@ The keys stay on the last line, under the log.
 |-----------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
 | `d`             | Detaches, the daemon keeps running, also one that would have exited when idle.                                                                  |
 | `p`             | Pauses this machine or resumes it, see Pausing. While it renders for a host, asks: `c` gives that render back, `w` waits for it, Esc leaves it. |
+| `P`             | Pauses the queue or resumes it, like `pause-queue`.                                                                                             |
 | Terminal closes | Same.                                                                                                                                           |
 | Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves.                                              |
 
@@ -82,7 +85,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 |-------------------------|--------|--------------------------------------------------------------------------------------------------------------------|
 | `device_list.json`      | Lua    | In the state dir itself: `version`, `list` as in the `devices` request. `tachytome add` and `remove` write it too. |
 | `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                                                                      |
-| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`, `guest`, `pause`.                         |
+| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`, `guest`, `pause`, `queue_paused`.         |
 | `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.                                              |
 | `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes.                                        |
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                                         |
@@ -92,6 +95,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                                                       |
 | `daemon/farm.json`      | daemon | `version`, `on`, see Farms. Missing is off.                                                                        |
 | `daemon/pause.json`     | daemon | `version`, `on`, see Pausing. Missing is off.                                                                      |
+| `daemon/options.json`   | both   | What `tachytome set` changes, see Options.                                                                         |
 | `daemon/source.json`    | both   | `version`, `url`, where the daemon was downloaded from, see Updating.                                              |
 | `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.                                                    |
 | `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.                                                  |
@@ -103,7 +107,7 @@ Every file written for the other side is written to a temp name in the same fold
 The daemon reads `in/` every 250 ms and handles requests in file name order, Lua names them `<unix ms>-<client>-<n>.json`.
 It saves `queue.json` before it deletes them, so a crash loses no render.
 Lua reads `queue.json` and status files on its existing 0.5 s timer, only when their mtime changed.
-`rendering` is whether this machine renders, for itself or for a host, `guest` whether it's for a host. `pause` is `off`, `when_done` or `on`.
+`rendering` is whether this machine renders, for itself or for a host, `guest` whether it's for a host. `pause` is `off`, `when_done` or `on`, `queue_paused` whether the queue is.
 A daemon whose `beat` is older than 10 s counts as not running, a client whose file is older than 15 s as gone.
 
 ### Requests
@@ -142,6 +146,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `remote`                      | `on`                                                    | Turns remote on or off, see Remote.                                         |
 | `farm`                        | `on`                                                    | Turns the farm on or off, see Farms.                                        |
 | `list`                        |                                                         | `device_list.json` changed, read it. Clients send `devices` instead.        |
+| `options`                     |                                                         | `options.json` changed, read it.                                            |
 | `stay`                        |                                                         | Stop exiting when idle.                                                     |
 | `stop`                        | `pid`                                                   | Stops the daemon with that `pid`, another one ignores it.                   |
 
@@ -227,28 +232,50 @@ Both add the same rule and share the record `firewall` in the state dir: `ufw <p
 
 ## Farms
 
-A host connects to one machine, which has others render. With `tachytome farm on` a device doesn't render its hosts' jobs itself, it puts them into its own queue, where they go to the devices in its list, `local` included, like any job of its own. Off by default, a PC with devices of its own shouldn't pass on what others send it.
+A host connects to one machine, which has others render. With `tachytome farm on` a device puts its hosts' jobs into its own queue, where they go to the devices in its list like any job of its own. Off by default, a PC with devices of its own shouldn't pass on what others send it.
 
+- It renders none of them itself unless `farm-renders` is on, see Options. `local` on or off is about its own renders only.
+- Its own renders go first, those of hosts take what is left. Only a machine that also runs Tachytome has any.
 - To the host it is one device with `slots`: how many of its jobs fit, those it has there included. The host uploads them one after the other and they render at the same time.
-- Its `encoders` and `features` are what its devices that are on can do together. The offer's `needs` say which of them can take a job.
-- Jobs of hosts come after the machine's own ones, `queue_pause` doesn't stop them, and they aren't in `queue.json`. They are `Guests` in `work/`, so a restarted farm renders them again.
+- Jobs of hosts aren't in `queue.json`. They are `Guests` in `work/`, with the device that has each.
 - The input is stored on the farm and sent on, the output comes back the same way. A worker never talks to the host.
-- Paused, only the farm's own machine stops rendering, its job goes to another device. Without any device left the farm is `paused` and gives everything back.
+- Paused, only the farm's own machine stops rendering. A farm that renders nothing itself, or reaches no other machine, takes nothing new then and gives back what waits, like with a paused queue.
 - A job no device in its list can be reached for goes back to the host after `grace`.
-- A job never goes back to the host it came from, when that is a device of the farm too, nor on to a second farm, so none can go in circles. That one counts as neither a slot nor an ability for that host.
 - It reads `device_list.json` when it starts, so it needs no client. `grace` is the default then.
 - Turned off, it finishes what it has by itself, one at a time.
 - Hosts before 0.0.7 don't know `slots`, they send one job at a time.
 
+### Machines
+
+A farm can be a device of another farm, or of a host that is one of its own devices. Its `status` lists the `machines` it can render on, so nobody has to guess what is behind it:
+
+- Each has the `id` of its install, `via`, the ids of the farms on the way there, nearest first, `free`, and what it can do. A farm passes on the machines of another one with that one's id in front of `via`.
+- A machine that can be reached in two ways counts once, with the shorter one. One whose `via` has the reader's own id is ignored, as that way leads back through it.
+- An `offer` has `via` too: the id of the machine it was queued on and of the farms it came through. A farm whose id is in there, or whose way to a machine goes through one of them, doesn't get it. So nothing goes in circles.
+- A host gives a farm a job only when one free machine there meets all of its `needs`.
+- A machine that is a device of the farm it sends to can get its own job back, when no other machine is free. While its own `local` is on it renders before that, so then it only happens while another job is rendering there, and that machine isn't free.
+- `encoders`, `features` and the other fields are still what all of them can do together, for hosts before 0.0.7.
+
 ## Pausing
 
-A paused machine renders nothing, for itself or for a host, until it's resumed. The queue goes on without it, `queue_pause` is the one that stops all of it.
+A paused machine renders nothing, for itself or for a host, until it's resumed. The queue goes on without it, `tachytome pause-queue`, `P` and Tachytome's own pause are what stops all of it.
 - `tachytome pause` stops at once. Its own render is frozen and goes on after `resume`, one of a host goes back to the front of that host's queue, so the next device takes it.
 - `tachytome pause-when-done` takes nothing new and pauses once the render it has is done, one that is still uploading counts.
+- `tachytome pause-queue` hands out nothing new, to no device, `local` included. Running renders finish, so it needs no `when-done`. What hosts sent a farm goes back to them unless it is rendering. It doesn't stop this machine from rendering for its hosts when it's no farm, that is `pause`.
+- `pause-when-done` is for a machine that renders for others with nobody in front of it, `pause` would throw that render away.
 - An output the host hasn't fetched yet stays, paused or not.
 - It's kept over restarts in `daemon/pause.json`. `when_done` is kept as paused, a restart leaves no render to wait for.
 - Resuming one paused render by itself works while the machine is paused.
 - Hosts show the device as `paused`. It counts as in reach, so a job only it can render waits and doesn't fail.
+
+## Options
+
+`daemon/options.json`, for a machine without mpv: `version`, `farm_renders`, `on_restart`. `tachytome set` writes it and sends `options`, the daemon applies it within a moment. Without a file, or with a broken one, the defaults count.
+
+| Option         | Default  | Does                                                                                                           |
+|----------------|----------|----------------------------------------------------------------------------------------------------------------|
+| `farm-renders` | `off`    | A farm renders its hosts' jobs itself too.                                                                     |
+| `on-restart`   | `render` | What a restarted machine does with the jobs of hosts: goes on with them, or with `give-back` returns them all. |
 
 ## Scheduling
 
@@ -258,7 +285,7 @@ A paused machine renders nothing, for itself or for a host, until it's resumed. 
 - A job whose `args` name other files stays on `local`, see Jobs on devices.
 - A device turned off gets no new job, it finishes the one it has.
 - Until a device's capabilities are known, jobs wait for it.
-- `queue_pause` stops handing out jobs, it doesn't touch running ones.
+- `queue_pause` stops handing out jobs, also those of hosts, it doesn't touch running ones.
 - A device that's on but can't be reached is skipped with a warning in its `devices.json` entry when `unreachable` is `next`, and pauses the queue when it's `stop` and a job waits, once each time the device goes away, so resuming goes on with the others.
 
 ### Shared files
@@ -299,6 +326,9 @@ It's made when a device takes the job, so nothing waits for a cut `local` won't 
 - A held job stays held only if its client is still there.
 - A job on a device is asked about when that device reconnects, and goes back to the front if the device lost it or stays away for `grace`.
 - A device goes on with a job whose whole input it has, rendering it from the start. Half an input, or a URL job with headers, is deleted, the host then gives it out again.
+- A farm goes on with a job on the device that had it, and asks for it when that one connects. One that didn't have a device yet waits for one again.
+- With `on-restart give-back` all jobs of hosts that weren't done go back to them instead.
+- Nothing is rendered twice for long: a host that gave a job to another device meanwhile drops the old copy as soon as it connects.
 
 ## Capabilities
 
@@ -333,34 +363,36 @@ Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Chec
 
 ### Messages
 
-| `u8` type | Name     | Body                                                                                                                         |
-|-----------|----------|------------------------------------------------------------------------------------------------------------------------------|
-| `0`       | `ping`   | 8 bytes the other side sends back.                                                                                           |
-| `1`       | `pong`   | The ping's 8 bytes, the host gets `rtt_ms` from it.                                                                          |
-| `2`       | `status` | Device to host, on connect and on change: `{busy, paused, slots, farm, ffmpeg, encoders, features}`, without `slots` it's 1. |
-| `3`       | `unpair` | Forget the key. The receiver deletes it and closes, the sender waits up to 5 s for that.                                     |
+| `u8` type | Name     | Body                                                                                                                    |
+|-----------|----------|-------------------------------------------------------------------------------------------------------------------------|
+| `0`       | `ping`   | 8 bytes the other side sends back.                                                                                      |
+| `1`       | `pong`   | The ping's 8 bytes, the host gets `rtt_ms` from it.                                                                     |
+| `2`       | `status` | Device to host, on connect and on change: `{busy, paused, slots, ffmpeg, encoders, features, id, machines}`, see below. |
+| `3`       | `unpair` | Forget the key. The receiver deletes it and closes, the sender waits up to 5 s for that.                                |
 
 These move jobs, `H` is the host and `D` the device:
 
-| `u8` type | Name       | Way    | Body                                                                                                       |
-|-----------|------------|--------|------------------------------------------------------------------------------------------------------------|
-| `4`       | `offer`    | H -> D | `{id, args, size, input_ext, output_ext, grace_s, needs}`, for a URL input `url` and `headers`, no `size`. |
-| `5`       | `drop`     | H -> D | `{id}`: stop it and delete its files.                                                                      |
-| `6`       | `pause`    | H -> D | `{id, paused}`                                                                                             |
-| `7`       | `fetch`    | H -> D | `{id, bytes}`: send the output from byte `bytes` on.                                                       |
-| `8`       | `received` | both   | `{id, bytes}`: how much of the file is written, after every chunk.                                         |
-| `9`       | `end`      | both   | `{id, hash}`: that was the last chunk, `hash` is the BLAKE3 of the whole file in hex.                      |
-| `10`      | `report`   | D -> H | `{id, state, bytes, progress, error, log}`, on connect for every job of this host and on change.           |
-| `11`      | `listed`   | D -> H | Every job was reported, sent once per connection.                                                          |
-| `12`      | `dropped`  | D -> H | `{id}`: it's gone, also when there was none.                                                               |
-| `13`      | `chunk`    | both   | `u8` length + job id, `u64` LE offset, up to 1 MiB of the file.                                            |
+| `u8` type | Name       | Way    | Body                                                                                                      |
+|-----------|------------|--------|-----------------------------------------------------------------------------------------------------------|
+| `4`       | `offer`    | H -> D | `{id, args, size, input_ext, output_ext, grace_s, needs, via}`, for a URL `url` and `headers`, no `size`. |
+| `5`       | `drop`     | H -> D | `{id}`: stop it and delete its files.                                                                     |
+| `6`       | `pause`    | H -> D | `{id, paused}`                                                                                            |
+| `7`       | `fetch`    | H -> D | `{id, bytes}`: send the output from byte `bytes` on.                                                      |
+| `8`       | `received` | both   | `{id, bytes}`: how much of the file is written, after every chunk.                                        |
+| `9`       | `end`      | both   | `{id, hash}`: that was the last chunk, `hash` is the BLAKE3 of the whole file in hex.                     |
+| `10`      | `report`   | D -> H | `{id, state, bytes, progress, error, log}`, on connect for every job of this host and on change.          |
+| `11`      | `listed`   | D -> H | Every job was reported, sent once per connection.                                                         |
+| `12`      | `dropped`  | D -> H | `{id}`: it's gone, also when there was none.                                                              |
+| `13`      | `chunk`    | both   | `u8` length + job id, `u64` LE offset, up to 1 MiB of the file.                                           |
 
 - A `report`'s `state` is `uploading` (`bytes` is how much of the input is there), `rendering`, `paused`, `done` (`bytes` is the output's size), `failed`, or `refused` for an offer the device didn't take. `error: "busy"` puts it back in line, any other fails it.
 - Several jobs can be on one connection, their files go one after the other.
 - A sender has at most 4 MiB on its way that aren't `received` yet.
 - After a `drop` the host ignores reports about that job and offers the device nothing until `dropped`, so an edited job is never mixed up with its old copy.
 
-Unknown types are ignored.
+Unknown types and fields are ignored.
+A `status` without `slots` has 1. `id` is the install id, `machines` is only there on a farm, see Machines.
+An `offer` without `via` comes from a host before 0.0.7, the id its key was paired with takes its place.
 A paused device is also `busy`, for hosts before 0.0.7. One that gives a render back reports it as `refused` with `busy`.
 
 ### Pairing

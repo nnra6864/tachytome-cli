@@ -170,6 +170,16 @@ test "a held job starts once the client that held it is gone, also over a restar
     try std.testing.expectEqual(frames, try h.countFrames(temp));
 }
 
+test "pause-queue without a daemon is done by the next one" {
+    var h = try Harness.start();
+    defer h.deinit();
+    errdefer h.dumpLog();
+    try h.stop();
+    try h.command(&.{"pause-queue"}, 0, "Queue paused");
+    try h.restart();
+    try h.waitLogged("queue paused");
+}
+
 test "queue_pause keeps a submitted job waiting until queue_resume" {
     var h = try Harness.start();
     defer h.deinit();
@@ -270,6 +280,7 @@ test "a daemon killed mid render comes back, kills the old ffmpeg and finishes t
     try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
 }
 
+const second_farm_port: u16 = 23996;
 const device_port: u16 = 23997;
 const host_port: u16 = 23998;
 const pair_command_port: u16 = 23999;
@@ -708,7 +719,14 @@ test "p in a terminal asks about the render of another machine, waiting pauses o
     try d.stop();
     d.kind = .terminal;
     try d.restart();
-    try d.waitOutput("p pause, d detach");
+    try d.waitOutput("p pause, P pause queue, d detach");
+    try d.press("P");
+    try d.waitOutput("Queue paused, p pause, P resume queue");
+    try std.testing.expectEqual(1, try d.countInLog("queue paused"));
+    try d.press("P");
+    try d.waitLogged("queue resumed");
+    // The status follows a moment later.
+    try h.sleep(1000);
     try h.waitDevice("idle", true);
     const input = try slowInput(h);
     defer h.gpa.free(input);
@@ -1026,6 +1044,7 @@ const FarmLab = struct {
         try pair.device.pairWith(worker_port, &code);
         try worker.waitPairing(.paired);
         try pair.device.waitPairing(.paired);
+        try pair.device.command(&.{ "set", "farm-renders", "on" }, 0, "farm-renders is on");
         try pair.device.makeFarm(name, worker_port);
         try pair.device.waitDevice("idle", true);
         try pair.host.waitDevice("idle", true);
@@ -1119,7 +1138,7 @@ test "pause, resume and cancel reach a job through a farm, a paused worker hands
     try h.waitDevice("idle", true);
 }
 
-test "a job goes on after its farm restarts, and one that is no farm any more renders it itself" {
+test "a render goes on while its farm restarts, and one that is no farm any more renders it itself" {
     var lab = try FarmLab.init();
     defer lab.deinit();
     errdefer lab.dump();
@@ -1130,7 +1149,10 @@ test "a job goes on after its farm restarts, and one that is no farm any more re
     defer h.gpa.free(temp);
     try h.submit("f1", &slow, input, temp, null);
     try h.waitProgress("f1");
+    const ffmpeg = try lab.worker.guestPid("f1");
     try lab.farm.restart();
+    try lab.farm.waitLogged("job f1: rendering on");
+    try std.testing.expectEqual(ffmpeg, try lab.worker.guestPid("f1"));
     try h.waitFor("f1", .{ .state = "done" });
     try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
     try std.testing.expectEqual(1, try h.countJobs("f1"));
@@ -1146,6 +1168,136 @@ test "a job goes on after its farm restarts, and one that is no farm any more re
     try std.testing.expectEqual(1, try lab.farm.countInLog("job f2 of host: rendering, ffmpeg"));
 }
 
+test "with on-restart give-back a restarted farm hands its jobs back, they start over" {
+    var lab = try FarmLab.init();
+    defer lab.deinit();
+    errdefer lab.dump();
+    const h = &lab.host;
+    const input = try slowInput(h);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try lab.farm.command(&.{ "set", "on-restart", "later" }, 1, "tachytome set on-restart render|give-back");
+    try lab.farm.command(&.{ "set", "on-restart", "give-back" }, 0, "on-restart is give-back");
+    try lab.farm.command(&.{"set"}, 0, "farm-renders on  (on|off)");
+    try h.submit("f1", &slow, input, temp, null);
+    try h.waitProgress("f1");
+    const ffmpeg = try lab.worker.guestPid("f1");
+    try lab.farm.restart();
+    try lab.farm.waitLogged("job f1: given back to host");
+    try lab.worker.waitDead(ffmpeg);
+    try h.waitFor("f1", .{ .state = "done" });
+    try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
+    try std.testing.expectEqual(2, try h.countInLog("job f1: given to"));
+}
+
+test "a job goes through two farms that know each other, never in a circle, and they count the worker once" {
+    var host = try Harness.startOnPort(host_port);
+    defer host.deinit();
+    var first = try Harness.startOnPort(device_port);
+    defer first.deinit();
+    var second = try Harness.startOnPort(second_farm_port);
+    defer second.deinit();
+    var worker = try Harness.startOnPort(FarmLab.worker_port);
+    defer worker.deinit();
+    errdefer for ([_]*Harness{ &host, &first, &second, &worker }) |h| h.dumpLog();
+    try second.introduce(&worker, FarmLab.worker_port, "worker", "second");
+    try first.introduce(&second, second_farm_port, "second", "first");
+    try second.introduce(&first, device_port, "first", "second");
+    try host.introduce(&first, device_port, "first", "host");
+    for ([_]*Harness{ &first, &second }) |farm| try farm.command(&.{ "farm", "on" }, 0, "This machine is a farm");
+    try second.writeList(&.{ .{ .name = "first", .port = device_port }, .{ .name = "worker", .port = FarmLab.worker_port } }, true);
+    try first.writeList(&.{.{ .name = "second", .port = second_farm_port }}, true);
+    try host.writeList(&.{.{ .name = "first", .port = device_port }}, false);
+    try host.waitDevice("idle", true);
+
+    const input = try slowInput(&host);
+    defer host.gpa.free(input);
+    const temps = [_][]u8{ try host.path("1.mkv"), try host.path("2.mkv") };
+    defer for (temps) |temp| host.gpa.free(temp);
+    for ([_][]const u8{ "f1", "f2" }, temps) |id, temp| try host.submit(id, &slow, input, temp, "libx264");
+    try host.waitProgress("f1");
+    _ = try worker.guestPid("f1");
+    // There is one machine, and neither farm renders itself unless told to.
+    try host.sleep(1500);
+    try host.waitFor("f2", .{ .state = "waiting" });
+    for ([_][]const u8{ "f1", "f2" }, temps) |id, temp| {
+        try host.waitFor(id, .{ .state = "done" });
+        try std.testing.expectEqual(slow_frames, try host.countFrames(temp));
+    }
+    try std.testing.expectEqual(0, try first.countInLog("rendering, ffmpeg"));
+    try std.testing.expectEqual(0, try second.countInLog("rendering, ffmpeg"));
+    try std.testing.expectEqual(2, try worker.countInLog("rendering, ffmpeg"));
+}
+
+test "a host that is in its own farm gets a render back only when the others are busy" {
+    var host = try Harness.startOnPort(host_port);
+    defer host.deinit();
+    var farm = try Harness.startOnPort(device_port);
+    defer farm.deinit();
+    var worker = try Harness.startOnPort(FarmLab.worker_port);
+    defer worker.deinit();
+    errdefer for ([_]*Harness{ &host, &farm, &worker }) |h| h.dumpLog();
+    try host.introduce(&farm, device_port, "farm", "host");
+    try farm.introduce(&host, host_port, "host", "farm");
+    try farm.introduce(&worker, FarmLab.worker_port, "worker", "farm");
+    try farm.writeList(&.{ .{ .name = "host", .port = host_port }, .{ .name = "worker", .port = FarmLab.worker_port } }, true);
+    try farm.command(&.{ "farm", "on" }, 0, "This machine is a farm");
+    try host.writeList(&.{.{ .name = "farm", .port = device_port }}, false);
+    try farm.waitDeviceNamed(0, "host", "idle");
+    try farm.waitDeviceNamed(1, "worker", "idle");
+    try host.waitDevice("idle", true);
+    try host.sleep(1000);
+
+    const input = try slowInput(&host);
+    defer host.gpa.free(input);
+    const temps = [_][]u8{ try host.path("1.mkv"), try host.path("2.mkv") };
+    defer for (temps) |temp| host.gpa.free(temp);
+    try host.submit("b1", &slow, input, temps[0], "libx264");
+    try host.waitProgress("b1");
+    _ = try worker.guestPid("b1");
+    try host.submit("b2", &slow, input, temps[1], "libx264");
+    try host.waitProgress("b2");
+    _ = try host.guestPid("b2");
+    for ([_][]const u8{ "b1", "b2" }, temps) |id, temp| {
+        try host.waitFor(id, .{ .state = "done" });
+        try std.testing.expectEqual(slow_frames, try host.countFrames(temp));
+    }
+    // With `local` on it takes its own jobs right away, nothing goes there and back.
+    try host.writeList(&.{.{ .name = "farm", .port = device_port }}, true);
+    try host.sleep(1000);
+    const more = [_][]u8{ try host.path("3.mkv"), try host.path("4.mkv") };
+    defer for (more) |temp| host.gpa.free(temp);
+    for ([_][]const u8{ "b3", "b4" }, more) |id, temp| try host.submit(id, &slow, input, temp, "libx264");
+    try host.waitProgress("b3");
+    try host.waitProgress("b4");
+    try std.testing.expectEqual(0, try host.countInLog("job b4: taken from"));
+    try std.testing.expectEqual(0, try host.countInLog("job b3: taken from"));
+}
+
+test "a paused queue of a farm lets what renders finish and gives the rest back" {
+    var lab = try FarmLab.init();
+    defer lab.deinit();
+    errdefer lab.dump();
+    const h = &lab.host;
+    const input = try slowInput(h);
+    defer h.gpa.free(input);
+    const temps = [_][]u8{ try h.path("1.mkv"), try h.path("2.mkv") };
+    defer for (temps) |temp| h.gpa.free(temp);
+    try h.submit("f1", &slow, input, temps[0], null);
+    try h.waitProgress("f1");
+    try lab.farm.command(&.{"pause-queue"}, 0, "Queue paused");
+    try h.waitDevice("busy", true);
+    try h.sleep(1000);
+    try h.submit("f2", &slow, input, temps[1], null);
+    try h.waitFor("f1", .{ .state = "done" });
+    try h.waitDevice("paused", true);
+    try h.waitFor("f2", .{ .state = "waiting" });
+    try lab.farm.command(&.{"resume-queue"}, 0, "Queue resumed");
+    try h.waitProgress("f2");
+    try std.testing.expectEqual(slow_frames, try h.countFrames(temps[0]));
+}
+
 test "add, devices and remove keep a farm's list from the terminal" {
     var pair = .{ .farm = try Harness.startOnPort(host_port), .worker = try Harness.startOnPort(device_port) };
     defer pair.farm.deinit();
@@ -1153,7 +1305,7 @@ test "add, devices and remove keep a farm's list from the terminal" {
     errdefer pair.farm.dumpLog();
     var address_buf: [32]u8 = undefined;
     const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{device_port});
-    try pair.farm.command(&.{ "farm", "on" }, 0, "This machine is a farm");
+    try pair.farm.command(&.{ "farm", "on" }, 0, "It has no devices yet");
     try pair.farm.command(&.{ "add", address, "000000" }, 1, "Not added: not_open");
     try pair.worker.send("pair_code", "");
     const code = try pair.worker.pairingCode();

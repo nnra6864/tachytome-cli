@@ -6,11 +6,12 @@ const std = @import("std");
 const constants = @import("constants.zig");
 const Guest = @import("Guest.zig");
 const Guests = @import("Guests.zig");
-const Hosts = @import("Hosts.zig");
 const Hub = @import("Hub.zig");
 const Job = @import("Job.zig");
 const Links = @import("Links.zig");
+const Machine = @import("Machine.zig");
 const Local = @import("Local.zig");
+const Queue = @import("Queue.zig");
 const log = @import("log.zig");
 const recovery = @import("recovery.zig");
 const wire = @import("wire.zig");
@@ -19,67 +20,117 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 /// Call every tick, after the renders were followed and before jobs are handed out. Also when this is no farm,
-/// one that was turned off has jobs to take back.
-pub fn poll(io: Io, hub: *Hub, local: *const Local, links: ?*Links) void {
+/// one that was turned off has jobs to take back. `own_id` is this install's, in hex.
+pub fn poll(io: Io, hub: *Hub, local: *const Local, links: ?*Links, own_id: []const u8) void {
     const guests = hub.guests orelse return;
     var arena: std.heap.ArenaAllocator = .init(hub.gpa);
     defer arena.deinit();
-    measure(arena.allocator(), hub, guests) catch |e| return log.err("cannot run the farm: {t}", .{e});
+    measure(arena.allocator(), hub, guests, own_id) catch |e| return log.err("cannot run the farm: {t}", .{e});
     guests.lock();
     defer guests.unlock();
     for (guests.list.items) |guest| {
         if (guest.farmed) {
             follow(io, hub, guests, guest, local, links);
         } else if (hub.farm and guest.state == .ready and guest.render == null and !guest.dropping and !guest.returning) {
-            enqueue(arena.allocator(), io, hub, guest) catch |e| {
-                log.warn("job {s}: cannot queue it: {t}", .{ guest.offer.id, e });
-                guests.failed(guest, constants.transfer_error, "the farm cannot queue it");
+            enqueue(arena.allocator(), io, hub, guest) catch |e| switch (e) {
+                // This machine has it in its own queue, it became a farm meanwhile. Or only the host still knows its headers.
+                error.AlreadyQueued, error.HeadersLost => guests.giveBack(guest),
+                else => {
+                    log.warn("job {s}: cannot queue it: {t}", .{ guest.offer.id, e });
+                    guests.failed(guest, constants.transfer_error, "the farm cannot queue it");
+                },
             };
         }
     }
 }
 
-/// The machines whose abilities hosts hear about, this one alone when it is no farm.
-pub fn workers(arena: Allocator, hub: *const Hub) Allocator.Error![]const Hosts.Worker {
-    const here: Hosts.Worker = .{ .name = constants.local_device_name, .caps = hub.devices.offered() };
-    const list = hub.devices.config.list;
-    if (!hub.farm or list.len == 0) return arena.dupe(Hosts.Worker, &.{here});
-    var found: std.ArrayList(Hosts.Worker) = .empty;
-    for (list, hub.devices.remotes) |entry, remote| {
-        if (!entry.on) continue;
-        if (isLocal(entry.name)) {
-            try found.append(arena, here);
-        } else if (remote.paired and !remote.is_farm) {
-            try found.append(arena, .{ .name = entry.name, .caps = remote.caps });
+/// A machine of the farm, and whether it could take a host's job now or has one.
+const Spot = struct {
+    machine: Machine,
+    is_open: bool,
+    /// Another one that is connected and not paused.
+    is_reachable: bool = false,
+};
+
+/// Every machine that renders for hosts: this one if it should, and the ones that are on, with those behind
+/// another farm. Lives in `arena` and `hub`.
+fn survey(arena: Allocator, hub: *const Hub, own_id: []const u8) Allocator.Error![]const Spot {
+    const q = &hub.queue;
+    var spots: std.ArrayList(Spot) = .empty;
+    if (hub.options.farm_renders) {
+        const can_render = hub.pause == .off and !(if (hub.guests) |guests| guests.isBusy() else false);
+        try add(arena, &spots, .{
+            .machine = .{ .id = own_id, .free = can_render and q.runningOn(constants.local_device_name) == null, .caps = hub.devices.offered() },
+            .is_open = can_render and q.ownOn(constants.local_device_name) == null,
+        });
+    }
+    for (hub.devices.config.list, hub.devices.remotes) |entry, *remote| {
+        if (!entry.on or isLocal(entry.name) or !remote.paired or remote.state == .unpaired) continue;
+        const is_here = remote.state == .idle or remote.state == .busy;
+        const machines = remote.profile.machines orelse {
+            const is_free = remote.state == .idle and q.runningOn(entry.name) == null;
+            try add(arena, &spots, .{
+                .machine = .{ .id = remote.profile.id, .free = is_free, .caps = remote.caps },
+                .is_open = is_free or (is_here and q.guestsOn(entry.name) > 0),
+                .is_reachable = is_here,
+            });
+            continue;
+        };
+        var room = if (is_here) remote.slots -| q.countOn(entry.name) else 0;
+        var ours = if (is_here) q.guestsOn(entry.name) else 0;
+        for (machines) |machine| {
+            // What it gets to through this farm is counted here.
+            if (machine.goesThrough(own_id) or machine.is(own_id)) continue;
+            var next = machine;
+            next.via = try std.mem.concat(arena, []const u8, &.{ &.{remote.profile.id}, machine.via });
+            next.free = machine.free and room > 0;
+            room -|= @intFromBool(next.free);
+            // Which of them has our jobs it doesn't say, how many is enough.
+            const is_ours = !next.free and ours > 0;
+            ours -|= @intFromBool(is_ours);
+            try add(arena, &spots, .{ .machine = next, .is_open = next.free or is_ours, .is_reachable = is_here });
         }
     }
-    return found.items;
+    return spots.items;
+}
+
+/// Adds `spot`, one that is there already counts only once, with the shorter way.
+fn add(arena: Allocator, spots: *std.ArrayList(Spot), spot: Spot) Allocator.Error!void {
+    for (spots.items) |*known| {
+        if (!known.machine.is(spot.machine.id)) continue;
+        if (spot.machine.via.len < known.machine.via.len) known.* = spot;
+        return;
+    }
+    try spots.append(arena, spot);
+}
+
+/// The machines hosts hear about, null when this is no farm. Lives in `arena` and `hub`.
+pub fn machinesOf(arena: Allocator, hub: *const Hub, own_id: []const u8) Allocator.Error!?[]const Machine {
+    if (!hub.farm) return null;
+    const spots = try survey(arena, hub, own_id);
+    const machines = try arena.alloc(Machine, spots.len);
+    for (spots, machines) |spot, *machine| machine.* = spot.machine;
+    return machines;
 }
 
 /// Tells `guests` how much room there is.
-fn measure(arena: Allocator, hub: *Hub, guests: *Guests) Allocator.Error!void {
+fn measure(arena: Allocator, hub: *Hub, guests: *Guests, own_id: []const u8) Allocator.Error!void {
     if (!hub.farm) return guests.setFarm(null);
-    var names: std.ArrayList([]const u8) = .empty;
-    var has_local = hub.devices.config.list.len == 0;
-    for (hub.devices.config.list, hub.devices.remotes) |entry, remote| {
-        if (!entry.on) continue;
-        if (isLocal(entry.name)) {
-            has_local = true;
-            continue;
-        }
-        if (!remote.paired or remote.is_farm) continue;
-        // One that is busy with something else may be for a while.
-        const is_ours = remote.state == .busy and hub.queue.runningOn(entry.name) != null;
-        if (remote.state == .idle or is_ours) try names.append(arena, entry.name);
+    var open: std.ArrayList(Guests.Farm.Spot) = .empty;
+    var has_others = false;
+    for (try survey(arena, hub, own_id)) |spot| {
+        has_others = has_others or spot.is_reachable;
+        if (spot.is_open) try open.append(arena, .{ .via = spot.machine.via });
     }
-    if (has_local and hub.pause == .off and !guests.isBusy()) try names.append(arena, constants.local_device_name);
-    var own_jobs: usize = 0;
-    for (names.items) |name| own_jobs += @intFromBool(hub.queue.ownOn(name) != null);
-    try guests.setFarm(.{ .workers = names.items, .own_jobs = own_jobs, .is_paused = names.items.len == 0 and has_local and hub.pause != .off });
+    // Pausing a farm that doesn't render, or reaches nobody else, stops all it could do for its hosts.
+    const is_paused = hub.queue.paused or (hub.pause != .off and !(hub.options.farm_renders and has_others));
+    try guests.setFarm(.{ .machines = open.items, .is_paused = is_paused });
 }
 
 fn enqueue(arena: Allocator, io: Io, hub: *Hub, guest: *Guest) !void {
     const offer = &guest.offer;
+    const lost_headers = guest.had_headers and offer.headers.len == 0;
+    if (lost_headers and guest.on == null) return error.HeadersLost;
     // Left by a render that a restart interrupted, ffmpeg would ask before writing over it.
     recovery.deleteFile(io, guest.output);
     const job: Job = .{
@@ -92,9 +143,15 @@ fn enqueue(arena: Allocator, io: Io, hub: *Hub, guest: *Guest) !void {
         .device = null,
         .settings = null,
         .guest_of = guest.host,
+        .via = offer.via,
     };
     if (!try hub.queue.submit(hub.gpa, &job, null)) return error.AlreadyQueued;
     guest.farmed = true;
+    const device = guest.on orelse return;
+    // It got it before this farm restarted, `errands` asks whether it still has it.
+    const queued = &hub.queue.jobs.items[hub.queue.find(offer.id).?];
+    try queued.setRunningOn(hub.gpa, device);
+    queued.state = .rendering;
 }
 
 /// Tells the guest what became of its job, and the job what the host wants.
@@ -110,10 +167,13 @@ fn follow(io: Io, hub: *Hub, guests: *Guests, guest: *Guest, local: *const Local
     }
     if (isInUse(id, local, links)) return;
     guest.farmed = false;
+    _ = guest.setOn(hub.gpa, null) catch unreachable; // only a name needs memory
     if (guest.isActive() and guest.state == .rendering) guest.state = .ready;
 }
 
 fn followJob(io: Io, hub: *Hub, guests: *Guests, guest: *Guest, job: *Job) void {
+    const device = if (job.isUnderway() and !job.isOn(constants.local_device_name)) job.running_on else null;
+    if (guest.setOn(hub.gpa, device) catch false) guests.save(guest);
     switch (job.state) {
         .waiting, .cutting, .uploading => {
             if (guest.state == .rendering) enter(guests, guest, .ready, null);
@@ -138,8 +198,9 @@ fn followJob(io: Io, hub: *Hub, guests: *Guests, guest: *Guest, job: *Job) void 
         },
         .failed => {
             const reason = job.error_text orelse constants.ffmpeg_error;
-            // The host may know a machine that can be reached.
-            if (std.mem.eql(u8, reason, constants.unreachable_error)) return guests.giveBack(guest);
+            // The host may know a machine that can be reached, and still has the headers a restart lost.
+            if (std.mem.eql(u8, reason, constants.unreachable_error) or std.mem.eql(u8, reason, Queue.headers_error)) return guests.giveBack(guest);
+            if (guests.farm.?.machines.len == 0) return guests.giveBack(guest);
             guests.failed(guest, reason, "no machine of the farm can render it");
         },
     }
@@ -180,6 +241,7 @@ const TestFarm = struct {
         f.local = Local.init(gpa);
         f.hub.guests = &f.guests;
         f.hub.setFarm(true);
+        f.hub.options.farm_renders = true;
         _ = try f.hub.devices.set(gpa, .{ .list = &.{
             .{ .name = "phone", .addresses = &.{"p"}, .on = true },
             .{ .name = constants.local_device_name, .addresses = &.{}, .on = true },
@@ -197,12 +259,12 @@ const TestFarm = struct {
     }
 
     fn tick(f: *TestFarm) void {
-        poll(std.testing.io, &f.hub, &f.local, null);
+        poll(std.testing.io, &f.hub, &f.local, null, "me");
         _ = f.guests.poll(0, 0);
     }
 
     fn offer(f: *TestFarm, id: []const u8) !void {
-        const refusal = f.guests.offer("desk", .{ .id = id, .args = &.{ "ffmpeg", "{input}", "{output}" }, .url = "https://x/v", .output_ext = ".mkv", .needs = .{ .encoder = "libx264" } });
+        const refusal = f.guests.offer("desk", "d", .{ .id = id, .args = &.{ "ffmpeg", "{input}", "{output}" }, .url = "https://x/v", .output_ext = ".mkv", .needs = .{ .encoder = "libx264" } });
         try std.testing.expectEqual(null, refusal);
     }
 
@@ -274,18 +336,75 @@ test "a farm that can't reach anyone or has only itself and is paused gives the 
     f.tick();
     try f.expectReport(&seen, "\"state\":\"refused\"");
     try std.testing.expect(f.hub.queue.isEmpty());
-    try std.testing.expect(f.guests.room("desk").paused);
+    try std.testing.expect(f.guests.room("desk", "d").paused);
 }
 
-test "hosts hear of every machine that is on, never of another farm" {
+test "a paused queue takes nothing, gives back what waits and lets the rest finish" {
+    var f: TestFarm = undefined;
+    try f.init();
+    defer f.deinit();
+    var seen: u64 = 0;
+    f.tick();
+    try f.offer("a");
+    try f.offer("b");
+    f.tick();
+    f.job().state = .rendering;
+    try f.job().setRunningOn(std.testing.allocator, "phone");
+    _ = f.hub.queue.setPaused(true);
+    f.tick();
+    try f.expectReport(&seen, "\"id\":\"a\",\"state\":\"rendering\"");
+    try f.expectReport(&seen, "\"id\":\"b\",\"state\":\"refused\"");
+    try std.testing.expectEqual(1, f.hub.queue.jobs.items.len);
+    try std.testing.expect(f.guests.room("desk", "d").busy and !f.guests.room("desk", "d").paused);
+}
+
+test "after a restart the device that had the job is asked for it" {
+    var f: TestFarm = undefined;
+    try f.init();
+    defer f.deinit();
+    f.tick();
+    try f.offer("a");
+    f.tick();
+    f.job().state = .rendering;
+    try f.job().setRunningOn(std.testing.allocator, "phone");
+    f.tick();
+    f.guests.stop();
+    f.guests.deinit();
+    try std.testing.expect(f.hub.queue.cancel(std.testing.allocator, "a"));
+    f.guests = try .init(std.testing.allocator, std.testing.io, f.tmp.dir);
+    f.tick();
+    try std.testing.expect(f.job().state == .rendering and f.job().isOn("phone"));
+    // It lost it, so it's like any other.
+    _ = f.hub.queue.requeueFront(0);
+    f.tick();
+    try std.testing.expectEqual(null, f.guests.list.items[0].on);
+}
+
+test "hosts hear of every machine once, with the farms on the way, and of none that leads back here" {
     var f: TestFarm = undefined;
     try f.init();
     defer f.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqual(2, (try workers(arena.allocator(), &f.hub)).len);
-    f.hub.devices.remotes[0].is_farm = true;
-    const rest = try workers(arena.allocator(), &f.hub);
-    try std.testing.expectEqual(1, rest.len);
-    try std.testing.expectEqualStrings(constants.local_device_name, rest[0].name);
+    const a = arena.allocator();
+    try std.testing.expectEqual(2, (try machinesOf(a, &f.hub, "me")).?.len);
+    const behind = [_]Machine{
+        .{ .id = "x", .free = true },
+        .{ .id = "y", .via = &.{"other"}, .free = true },
+        .{ .id = "z", .via = &.{ "other", "me" }, .free = true },
+        .{ .id = "me", .free = true },
+    };
+    f.hub.devices.remotes[0].profile = .{ .id = "phone", .machines = &behind };
+    f.hub.devices.remotes[0].slots = 1;
+    const all = (try machinesOf(a, &f.hub, "me")).?;
+    try std.testing.expectEqual(3, all.len);
+    try std.testing.expect(all[0].is("me") and all[0].via.len == 0);
+    try std.testing.expect(all[1].is("x") and all[1].goesThrough("phone") and all[1].free);
+    // It has room for one only.
+    try std.testing.expect(all[2].is("y") and all[2].goesThrough("other") and !all[2].free);
+    f.hub.options.farm_renders = false;
+    try std.testing.expectEqual(2, (try machinesOf(a, &f.hub, "me")).?.len);
+    f.hub.farm = false;
+    try std.testing.expectEqual(null, try machinesOf(a, &f.hub, "me"));
+    f.hub.devices.remotes[0].profile = .{};
 }

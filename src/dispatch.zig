@@ -32,6 +32,7 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
         .name = constants.local_device_name,
         .caps = hub.devices.local,
         .guest_caps = hub.devices.offered(),
+        .takes_guests = hub.options.farm_renders,
         .room = @intFromBool(hub.pause == .off and local.isFree() and !hub.hasGuest()),
     };
     targets[0] = null;
@@ -51,7 +52,8 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
             .on = entry.on and remote.paired and remote.state != .unpaired,
             .room = if (remote.state == .idle and targets[i] != null and targets[i].?.isFree()) remote.slots -| hub.queue.countOn(entry.name) else 0,
             .is_unreachable = remote.is_unreachable,
-            .is_farm = remote.is_farm,
+            .id = remote.profile.id,
+            .machines = remote.profile.machines,
         };
         if (config.on_unreachable == .stop and hub.queue.hasWaiting() and slots[i].on and remote.is_unreachable and !remote.paused_queue and !hub.queue.paused) {
             // Once per outage, so resuming the queue goes on with the others.
@@ -60,7 +62,12 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
             hub.queue_dirty = hub.queue.setPaused(true) or hub.queue_dirty;
         }
     }
-    const plan = try schedule.plan(arena, hub.gpa, &hub.queue, slots, list_known, config.grace_s, now_ms);
+    const plan = try schedule.plan(arena, hub.gpa, &hub.queue, slots, .{
+        .list_known = list_known,
+        .own_id = if (links) |l| l.shared.own_id else "",
+        .grace_s = config.grace_s,
+        .now_ms = now_ms,
+    });
     if (plan.failed) hub.queue_dirty = true;
     for (plan.starts) |start| {
         if (targets[start.slot]) |link| {

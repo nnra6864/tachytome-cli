@@ -18,7 +18,7 @@ const Io = std.Io;
 
 const status_max_bytes = 4096;
 /// What to do about something the user did.
-const Action = union(enum) { none, detach, leave, stop, pause: pausing.Mode };
+const Action = union(enum) { none, detach, leave, stop, pause: pausing.Mode, pause_queue: bool };
 
 /// Remembers what the keys pressed so far were for.
 const Presses = struct {
@@ -34,6 +34,7 @@ const Presses = struct {
             .detach => return .detach,
             .closed => return .leave,
             .pause, .cancel, .wait, .escape => return presses.nextPause(event, doing),
+            .pause_queue => return if (presses.stopping_ms == null and !presses.is_choosing) .{ .pause_queue = !doing.is_queue_paused } else .none,
             .interrupt => {},
         }
         presses.is_choosing = false;
@@ -68,15 +69,21 @@ const Presses = struct {
     }
 
     /// What the bottom line says.
-    fn text(presses: *const Presses, now_ms: i64, pause: pausing.Mode) []const u8 {
+    fn text(presses: *const Presses, now_ms: i64, doing: status.Doing) []const u8 {
         if (presses.stopping_ms != null) return "Stopping";
         if (presses.isAsking(now_ms)) return "Rendering, Ctrl+C again to stop it";
         if (presses.is_choosing) return "Rendering for another machine, c cancel it, w wait for it, Esc back";
-        return switch (pause) {
-            .off => "p pause, d detach, Ctrl+C stop",
-            .when_done => "Pausing when done, p resume, d detach, Ctrl+C stop",
-            .on => "Paused, p resume, d detach, Ctrl+C stop",
+        return switch (doing.is_queue_paused) {
+            inline else => |is_queue_paused| switch (doing.pause) {
+                .off => (if (is_queue_paused) "Queue paused, p pause" else "p pause") ++ comptime rest(is_queue_paused),
+                .when_done => (if (is_queue_paused) "Pausing when done, queue paused, p resume" else "Pausing when done, p resume") ++ comptime rest(is_queue_paused),
+                .on => (if (is_queue_paused) "Paused, queue too, p resume" else "Paused, p resume") ++ comptime rest(is_queue_paused),
+            },
         };
+    }
+
+    fn rest(comptime is_queue_paused: bool) []const u8 {
+        return (if (is_queue_paused) ", P resume queue" else ", P pause queue") ++ ", d detach, Ctrl+C stop";
     }
 
     /// Whether it was asked to stop so long ago that it won't.
@@ -158,7 +165,7 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
     while (true) {
         lines.clearRetainingCapacity();
         try tail.poll(io, dir, &lines.writer);
-        try screen.show(lines.written(), presses.text(awakeMs(io), daemon.doing.pause));
+        try screen.show(lines.written(), presses.text(awakeMs(io), daemon.doing));
         const event = try terminal.read(constants.tick_ms);
         if (event == .@"resume") try screen.redraw();
         const now_ms = awakeMs(io);
@@ -199,6 +206,7 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
             },
             .stop => try inbox.writeStop(io, in_dir, unixMs(io), pair_command.ownPid(), daemon.pid),
             .pause => |mode| try inbox.writePause(io, in_dir, unixMs(io), pair_command.ownPid(), mode),
+            .pause_queue => |paused| try inbox.write(io, gpa, in_dir, unixMs(io), pair_command.ownPid(), .{ .type = if (paused) "queue_pause" else "queue_resume" }),
         }
     }
 }
@@ -241,11 +249,11 @@ test "Ctrl+C while rendering asks first, again if the last one was long ago" {
     const later = constants.attach_again_ms + 1;
     var presses: Presses = .{};
     try std.testing.expectEqual(.none, presses.next(.interrupt, 0, .{ .is_rendering = true }));
-    try std.testing.expectEqualStrings("Rendering, Ctrl+C again to stop it", presses.text(1, .off));
-    try std.testing.expectEqualStrings("p pause, d detach, Ctrl+C stop", presses.text(later, .off));
+    try std.testing.expectEqualStrings("Rendering, Ctrl+C again to stop it", presses.text(1, .{}));
+    try std.testing.expectEqualStrings("p pause, P pause queue, d detach, Ctrl+C stop", presses.text(later, .{}));
     try std.testing.expectEqual(.none, presses.next(.interrupt, later, .{ .is_rendering = true }));
     try std.testing.expectEqual(.stop, presses.next(.interrupt, later + 1, .{ .is_rendering = true }));
-    try std.testing.expectEqualStrings("Stopping", presses.text(later + 1, .off));
+    try std.testing.expectEqualStrings("Stopping", presses.text(later + 1, .{}));
 }
 
 test "a daemon that doesn't stop is given up on, one that nobody stopped never is" {
@@ -272,10 +280,20 @@ test "p pauses and resumes, a render for another machine asks first" {
 
     for ([_]Terminal.Event{ .cancel, .wait, .escape }, [_]Action{ .{ .pause = .on }, .{ .pause = .when_done }, .none }) |key, action| {
         try std.testing.expectEqual(.none, presses.next(.pause, 0, guest));
-        try std.testing.expect(std.mem.startsWith(u8, presses.text(0, .off), "Rendering for another machine"));
+        try std.testing.expect(std.mem.startsWith(u8, presses.text(0, .{}), "Rendering for another machine"));
         try std.testing.expectEqual(action, presses.next(key, 0, guest));
-        try std.testing.expectEqualStrings("p pause, d detach, Ctrl+C stop", presses.text(0, .off));
+        try std.testing.expectEqualStrings("p pause, P pause queue, d detach, Ctrl+C stop", presses.text(0, .{}));
     }
+}
+
+test "P pauses and resumes the queue whatever the machine does, but not in the middle of a question" {
+    var presses: Presses = .{};
+    try std.testing.expectEqual(Action{ .pause_queue = true }, presses.next(.pause_queue, 0, .{ .is_rendering = true }));
+    try std.testing.expectEqual(Action{ .pause_queue = false }, presses.next(.pause_queue, 0, .{ .pause = .on, .is_queue_paused = true }));
+    try std.testing.expectEqualStrings("Queue paused, p pause, P resume queue, d detach, Ctrl+C stop", presses.text(0, .{ .is_queue_paused = true }));
+    try std.testing.expectEqualStrings("Paused, queue too, p resume, P resume queue, d detach, Ctrl+C stop", presses.text(0, .{ .pause = .on, .is_queue_paused = true }));
+    presses.is_choosing = true;
+    try std.testing.expectEqual(.none, presses.next(.pause_queue, 0, .{}));
 }
 
 test "the bottom line stays under the log and is only written when something changed" {

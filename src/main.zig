@@ -8,6 +8,7 @@ const daemon = @import("daemon.zig");
 const device_command = @import("device_command.zig");
 const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
+const set_command = @import("set_command.zig");
 const switch_command = @import("switch_command.zig");
 const Terminal = @import("Terminal.zig");
 const update_command = @import("update_command.zig");
@@ -42,6 +43,14 @@ pub fn main(init: std.process.Init) !u8 {
             console.attachParent();
             log.init(init.io, true);
             return device_command.run(init, wish) catch |e| {
+                log.err("cannot do that: {t}", .{e});
+                return 1;
+            };
+        },
+        .set => |wish| {
+            console.attachParent();
+            log.init(init.io, true);
+            return set_command.run(init, wish) catch |e| {
                 log.err("cannot do that: {t}", .{e});
                 return 1;
             };
@@ -126,7 +135,9 @@ test {
     std.testing.refAllDecls(@import("Local.zig"));
     std.testing.refAllDecls(@import("log.zig"));
     std.testing.refAllDecls(@import("LogTail.zig"));
+    std.testing.refAllDecls(@import("Machine.zig"));
     std.testing.refAllDecls(@import("Noise.zig"));
+    std.testing.refAllDecls(@import("options.zig"));
     std.testing.refAllDecls(@import("os_process.zig"));
     std.testing.refAllDecls(@import("Outgoing.zig"));
     std.testing.refAllDecls(@import("own_name.zig"));
@@ -148,6 +159,7 @@ test {
     std.testing.refAllDecls(@import("request.zig"));
     std.testing.refAllDecls(@import("schedule.zig"));
     std.testing.refAllDecls(@import("Session.zig"));
+    std.testing.refAllDecls(@import("set_command.zig"));
     std.testing.refAllDecls(@import("signals.zig"));
     std.testing.refAllDecls(@import("source.zig"));
     std.testing.refAllDecls(@import("state_dir.zig"));

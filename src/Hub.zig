@@ -11,6 +11,7 @@ const Idle = @import("Idle.zig");
 const job_file = @import("job_file.zig");
 const Links = @import("Links.zig");
 const log = @import("log.zig");
+const Options = @import("options.zig").Options;
 const pairing_rules = @import("pairing.zig");
 const Pairing = @import("Pairing.zig");
 const pausing = @import("pausing.zig");
@@ -38,6 +39,9 @@ remote_dirty: bool = false,
 /// Whether hosts' jobs go on to the devices in the list, see "Farms" in doc/DESIGN.md. Change it with `setFarm`.
 farm: bool = false,
 farm_dirty: bool = false,
+/// What `tachytome set` changes, the main loop reads the file again when `options_changed`.
+options: Options = .{},
+options_changed: bool = false,
 /// Whether this machine renders at all. Change it with `pausing.set`.
 pause: pausing.Mode = .off,
 pause_dirty: bool = false,
@@ -91,6 +95,7 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .settings => |set| try q.setSettings(gpa, set.id, set.text, set.writes),
         .cancel => |id| blk: {
             try hub.noteLeftover(id);
+            hub.noteFreed(id);
             break :blk q.cancel(gpa, id);
         },
         .move => |m| q.move(m.id, m.at),
@@ -176,6 +181,10 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             }
             break :blk false;
         },
+        .options => blk: {
+            hub.options_changed = true;
+            break :blk false;
+        },
         .list => blk: {
             hub.list_file_changed = true;
             break :blk false;
@@ -189,6 +198,14 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         },
     };
     hub.queue_dirty = hub.queue_dirty or changed;
+}
+
+/// The device of a job that is about to go has room again, and one that is off can be left alone.
+fn noteFreed(hub: *Hub, id: []const u8) void {
+    const job = hub.queue.jobs.items[hub.queue.find(id) orelse return];
+    if (!job.isUnderway()) return;
+    hub.devices_dirty = true;
+    hub.list_changed = true;
 }
 
 /// A running job's temp output is deleted by whoever renders it, a `done` one's belongs to the client.
@@ -373,6 +390,18 @@ test "cancelling a failed job deletes its temp output, but not a finished one or
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "failed", .{}));
     for ([_][]const u8{ "done", "shared" }) |name| _ = try tmp.dir.statFile(io, name, .{});
     try std.testing.expectEqual(@as(usize, 1), hub.queue.jobs.items.len);
+}
+
+test "cancelling a job that is being cut says its device is free" {
+    var hub = init(std.testing.allocator, false);
+    defer hub.deinit();
+    for ([_]bool{ false, true }) |is_cutting| {
+        try hub.handleText(submit_a);
+        if (is_cutting) hub.queue.jobs.items[0].state = .cutting;
+        hub.devices_dirty = false;
+        try hub.handleText("{\"type\":\"cancel\",\"version\":1,\"client\":7,\"id\":\"a\"}");
+        try std.testing.expectEqual(is_cutting, hub.devices_dirty);
+    }
 }
 
 test "claim and ack use the client of the request" {

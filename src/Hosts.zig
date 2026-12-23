@@ -10,7 +10,9 @@ const device_status = @import("device_status.zig");
 const Guests = @import("Guests.zig");
 const keys = @import("keys.zig");
 const log = @import("log.zig");
+const Machine = @import("Machine.zig");
 const Outgoing = @import("Outgoing.zig");
+const peer_id = @import("peer_id.zig");
 const Session = @import("Session.zig");
 const wire = @import("wire.zig");
 
@@ -25,18 +27,13 @@ guests: *Guests,
 mutex: Io.Mutex = .init,
 /// Guarded by `mutex`, like everything up to `generation`.
 list: std.ArrayList(*Host) = .empty,
-workers: []Worker = &.{},
-is_farm: bool = false,
+caps: Capabilities = .{},
+/// Of this machine, with those it hands jobs to if it is a farm.
+profile: device_status.Profile = .{},
 /// Counts what was published, 0 is nothing yet.
 generation: u32 = 0,
 /// Set when a host unpaired and its key was deleted here.
 keys_changed: std.atomic.Value(bool) = .init(false),
-
-/// One machine that can render a host's job: this one, on a farm those it hands jobs to.
-pub const Worker = struct {
-    name: []const u8,
-    caps: Capabilities,
-};
 
 /// How often a new connection looks whether the old one of the same host ended.
 const replace_check_ms = 20;
@@ -72,6 +69,12 @@ const Host = struct {
         return host.peer.name();
     }
 
+    /// Its install id in hex, empty when it paired before there were any.
+    fn installId(host: *const Host, buffer: *peer_id.Hex) []const u8 {
+        buffer.* = peer_id.toHex(host.peer.peer orelse return "");
+        return buffer;
+    }
+
     /// Call with `Hosts.mutex` held.
     fn renamed(host: *const Host) ?[]const u8 {
         return if (host.renamed_length > 0) host.renamed_buffer[0..host.renamed_length] else null;
@@ -103,7 +106,8 @@ const Host = struct {
         switch (kind) {
             .offer => {
                 const offer = try wire.parse(wire.Offer, arena, body);
-                const refusal = guests.offer(host.name(), offer) orelse return;
+                var id_buffer: peer_id.Hex = undefined;
+                const refusal = guests.offer(host.name(), host.installId(&id_buffer), offer) orelse return;
                 try session.sendJob(.report, wire.Report{ .id = offer.id, .state = .refused, .@"error" = refusal });
             },
             .drop => {
@@ -220,7 +224,8 @@ pub fn init(gpa: Allocator, io: Io, keys_dir: Io.Dir, guests: *Guests) Hosts {
 /// Frees what was published. Every `serve` must have returned.
 pub fn deinit(hosts: *Hosts) void {
     hosts.list.deinit(hosts.gpa);
-    freeWorkers(hosts.gpa, hosts.workers);
+    hosts.caps.deinit(hosts.gpa);
+    hosts.profile.deinit(hosts.gpa);
     hosts.* = undefined;
 }
 
@@ -243,49 +248,28 @@ pub fn serve(hosts: *Hosts, session: *Session, peer: *const keys.Found) void {
     log.info("host {s} disconnected: {t}", .{ peer.name(), reason });
 }
 
-/// Sends every host, connected now or later, what `workers` can do for it, if that changed. Whether there is room
-/// for a job they get from `guests`.
-pub fn publish(hosts: *Hosts, workers: []const Worker, is_farm: bool) Allocator.Error!void {
+/// Sends every host, connected now or later, what this machine can do for it, if that changed: `caps`, or what the
+/// machines in `profile` can. Whether there is room for a job they get from `guests`.
+pub fn publish(hosts: *Hosts, caps: Capabilities, profile: device_status.Profile) Allocator.Error!void {
     hosts.mutex.lockUncancelable(hosts.io);
     defer hosts.mutex.unlock(hosts.io);
-    if (hosts.generation > 0 and hosts.is_farm == is_farm and sameWorkers(hosts.workers, workers)) return;
-    const copy = try copyWorkers(hosts.gpa, workers);
-    freeWorkers(hosts.gpa, hosts.workers);
-    hosts.workers = copy;
-    hosts.is_farm = is_farm;
+    if (hosts.generation > 0 and hosts.caps.eql(caps) and sameMachines(hosts.profile.machines, profile.machines)) return;
+    var caps_copy = try caps.clone(hosts.gpa);
+    errdefer caps_copy.deinit(hosts.gpa);
+    var arena: std.heap.ArenaAllocator = .init(hosts.gpa);
+    errdefer arena.deinit();
+    const id = try arena.allocator().dupe(u8, profile.id);
+    const machines = if (profile.machines) |list| try Machine.cloneAll(list, arena.allocator()) else null;
+    hosts.caps.deinit(hosts.gpa);
+    hosts.caps = caps_copy;
+    hosts.profile.deinit(hosts.gpa);
+    hosts.profile = .{ .id = id, .machines = machines, .memory = arena.state };
     hosts.generation += 1;
 }
 
-fn sameWorkers(a: []const Worker, b: []const Worker) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !x.caps.eql(y.caps)) return false;
-    return true;
-}
-
-fn copyWorkers(gpa: Allocator, workers: []const Worker) Allocator.Error![]Worker {
-    const copy = try gpa.alloc(Worker, workers.len);
-    var count: usize = 0;
-    errdefer {
-        for (copy[0..count]) |*worker| freeWorker(gpa, worker);
-        gpa.free(copy);
-    }
-    for (workers, copy) |from, *to| {
-        const name = try gpa.dupe(u8, from.name);
-        errdefer gpa.free(name);
-        to.* = .{ .name = name, .caps = try from.caps.clone(gpa) };
-        count += 1;
-    }
-    return copy;
-}
-
-fn freeWorkers(gpa: Allocator, workers: []Worker) void {
-    for (workers) |*worker| freeWorker(gpa, worker);
-    gpa.free(workers);
-}
-
-fn freeWorker(gpa: Allocator, worker: *Worker) void {
-    gpa.free(worker.name);
-    worker.caps.deinit(gpa);
+fn sameMachines(a: ?[]const Machine, b: ?[]const Machine) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return Machine.eqlAll(a.?, b.?);
 }
 
 /// Tells the host `name` to forget the key, if it is connected, and drops its jobs.
@@ -356,19 +340,30 @@ fn remove(hosts: *Hosts, host: *Host) void {
 
 /// The status if `host` doesn't know it yet. The caller frees it.
 fn nextStatus(hosts: *Hosts, host: *Host) !?[]u8 {
-    const room = hosts.guests.room(host.name());
+    var id_buffer: peer_id.Hex = undefined;
+    const host_id = host.installId(&id_buffer);
+    const room = hosts.guests.room(host.name(), host_id);
     hosts.mutex.lockUncancelable(hosts.io);
     defer hosts.mutex.unlock(hosts.io);
     if (hosts.generation == 0) return null;
     if (hosts.generation == host.sent_generation and std.meta.eql(host.sent_room, room)) return null;
     var arena: std.heap.ArenaAllocator = .init(hosts.gpa);
     defer arena.deinit();
-    // A farm never sends a job back to its host, so what only that one can do doesn't count.
-    var parts: std.ArrayList(Capabilities) = .empty;
-    for (hosts.workers) |worker| {
-        if (!std.mem.eql(u8, worker.name, host.name())) try parts.append(arena.allocator(), worker.caps);
+    var caps = hosts.caps;
+    var profile = hosts.profile;
+    if (hosts.profile.machines) |all| {
+        var machines: std.ArrayList(Machine) = .empty;
+        // An older host has only this to go by, and doesn't expect its job back.
+        var others: std.ArrayList(Capabilities) = .empty;
+        for (all) |machine| {
+            if (machine.goesThrough(host_id)) continue;
+            try machines.append(arena.allocator(), machine);
+            if (!machine.is(host_id)) try others.append(arena.allocator(), machine.caps);
+        }
+        profile.machines = machines.items;
+        caps = try Capabilities.unite(arena.allocator(), others.items);
     }
-    const text = try device_status.render(hosts.gpa, room, hosts.is_farm, try Capabilities.unite(arena.allocator(), parts.items));
+    const text = try device_status.render(hosts.gpa, room, caps, profile);
     host.sent_generation = hosts.generation;
     host.sent_room = room;
     return text;

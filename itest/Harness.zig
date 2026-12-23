@@ -248,7 +248,10 @@ pub fn waitLogged(h: *Harness, text: []const u8) !void {
 
 /// How often `text` is in the daemon's log.
 pub fn countInLog(h: *Harness, text: []const u8) !usize {
-    const all = try h.readDaemonFile("daemon.log");
+    const all = h.readDaemonFile("daemon.log") catch |e| switch (e) {
+        error.FileNotFound => return 0,
+        else => return e,
+    };
     defer h.gpa.free(all);
     return std.mem.count(u8, all, text);
 }
@@ -725,6 +728,52 @@ pub fn makeFarm(h: *Harness, name: []const u8, device_port: u16) !void {
     defer h.gpa.free(text);
     try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = file, .data = text });
     try h.send("farm", "\"on\":true");
+}
+
+/// One line of a device list, listening on `port` of this machine.
+pub const Listed = struct { name: []const u8, port: u16 };
+
+/// Writes `device_list.json` with these devices and this machine, and has the daemon read it.
+pub fn writeList(h: *Harness, devices: []const Listed, local_on: bool) !void {
+    var text: std.Io.Writer.Allocating = .init(h.gpa);
+    defer text.deinit();
+    try text.writer.writeAll("{\"version\":1,\"list\":[");
+    for (devices) |device| try text.writer.print("{{\"name\":\"{s}\",\"addresses\":[\"127.0.0.1:{d}\"],\"on\":true}},", .{ device.name, device.port });
+    try text.writer.print("{{\"name\":\"local\",\"addresses\":[],\"on\":{}}}]}}", .{local_on});
+    const file = try h.path("state/tachytome/device_list.json");
+    defer h.gpa.free(file);
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = file, .data = text.written() });
+    try h.send("list", "");
+}
+
+/// Pairs with the device `d` on `port`, which is called `d_name` here then and calls this one `h_name`. A pair
+/// that knows each other already keeps its names.
+pub fn introduce(h: *Harness, d: *Harness, port: u16, d_name: []const u8, h_name: []const u8) !void {
+    try d.send("pair_code", "");
+    const code = try d.pairingCode();
+    var address_buf: [32]u8 = undefined;
+    try h.command(&.{ "add", try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port}), &code }, 0, "Added ");
+    try h.nameNew(d_name);
+    try d.nameNew(h_name);
+}
+
+/// Calls the peer that still has this machine's hostname, which they all share, `name`.
+fn nameNew(h: *Harness, name: []const u8) !void {
+    var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const hostname = try std.posix.gethostname(&host_buf);
+    if (try h.hasKeyOf(hostname)) try h.rename(hostname, name);
+    var waited: i64 = 0;
+    while (!try h.hasKeyOf(name)) : (waited += poll_ms) {
+        if (waited > timeout_ms) return error.Timeout;
+        try h.sleep(poll_ms);
+    }
+}
+
+fn hasKeyOf(h: *Harness, name: []const u8) !bool {
+    var names = try h.keyNames();
+    defer freeNames(h.gpa, &names);
+    for (names.items) |file| if (std.mem.eql(u8, std.mem.cutSuffix(u8, file, ".json") orelse file, name)) return true;
+    return false;
 }
 
 /// Runs `tachytome` with `args` on this machine's state, fails unless it exits with `code` and prints `part`.

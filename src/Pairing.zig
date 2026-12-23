@@ -8,6 +8,7 @@ const Ask = @import("Ask.zig");
 const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
 const Guests = @import("Guests.zig");
+const device_status = @import("device_status.zig");
 const Hosts = @import("Hosts.zig");
 const keys = @import("keys.zig");
 const Listener = @import("Listener.zig");
@@ -288,8 +289,8 @@ pub fn refreshKeys(p: *Pairing) void {
 }
 
 /// Tells the paired hosts what the `workers` can do, when that changed.
-pub fn publish(p: *Pairing, workers: []const Hosts.Worker, is_farm: bool) void {
-    p.hosts.publish(workers, is_farm) catch |e| log.warn("cannot tell the hosts this device's status: {t}", .{e});
+pub fn publish(p: *Pairing, caps: Capabilities, profile: device_status.Profile) void {
+    p.hosts.publish(caps, profile) catch |e| log.warn("cannot tell the hosts this device's status: {t}", .{e});
 }
 
 /// Call every tick: closes a window whose time is up, takes finished pairings of both sides, opens the port, and rewrites `pairing.json` in `dir` when something changed. Returns true when keys

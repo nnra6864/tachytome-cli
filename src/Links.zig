@@ -20,9 +20,9 @@ list: std.ArrayList(*Link) = .empty,
 /// Remote is on. Off, `sync` closes every connection and no device is dialed.
 remote: bool = false,
 
-/// `keys_dir` and `own_name` must outlive the links.
-pub fn init(gpa: Allocator, io: Io, keys_dir: Io.Dir, own_name: []const u8) Links {
-    return .{ .shared = .{ .gpa = gpa, .io = io, .keys_dir = keys_dir, .own_name = own_name } };
+/// `keys_dir`, `own_name` and `own_id`, in hex, must outlive the links.
+pub fn init(gpa: Allocator, io: Io, keys_dir: Io.Dir, own_name: []const u8, own_id: []const u8) Links {
+    return .{ .shared = .{ .gpa = gpa, .io = io, .keys_dir = keys_dir, .own_name = own_name, .own_id = own_id } };
 }
 
 /// Closes every connection.
@@ -180,7 +180,7 @@ const TestSide = struct {
         side.guests = try .init(gpa, std.testing.io, side.tmp.dir);
         errdefer side.guests.deinit();
         side.pairing = try Pairing.init(gpa, std.testing.io, side.tmp.dir, name, port, &side.guests);
-        side.links = .init(gpa, std.testing.io, side.pairing.keys_dir, side.pairing.ownName());
+        side.links = .init(gpa, std.testing.io, side.pairing.keys_dir, side.pairing.ownName(), name);
         side.pairing.setRemote(true);
         side.links.remote = true;
         side.hub = .init(gpa, false);
@@ -207,7 +207,7 @@ const TestSide = struct {
     /// What it tells its hosts, `busy` with a render of its own.
     fn say(side: *TestSide, busy: bool, caps: Capabilities) void {
         if (busy) std.debug.assert(side.guests.claimLocal()) else side.guests.releaseLocal();
-        side.pairing.publish(&.{.{ .name = constants.local_device_name, .caps = caps }}, false);
+        side.pairing.publish(caps, .{});
     }
 
     fn storeKey(side: *TestSide, name: []const u8, psk: [keys.psk_length]u8) !void {

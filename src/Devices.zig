@@ -3,6 +3,7 @@
 const std = @import("std");
 const Capabilities = @import("Capabilities.zig");
 const constants = @import("constants.zig");
+const device_status = @import("device_status.zig");
 const Queue = @import("Queue.zig");
 const test_util = @import("test_util.zig");
 
@@ -39,8 +40,8 @@ pub const Remote = struct {
     last_seen: ?i64 = null,
     /// How many jobs of this machine it takes at once.
     slots: u32 = 1,
-    /// It hands its jobs on to other machines.
-    is_farm: bool = false,
+    /// Kept like `caps`.
+    profile: device_status.Profile = .{},
     /// The last dial failed, so jobs skip it.
     is_unreachable: bool = false,
     /// The queue was paused for that already, see `OnUnreachable.stop`.
@@ -48,11 +49,12 @@ pub const Remote = struct {
 
     fn deinit(remote: *Remote, gpa: Allocator) void {
         remote.caps.deinit(gpa);
+        remote.profile.deinit(gpa);
         if (remote.address) |address| gpa.free(address);
     }
 };
 
-/// What a connection learned about its device. Null `caps`, `address` and `last_seen` leave the known ones alone.
+/// What a connection learned about its device. Null `caps`, `profile`, `address` and `last_seen` leave the known ones alone.
 pub const Update = struct {
     state: RemoteState = .offline,
     caps: ?Capabilities = null,
@@ -60,12 +62,13 @@ pub const Update = struct {
     rtt_ms: ?u32 = null,
     last_seen: ?i64 = null,
     slots: u32 = 1,
-    is_farm: bool = false,
+    profile: ?device_status.Profile = null,
     is_unreachable: bool = false,
 
     /// Frees what `apply` would take over.
     pub fn deinit(update: *Update, gpa: Allocator) void {
         if (update.caps) |*caps| caps.deinit(gpa);
+        if (update.profile) |*profile| profile.deinit(gpa);
         if (update.address) |address| gpa.free(address);
     }
 };
@@ -157,7 +160,7 @@ pub fn rename(d: *Devices, gpa: Allocator, name: []const u8, to: []const u8) All
     return true;
 }
 
-/// Stores what a connection learned and takes over its `caps` and `address`. Returns true when the device is in the list.
+/// Stores what a connection learned and takes over its `caps`, `profile` and `address`. Returns true when the device is in the list.
 pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, update: Update) bool {
     const index = d.indexOf(name) orelse {
         var unused = update;
@@ -168,11 +171,14 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, update: Update) bool
     remote.state = update.state;
     remote.rtt_ms = update.rtt_ms;
     remote.slots = update.slots;
-    remote.is_farm = update.is_farm;
     remote.is_unreachable = update.is_unreachable;
     if (isConnected(update.state)) remote.paused_queue = false;
     if (update.last_seen) |at| remote.last_seen = at;
     if (update.caps) |caps| _ = replaceCaps(gpa, &remote.caps, caps);
+    if (update.profile) |profile| {
+        remote.profile.deinit(gpa);
+        remote.profile = profile;
+    }
     if (update.address) |address| {
         if (remote.address) |old| gpa.free(old);
         remote.address = address;

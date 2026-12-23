@@ -31,6 +31,8 @@ pub const Shared = struct {
     io: Io,
     keys_dir: Io.Dir,
     own_name: []const u8,
+    /// This install's id in hex, what is offered says it came through here.
+    own_id: []const u8,
     /// Set when a device unpaired and its key was deleted here.
     keys_changed: std.atomic.Value(bool) = .init(false),
 };
@@ -176,7 +178,7 @@ pub fn isDone(link: *const Link) bool {
     return link.done.load(.acquire);
 }
 
-/// What changed since the last call, null if nothing did. The caller owns its `caps` and `address`.
+/// What changed since the last call, null if nothing did. The caller owns its `caps`, `profile` and `address`.
 pub fn take(link: *Link) ?Devices.Update {
     const io = link.shared.io;
     link.mutex.lockUncancelable(io);
@@ -185,6 +187,7 @@ pub fn take(link: *Link) ?Devices.Update {
     link.changed = false;
     defer {
         link.update.caps = null;
+        link.update.profile = null;
         link.update.address = null;
     }
     return link.update;
@@ -210,7 +213,7 @@ pub fn isConnected(link: *Link) bool {
 
 /// Gives the device `job`, or with `asking` one it got before a restart. It must not have it already.
 pub fn give(link: *Link, job: *const Job, grace_s: u32, phase: Errand.Phase) !void {
-    var errand = try Errand.init(link.shared.gpa, link.shared.io, job, grace_s, phase);
+    var errand = try Errand.init(link.shared.gpa, link.shared.io, job, link.shared.own_id, grace_s, phase);
     errdefer errand.deinit();
     link.lock();
     defer link.unlock();
@@ -409,7 +412,8 @@ pub fn handle(link: *Link, session: *Session, message: Session.Message) !void {
             link.update.caps = status.caps;
             link.update.state = if (status.room.paused) .paused else if (status.room.busy) .busy else .idle;
             link.update.slots = status.room.slots;
-            link.update.is_farm = status.is_farm;
+            if (link.update.profile) |*unread| unread.deinit(shared.gpa);
+            link.update.profile = status.profile;
             link.update.last_seen = Io.Clock.real.now(io).toSeconds();
             link.update.is_unreachable = false;
             link.changed = true;
@@ -619,7 +623,7 @@ test "a job edited before the device's first report is dropped and offered again
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var shared: Shared = .{ .gpa = gpa, .io = std.testing.io, .keys_dir = tmp.dir, .own_name = "host" };
+    var shared: Shared = .{ .gpa = gpa, .io = std.testing.io, .keys_dir = tmp.dir, .own_name = "host", .own_id = "h" };
     // It never connects, the test plays the session.
     const link = try create(&shared, "phone", &.{}, @splat(1), false);
     defer link.destroy();
@@ -647,7 +651,7 @@ test "several jobs are offered one by one, and their inputs go one after the oth
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var shared: Shared = .{ .gpa = gpa, .io = std.testing.io, .keys_dir = tmp.dir, .own_name = "host" };
+    var shared: Shared = .{ .gpa = gpa, .io = std.testing.io, .keys_dir = tmp.dir, .own_name = "host", .own_id = "h" };
     const link = try create(&shared, "farm", &.{}, @splat(1), false);
     defer link.destroy();
     link.listed = true;

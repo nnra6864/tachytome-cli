@@ -7,6 +7,7 @@ const constants = @import("constants.zig");
 const fields = @import("fields.zig");
 const Job = @import("Job.zig");
 const log = @import("log.zig");
+const Machine = @import("Machine.zig");
 const portable = @import("portable.zig");
 const Queue = @import("Queue.zig");
 const test_util = @import("test_util.zig");
@@ -63,9 +64,12 @@ pub const Slot = struct {
     /// How many jobs it can take right now.
     room: usize = 1,
     is_unreachable: bool = false,
-    /// It would hand a host's job on to others.
-    is_farm: bool = false,
-    /// What it can do for hosts if that isn't `caps`.
+    /// Its install id, empty when it isn't known.
+    id: []const u8 = "",
+    /// What is behind it if it is a farm.
+    machines: ?[]const Machine = null,
+    /// Whether this machine, `local`, renders for hosts too, and what it can do for them if that isn't `caps`.
+    takes_guests: bool = true,
     guest_caps: ?Capabilities = null,
 
     fn isLocal(slot: Slot) bool {
@@ -83,14 +87,26 @@ pub const Plan = struct {
     failed: bool,
 };
 
+/// What a pass goes by besides the queue and the slots.
+pub const Context = struct {
+    /// False until Tachytome sent its devices, a pinned job waits for that.
+    list_known: bool = true,
+    /// This install's id.
+    own_id: []const u8,
+    grace_s: u32,
+    now_ms: i64,
+};
+
 /// One pass over the queue. Fails every waiting job no slot can ever render, and those only unreachable ones
-/// could for `grace_s`. Then every slot, in order, takes as many as it has room for of the first waiting jobs it can render that aren't
-/// held, pinned elsewhere or blocked by an earlier one. A paused queue only keeps this machine's own jobs back. `list_known` is false until Tachytome sent its
-/// devices, a pinned job waits for that. The starts live in `arena`.
-pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, list_known: bool, grace_s: u32, now_ms: i64) Allocator.Error!Plan {
+/// could for the grace. Then every slot, in order, takes as many as it has room for of the first waiting jobs it
+/// can render that aren't held, pinned elsewhere or blocked by an earlier one. The starts live in `arena`.
+pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, context: Context) Allocator.Error!Plan {
     var starts: std.ArrayList(Start) = .empty;
     var failed = false;
     var waiting: std.ArrayList(Candidate) = .empty;
+    const renders_here = for (slots) |slot| {
+        if (slot.isLocal() and slot.on) break true;
+    } else false;
     for (q.jobs.items, 0..) |*job, i| {
         if (job.state != .waiting or job.held_by != null) continue;
         if (q.isBlocked(i)) {
@@ -98,14 +114,21 @@ pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, li
             job.out_of_reach_ms = null;
             continue;
         }
-        if (!list_known and job.device != null and !isLocal(job.device.?)) continue;
+        if (!context.list_known and job.device != null and !isLocal(job.device.?)) continue;
         const needs: ?Needs = parseNeeds(arena, job.needs) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidNeeds => null,
         };
-        const candidate: Candidate = .{ .index = i, .job = job, .needs = needs orelse .{}, .is_portable = wire.validId(job.id) and portable.check(job.args) };
-        const error_text = if (needs == null) constants.encoder_error else judge(candidate, slots, q.paused and !job.isGuest(), grace_s, now_ms) orelse {
-            if (!q.paused or job.isGuest()) try waiting.append(arena, candidate);
+        const candidate: Candidate = .{
+            .index = i,
+            .job = job,
+            .needs = needs orelse .{},
+            .is_portable = wire.validId(job.id) and portable.check(job.args),
+            .own_id = context.own_id,
+            .renders_here = renders_here,
+        };
+        const error_text = if (needs == null) constants.encoder_error else judge(candidate, slots, q.paused, context.grace_s, context.now_ms) orelse {
+            if (!q.paused) try waiting.append(arena, candidate);
             continue;
         };
         log.warn("job {s}: no device can render it, {s}", .{ job.id, error_text });
@@ -114,23 +137,56 @@ pub fn plan(arena: Allocator, gpa: Allocator, q: *Queue, slots: []const Slot, li
         job.out_of_reach_ms = null;
         failed = true;
     }
-    for (slots, 0..) |slot, slot_index| {
-        if (!slot.on) continue;
-        var room = slot.room;
-        var i: usize = 0;
-        while (room > 0 and i < waiting.items.len) {
-            const candidate = waiting.items[i];
-            if (candidate.fitOn(slot) != .meets) {
-                i += 1;
-                continue;
+    const rooms = try arena.alloc(Room, slots.len);
+    for (slots, rooms) |slot, *room| room.* = try .init(arena, slot, context.own_id, renders_here);
+    // A host that is also a device of this farm gets its own job back only when no other machine is free.
+    for ([_]bool{ false, true }) |to_origin| {
+        for (slots, rooms, 0..) |slot, *room, slot_index| {
+            var i: usize = 0;
+            while (room.jobs > 0 and i < waiting.items.len) {
+                const candidate = waiting.items[i];
+                if (!candidate.isOnFor(slot) or candidate.isFrom(slot) != to_origin or !room.take(candidate, slot)) {
+                    i += 1;
+                    continue;
+                }
+                try starts.append(arena, .{ .slot = slot_index, .job = candidate.index });
+                _ = waiting.orderedRemove(i);
             }
-            try starts.append(arena, .{ .slot = slot_index, .job = candidate.index });
-            _ = waiting.orderedRemove(i);
-            room -= 1;
         }
     }
     return .{ .starts = starts.items, .failed = failed };
 }
+
+/// What is left of a slot during a pass.
+const Room = struct {
+    jobs: usize,
+    /// Which of its `machines` got one.
+    taken: []bool,
+
+    fn init(arena: Allocator, slot: Slot, own_id: []const u8, renders_here: bool) Allocator.Error!Room {
+        const machines = slot.machines orelse &.{};
+        const taken = try arena.alloc(bool, machines.len);
+        @memset(taken, false);
+        var jobs = slot.room;
+        // It counts this machine too, which takes jobs without going there and back.
+        for (machines) |machine| jobs -|= @intFromBool(renders_here and machine.free and machine.is(own_id));
+        return .{ .jobs = jobs, .taken = taken };
+    }
+
+    /// Whether the slot can start the job right now, which then takes up its place.
+    fn take(room: *Room, c: Candidate, slot: Slot) bool {
+        if (c.fitOn(slot) != .meets) return false;
+        if (slot.machines) |machines| {
+            for (machines, room.taken) |machine, *taken| {
+                if (taken.* or !machine.free or !c.canUse(machine) or fit(machine.caps, c.needs) != .meets) continue;
+                taken.* = true;
+                break;
+            } else return false;
+        }
+        room.jobs -= 1;
+        return true;
+    }
+};
 
 /// Whether a waiting job is there that isn't held.
 pub fn anyWaiting(q: *const Queue) bool {
@@ -145,17 +201,51 @@ const Candidate = struct {
     job: *Job,
     needs: Needs,
     is_portable: bool,
+    own_id: []const u8,
+    renders_here: bool,
 
     fn isFor(c: Candidate, slot: Slot) bool {
         return if (c.job.device) |pinned| std.mem.eql(u8, pinned, slot.name) else true;
     }
 
+    /// `local` that is off still renders for hosts if it should, that is another switch.
+    fn isOnFor(c: Candidate, slot: Slot) bool {
+        return slot.on or (c.job.isGuest() and slot.isLocal());
+    }
+
+    /// Whether the slot is where the job was queued.
+    fn isFrom(c: Candidate, slot: Slot) bool {
+        const host = c.job.guest_of orelse return false;
+        if (std.mem.eql(u8, host, slot.name)) return true;
+        return slot.id.len > 0 and c.job.via.len > 0 and std.mem.eql(u8, c.job.via[0], slot.id);
+    }
+
     fn fitOn(c: Candidate, slot: Slot) Fit {
         if (!c.isFor(slot) or !(slot.isLocal() or c.is_portable)) return .misses;
-        const host = c.job.guest_of orelse return fit(slot.caps, c.needs);
-        // Not back to where it came from, and not through a second farm, which could send it in circles.
-        if (slot.is_farm or std.mem.eql(u8, slot.name, host)) return .misses;
-        return fit(slot.guest_caps orelse slot.caps, c.needs);
+        if (c.job.isGuest() and slot.isLocal()) return if (slot.takes_guests) fit(slot.guest_caps orelse slot.caps, c.needs) else .misses;
+        const machines = slot.machines orelse return fit(slot.caps, c.needs);
+        // A farm it came through would send it in a circle.
+        if (Machine.has(c.job.via, slot.id)) return .misses;
+        // Its devices may still come.
+        if (machines.len == 0) return .unknown;
+        var best: Fit = .misses;
+        for (machines) |machine| {
+            if (!c.canUse(machine)) continue;
+            switch (fit(machine.caps, c.needs)) {
+                .meets => return .meets,
+                .unknown => best = .unknown,
+                .misses => {},
+            }
+        }
+        return best;
+    }
+
+    /// Whether a farm may give the job to `machine`.
+    fn canUse(c: Candidate, machine: Machine) bool {
+        if (machine.goesThrough(c.own_id)) return false;
+        for (c.job.via) |id| if (machine.goesThrough(id)) return false;
+        // Coming back here is of use only when this machine doesn't take its own jobs.
+        return !machine.is(c.own_id) or (!c.renders_here and !c.job.isGuest());
     }
 };
 
@@ -171,7 +261,7 @@ fn judge(c: Candidate, slots: []const Slot, paused: bool, grace_s: u32, now_ms: 
             continue;
         }
         any = true;
-        if (!slot.on) continue;
+        if (!c.isOnFor(slot)) continue;
         if (slot.is_unreachable) out_of_reach = true else in_reach = true;
     }
     if (!any) return if (only_args) constants.args_error else constants.encoder_error;
@@ -267,7 +357,7 @@ const TestQueue = struct {
     }
 
     fn pass(t: *TestQueue, slots: []const Slot, now_ms: i64) !Plan {
-        return plan(t.arena.allocator(), std.testing.allocator, &t.q, slots, true, 60, now_ms);
+        return plan(t.arena.allocator(), std.testing.allocator, &t.q, slots, .{ .own_id = "me", .grace_s = 60, .now_ms = now_ms });
     }
 
     fn expectStarts(t: *TestQueue, slots: []const Slot, expected: []const Start) !void {
@@ -348,30 +438,92 @@ test "free slots take jobs in list order, busy ones are skipped, and no job goes
     try t.expectStarts(&.{ busy, t.local(), t.local() }, &.{ .{ .slot = 1, .job = 0 }, .{ .slot = 2, .job = 1 } });
 }
 
-test "a slot with room takes several, and a paused queue still renders for hosts" {
+test "a slot with room takes several, a paused queue starts nothing, not even for hosts" {
     var t = try TestQueue.init();
     defer t.deinit();
     for ([_][]const u8{ "a", "b", "c" }) |id| try t.add(id, "");
-    var farm = t.phone();
-    farm.room = 2;
-    try t.expectStarts(&.{ farm, t.local() }, &.{ .{ .slot = 0, .job = 0 }, .{ .slot = 0, .job = 1 }, .{ .slot = 1, .job = 2 } });
+    var several = t.phone();
+    several.room = 2;
+    try t.expectStarts(&.{ several, t.local() }, &.{ .{ .slot = 0, .job = 0 }, .{ .slot = 0, .job = 1 }, .{ .slot = 1, .job = 2 } });
     t.q.jobs.items[1].guest_of = "desk";
     _ = t.q.setPaused(true);
-    try t.expectStarts(&.{farm}, &.{.{ .slot = 0, .job = 1 }});
+    try t.expectStarts(&.{several}, &.{});
 }
 
-test "a host's job goes neither back to it nor to another farm, and needs what the machine offers hosts" {
+test "a host gets its own job back only when no other machine is free, and not if it is a farm" {
     var t = try TestQueue.init();
     defer t.deinit();
     try t.add("a", "");
     t.q.jobs.items[0].guest_of = "phone";
-    var farm: Slot = .{ .name = "farm", .caps = t.caps, .is_farm = true };
-    try t.expectStarts(&.{ t.phone(), farm, t.local() }, &.{.{ .slot = 2, .job = 0 }});
-    farm.is_farm = false;
-    try t.expectStarts(&.{ t.phone(), farm, t.local() }, &.{.{ .slot = 1, .job = 0 }});
+    t.q.jobs.items[0].via = &.{"p"};
+    var phone = t.phone();
+    try t.expectStarts(&.{ phone, t.local() }, &.{.{ .slot = 1, .job = 0 }});
+    try t.expectStarts(&.{phone}, &.{.{ .slot = 0, .job = 0 }});
+    // The same machine under another name, the job came through a second farm.
+    t.q.jobs.items[0].guest_of = "farm";
+    phone.id = "p";
+    try t.expectStarts(&.{ phone, t.local() }, &.{.{ .slot = 1, .job = 0 }});
+    phone.machines = &.{.{ .id = "x", .free = true, .caps = t.caps }};
+    try t.expectStarts(&.{ phone, t.local() }, &.{.{ .slot = 1, .job = 0 }});
     var here = t.local();
+    here.takes_guests = false;
+    try t.expectStarts(&.{ here, .{ .name = "tv", .caps = .{} } }, &.{});
+    here.takes_guests = true;
     here.guest_caps = .{};
     try t.expectStarts(&.{here}, &.{});
+    // `local` off is about this machine's own jobs.
+    here.guest_caps = null;
+    here.on = false;
+    try t.expectStarts(&.{here}, &.{.{ .slot = 0, .job = 0 }});
+}
+
+test "a farm gets a job only when one machine there is free and can do all of it" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    for ([_][]const u8{ "a", "b", "c" }) |id| try t.add(id, ",\"needs\":{\"encoder\":\"libx264\",\"features\":[\"setts\"]}");
+    const half: Capabilities = .{ .ffmpeg = "8.0", .encoders = &.{"libx264"} };
+    const other_half: Capabilities = .{ .ffmpeg = "8.0", .features = &.{"setts"} };
+    var machines = [_]Machine{ .{ .id = "x", .free = true, .caps = half }, .{ .id = "y", .free = true, .caps = other_half } };
+    var farm: Slot = .{ .name = "farm", .id = "f", .caps = t.caps, .room = 3, .machines = &machines };
+    machines[1].caps = .{};
+    try t.expectStarts(&.{farm}, &.{});
+    machines[1].caps = t.caps;
+    try t.expectStarts(&.{farm}, &.{.{ .slot = 0, .job = 0 }});
+    machines[1].free = false;
+    try t.expectStarts(&.{farm}, &.{});
+    try std.testing.expectEqual(.waiting, t.q.jobs.items[0].state);
+    farm.machines = &.{};
+    try t.expectStarts(&.{farm}, &.{});
+    machines[1].caps = other_half;
+    farm.machines = &machines;
+    try t.expectFailed(&.{farm}, constants.encoder_error);
+}
+
+test "jobs never go in circles, and come back here only when local is off" {
+    var t = try TestQueue.init();
+    defer t.deinit();
+    try t.add("a", "");
+    const back = [_]Machine{.{ .id = "me", .free = true, .caps = t.caps }};
+    const circle = [_]Machine{.{ .id = "x", .via = &.{ "g", "me" }, .free = true, .caps = t.caps }};
+    const other = [_]Machine{.{ .id = "x", .via = &.{"g"}, .free = true, .caps = t.caps }};
+    var farm: Slot = .{ .name = "farm", .id = "f", .caps = t.caps, .machines = &back };
+    var here = t.local();
+    here.room = 0;
+    try t.expectStarts(&.{ farm, here }, &.{});
+    here.on = false;
+    try t.expectStarts(&.{ farm, here }, &.{.{ .slot = 0, .job = 0 }});
+    const unknown: Slot = .{ .name = "tv", .caps = .{} };
+    farm.machines = &circle;
+    try t.expectStarts(&.{ farm, unknown }, &.{});
+    farm.machines = &other;
+    try t.expectStarts(&.{farm}, &.{.{ .slot = 0, .job = 0 }});
+    t.q.jobs.items[0].guest_of = "desk";
+    t.q.jobs.items[0].via = &.{ "d", "g" };
+    try t.expectStarts(&.{ farm, unknown }, &.{});
+    t.q.jobs.items[0].via = &.{ "f", "d" };
+    try t.expectStarts(&.{ farm, unknown }, &.{});
+    t.q.jobs.items[0].via = &.{"d"};
+    try t.expectStarts(&.{farm}, &.{.{ .slot = 0, .job = 0 }});
 }
 
 test "nothing starts while the slot is busy, the queue is paused, the slot is off, or capabilities are unknown" {
@@ -425,7 +577,7 @@ test "a pinned job fails when its device misses its needs or isn't listed, but n
     try t.add("a", needs_av1 ++ ",\"device\":\"local\"");
     try t.expectFailed(&.{ t.local(), .{ .name = "phone", .caps = .{} } }, constants.encoder_error);
     try t.add("b", ",\"device\":\"phone\"");
-    const early = try plan(t.arena.allocator(), std.testing.allocator, &t.q, &.{t.local()}, false, 60, 0);
+    const early = try plan(t.arena.allocator(), std.testing.allocator, &t.q, &.{t.local()}, .{ .list_known = false, .own_id = "me", .grace_s = 60, .now_ms = 0 });
     try std.testing.expect(!early.failed);
     try std.testing.expect((try t.pass(&.{t.local()}, 0)).failed);
 }

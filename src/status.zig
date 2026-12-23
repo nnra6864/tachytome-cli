@@ -8,7 +8,7 @@ const pausing = @import("pausing.zig");
 const Io = std.Io;
 
 /// Large enough for any status line.
-pub const buffer_size = 192;
+pub const buffer_size = 224;
 
 /// What this machine is doing.
 pub const Doing = struct {
@@ -17,14 +17,15 @@ pub const Doing = struct {
     /// It renders for a host.
     has_guest: bool = false,
     pause: pausing.Mode = .off,
+    is_queue_paused: bool = false,
 };
 
 /// Formats the status JSON into `buf`, `port` is the one the daemon listens on when it does.
 pub fn format(buf: []u8, pid: u32, port: u16, beat: i64, doing: Doing) ![]const u8 {
     return std.fmt.bufPrint(
         buf,
-        "{{\"version\":{d},\"pid\":{d},\"port\":{d},\"beat\":{d},\"rendering\":{},\"guest\":{},\"pause\":\"{t}\"}}\n",
-        .{ constants.status_version, pid, port, beat, doing.is_rendering, doing.has_guest, doing.pause },
+        "{{\"version\":{d},\"pid\":{d},\"port\":{d},\"beat\":{d},\"rendering\":{},\"guest\":{},\"pause\":\"{t}\",\"queue_paused\":{}}}\n",
+        .{ constants.status_version, pid, port, beat, doing.is_rendering, doing.has_guest, doing.pause, doing.is_queue_paused },
     );
 }
 
@@ -42,11 +43,11 @@ pub const Running = struct { pid: u32, doing: Doing = .{} };
 /// `now_s`. Unreadable text is not running.
 pub fn running(gpa: std.mem.Allocator, text: []const u8, now_s: i64) ?Running {
     // Daemons before 0.0.4 have no `rendering`, before 0.0.7 none of what follows it.
-    const Beat = struct { pid: u32, beat: i64, rendering: bool = false, guest: bool = false, pause: pausing.Mode = .off };
+    const Beat = struct { pid: u32, beat: i64, rendering: bool = false, guest: bool = false, pause: pausing.Mode = .off, queue_paused: bool = false };
     var parsed = std.json.parseFromSlice(Beat, gpa, text, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
     if (now_s - parsed.value.beat > constants.beat_stale_s) return null;
-    return .{ .pid = parsed.value.pid, .doing = .{ .is_rendering = parsed.value.rendering, .has_guest = parsed.value.guest, .pause = parsed.value.pause } };
+    return .{ .pid = parsed.value.pid, .doing = .{ .is_rendering = parsed.value.rendering, .has_guest = parsed.value.guest, .pause = parsed.value.pause, .is_queue_paused = parsed.value.queue_paused } };
 }
 
 /// Removes the status file, a missing file is fine.
@@ -59,9 +60,9 @@ pub fn remove(io: Io, dir: Io.Dir) !void {
 
 test "format gives the documented fields" {
     var buf: [buffer_size]u8 = undefined;
-    const json = try format(&buf, 4242, constants.default_port, 1_700_000_000, .{ .is_rendering = true, .has_guest = true, .pause = .when_done });
-    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":4242,\"port\":23800,\"beat\":1700000000,\"rendering\":true,\"guest\":true,\"pause\":\"when_done\"}\n", json);
-    try std.testing.expectEqual(Running{ .pid = 4242, .doing = .{ .is_rendering = true, .has_guest = true, .pause = .when_done } }, running(std.testing.allocator, json, 1_700_000_000));
+    const json = try format(&buf, 4242, constants.default_port, 1_700_000_000, .{ .is_rendering = true, .has_guest = true, .pause = .when_done, .is_queue_paused = true });
+    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":4242,\"port\":23800,\"beat\":1700000000,\"rendering\":true,\"guest\":true,\"pause\":\"when_done\",\"queue_paused\":true}\n", json);
+    try std.testing.expectEqual(Running{ .pid = 4242, .doing = .{ .is_rendering = true, .has_guest = true, .pause = .when_done, .is_queue_paused = true } }, running(std.testing.allocator, json, 1_700_000_000));
     _ = try format(&buf, std.math.maxInt(u32), std.math.maxInt(u16), std.math.maxInt(i64), .{ .pause = .when_done });
 }
 
@@ -73,7 +74,7 @@ test "write replaces the file and remove deletes it" {
     try write(io, tmp.dir, 1, 5000, 102, .{});
     var buf: [buffer_size]u8 = undefined;
     const content = try tmp.dir.readFile(io, constants.status_name, &buf);
-    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":1,\"port\":5000,\"beat\":102,\"rendering\":false,\"guest\":false,\"pause\":\"off\"}\n", content);
+    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":1,\"port\":5000,\"beat\":102,\"rendering\":false,\"guest\":false,\"pause\":\"off\",\"queue_paused\":false}\n", content);
     try remove(io, tmp.dir);
     try remove(io, tmp.dir);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.status_name, .{}));

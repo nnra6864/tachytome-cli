@@ -132,6 +132,12 @@ pub const devices_name = "devices.json";
 /// Version written to `devices.json`.
 pub const devices_version: u32 = 1;
 
+/// The file `tachytome set` writes, see options.zig.
+pub const options_name = "options.json";
+
+/// Version written to `options.json`.
+pub const options_version: u32 = 1;
+
 /// Name of the device that is this machine.
 pub const local_device_name = "local";
 

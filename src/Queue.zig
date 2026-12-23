@@ -225,6 +225,13 @@ pub fn countOn(q: *const Queue, device: []const u8) usize {
     return count;
 }
 
+/// How many jobs of hosts `device` has.
+pub fn guestsOn(q: *const Queue, device: []const u8) usize {
+    var count: usize = 0;
+    for (q.jobs.items) |*job| count += @intFromBool(job.isGuest() and job.isUnderway() and job.isOn(device));
+    return count;
+}
+
 /// Stops or starts handing out jobs.
 pub fn setPaused(q: *Queue, paused: bool) bool {
     if (q.paused == paused) return false;
