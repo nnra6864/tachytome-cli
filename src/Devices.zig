@@ -6,6 +6,7 @@ const constants = @import("constants.zig");
 const device_status = @import("device_status.zig");
 const Queue = @import("Queue.zig");
 const test_util = @import("test_util.zig");
+const own_version = @import("version.zig");
 
 const Devices = @This();
 const Allocator = std.mem.Allocator;
@@ -44,6 +45,8 @@ pub const Remote = struct {
     profile: device_status.Profile = .{},
     /// The last dial failed, so jobs skip it.
     is_unreachable: bool = false,
+    /// Why, when the two versions don't speak the same protocol.
+    version_issue: ?VersionIssue = null,
     /// The queue was paused for that already, see `OnUnreachable.stop`.
     paused_queue: bool = false,
 
@@ -53,6 +56,9 @@ pub const Remote = struct {
         if (remote.address) |address| gpa.free(address);
     }
 };
+
+/// Which side of a connection has to be updated before they can talk.
+pub const VersionIssue = enum { too_old, too_new };
 
 /// What a connection learned about its device. Null `caps`, `profile`, `address` and `last_seen` leave the known ones alone.
 pub const Update = struct {
@@ -64,6 +70,8 @@ pub const Update = struct {
     slots: u32 = 1,
     profile: ?device_status.Profile = null,
     is_unreachable: bool = false,
+    /// Why, when the two versions don't speak the same protocol.
+    version_issue: ?VersionIssue = null,
 
     /// Frees what `apply` would take over.
     pub fn deinit(update: *Update, gpa: Allocator) void {
@@ -172,6 +180,7 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, update: Update) bool
     remote.rtt_ms = update.rtt_ms;
     remote.slots = update.slots;
     remote.is_unreachable = update.is_unreachable;
+    remote.version_issue = update.version_issue;
     if (isConnected(update.state)) remote.paused_queue = false;
     if (update.last_seen) |at| remote.last_seen = at;
     if (update.caps) |caps| _ = replaceCaps(gpa, &remote.caps, caps);
@@ -200,6 +209,7 @@ pub fn setOffline(d: *Devices, name: []const u8) bool {
     remote.paused_queue = false;
     if (remote.state == .offline and remote.rtt_ms == null and !remote.is_unreachable) return false;
     remote.is_unreachable = false;
+    remote.version_issue = null;
     remote.state = .offline;
     remote.rtt_ms = null;
     return true;
@@ -286,7 +296,9 @@ fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities,
     const known_state: RemoteState = if (remote.state == .idle and job != null) .busy else remote.state;
     const remote_state: []const u8 = if (remote.paired) @tagName(known_state) else "unpaired";
     const state: []const u8 = if (!entry.on) "off" else if (is_local) local_state else remote_state;
-    const warning: ?[]const u8 = if (entry.on and remote.paired and remote.is_unreachable) constants.unreachable_error else null;
+    const is_away = entry.on and remote.paired and remote.is_unreachable;
+    const warning: ?[]const u8 = if (!is_away) null else if (remote.version_issue) |issue| @tagName(issue) else constants.unreachable_error;
+    const version: ?[]const u8 = if (is_local) own_version.current else if (remote.profile.version.len > 0) remote.profile.version else null;
     const caps = if (is_local) local else remote.caps;
     const is_connected = remote.paired and isConnected(remote.state);
     try jw.beginObject();
@@ -312,6 +324,8 @@ fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities,
     try jw.write(remote.rtt_ms);
     try jw.objectField("last_seen");
     try jw.write(remote.last_seen);
+    try jw.objectField("version");
+    try jw.write(version);
     try jw.objectField("warning");
     try jw.write(warning);
     try jw.endObject();
@@ -338,9 +352,10 @@ test "local is idle, the others unpaired, and a device that is off says off" {
     _ = try d.set(gpa, .{ .list = &list });
     const text = try d.render(gpa, &.{}, .{});
     defer gpa.free(text);
-    const tail = ",\"job\":null,\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}";
+    const start = ",\"job\":null,\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"version\":";
+    const tail = start ++ "null,\"warning\":null}";
     const expected = "{\"version\":1,\"devices\":[" ++
-        "{\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"idle\"" ++ tail ++ "," ++
+        "{\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"idle\"" ++ start ++ "\"" ++ own_version.current ++ "\",\"warning\":null}," ++
         "{\"name\":\"phone\",\"addresses\":[\"192.168.1.5\"],\"address\":null,\"paired\":false,\"state\":\"unpaired\"" ++ tail ++ "," ++
         "{\"name\":\"nas\",\"addresses\":[\"nas:5000\",\"100.64.0.9\"],\"address\":null,\"paired\":false,\"state\":\"off\"" ++ tail ++ "]}\n";
     try std.testing.expectEqualStrings(expected, text);
@@ -389,9 +404,9 @@ test "local shows its capabilities and the other devices stay empty" {
     defer gpa.free(text);
     const expected = "{\"version\":1,\"devices\":[" ++
         "{\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"idle\",\"job\":null," ++
-        "\"ffmpeg\":\"7.1.1\",\"encoders\":[\"libx264\",\"aac\"],\"features\":[\"setts\"],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}," ++
+        "\"ffmpeg\":\"7.1.1\",\"encoders\":[\"libx264\",\"aac\"],\"features\":[\"setts\"],\"rtt_ms\":null,\"last_seen\":null,\"version\":\"" ++ own_version.current ++ "\",\"warning\":null}," ++
         "{\"name\":\"phone\",\"addresses\":[\"a\"],\"address\":null,\"paired\":false,\"state\":\"unpaired\",\"job\":null," ++
-        "\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}]}\n";
+        "\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"version\":null,\"warning\":null}]}\n";
     try std.testing.expectEqualStrings(expected, text);
 }
 
@@ -451,7 +466,7 @@ test "what a connection learned shows, and survives turning the device off, movi
     const text = try d.render(gpa, &.{}, .{});
     defer gpa.free(text);
     try std.testing.expect(std.mem.find(u8, text, "\"addresses\":[\"a\"],\"address\":null,\"paired\":true,\"state\":\"offline\",\"job\":null,\"ffmpeg\":\"7.1.1\"") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"rtt_ms\":null,\"last_seen\":100,\"warning\":null}") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"rtt_ms\":null,\"last_seen\":100,\"version\":null,\"warning\":null}") != null);
 
     const phone_off: Entry = .{ .name = "phone", .addresses = &.{"a"}, .on = false };
     _ = try d.set(gpa, .{ .list = &.{ nas, phone_off } });
@@ -465,4 +480,19 @@ test "what a connection learned shows, and survives turning the device off, movi
     try std.testing.expectEqual(1, d.config.list.len);
     try std.testing.expectEqualStrings("7.1.1", d.remotes[0].caps.ffmpeg.?);
     try std.testing.expect(!d.apply(gpa, "nas", .{ .state = .idle, .caps = try localCaps(gpa, two_encoders), .address = try gpa.dupe(u8, "b") }));
+}
+
+test "a device whose version doesn't go with this one says which side is old" {
+    const gpa = std.testing.allocator;
+    var d: Devices = .{};
+    defer d.deinit(gpa);
+    _ = try d.set(gpa, .{ .list = &.{.{ .name = "phone", .addresses = &.{"a"}, .on = true }} });
+    d.remotes[0].paired = true;
+    for ([_]?VersionIssue{ .too_old, .too_new, null }, [_][]const u8{ "too_old", "too_new", "unreachable" }) |issue, warning| {
+        _ = d.apply(gpa, "phone", .{ .is_unreachable = true, .version_issue = issue });
+        const text = try d.render(gpa, &.{}, .{});
+        defer gpa.free(text);
+        var expected: [32]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, text, try std.fmt.bufPrint(&expected, "\"warning\":\"{s}\"", .{warning})) != null);
+    }
 }

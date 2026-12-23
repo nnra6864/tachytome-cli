@@ -81,26 +81,26 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | macOS   | `~/Library/Application Support/tachytome`                    |
 | Windows | `%LOCALAPPDATA%\tachytome`                                   |
 
-| Path                    | Writer | What                                                                                                               |
-|-------------------------|--------|--------------------------------------------------------------------------------------------------------------------|
-| `device_list.json`      | Lua    | In the state dir itself: `version`, `list` as in the `devices` request. `tachytome add` and `remove` write it too. |
-| `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                                                                      |
-| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`, `guest`, `pause`, `queue_paused`.         |
-| `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.                                              |
-| `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes.                                        |
-| `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                                         |
-| `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                                                                  |
-| `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.                                           |
-| `daemon/id.json`        | daemon | This install's random id, see Ids.                                                                                 |
-| `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                                                       |
-| `daemon/farm.json`      | daemon | `version`, `on`, see Farms. Missing is off.                                                                        |
-| `daemon/pause.json`     | daemon | `version`, `on`, see Pausing. Missing is off.                                                                      |
-| `daemon/options.json`   | both   | What `tachytome set` changes, see Options.                                                                         |
-| `daemon/source.json`    | both   | `version`, `url`, where the daemon was downloaded from, see Updating.                                              |
-| `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.                                                    |
-| `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.                                                  |
-| `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.                                            |
-| `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                                                         |
+| Path                    | Writer | What                                                                                                                  |
+|-------------------------|--------|-----------------------------------------------------------------------------------------------------------------------|
+| `device_list.json`      | Lua    | In the state dir itself: `version`, `list` as in the `devices` request. `tachytome add` and `remove` write it too.    |
+| `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                                                                         |
+| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`, `guest`, `pause`, `queue_paused`, `release`. |
+| `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.                                                 |
+| `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes.                                           |
+| `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                                            |
+| `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                                                                     |
+| `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.                                              |
+| `daemon/id.json`        | daemon | This install's random id, see Ids.                                                                                    |
+| `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                                                          |
+| `daemon/farm.json`      | daemon | `version`, `on`, see Farms. Missing is off.                                                                           |
+| `daemon/pause.json`     | daemon | `version`, `on`, see Pausing. Missing is off.                                                                         |
+| `daemon/options.json`   | both   | What `tachytome set` changes, see Options.                                                                            |
+| `daemon/source.json`    | both   | `version`, `url`, where the daemon was downloaded from, see Updating.                                                 |
+| `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.                                                       |
+| `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.                                                     |
+| `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.                                               |
+| `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                                                            |
 
 `daemon/` is `0700`, the daemon sets that on every start, whoever made the folder. On Windows it has the permissions of `%LOCALAPPDATA%`.
 Every file written for the other side is written to a temp name in the same folder and renamed, so a reader never sees half a file.
@@ -202,10 +202,10 @@ A failed job leaves no temp output.
 
 ### devices.json
 
-`{"version": 1, "devices": [...]}`, each entry: `name`, `addresses` (as sent), `address` (the one it is connected at, else null), `paired`, `state` (`offline`, `idle`, `busy`, `paused`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds), `warning` (`unreachable` or null).
+`{"version": 1, "devices": [...]}`, each entry: `name`, `addresses` (as sent), `address` (the one it is connected at, else null), `paired`, `state` (`offline`, `idle`, `busy`, `paused`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds), `version` (of its daemon, null before 0.0.7 or when never connected), `warning` (`unreachable`, `too_old`, `too_new` or null).
 
 - `job` is the first job of this machine's queue the device has, a farm may have several. A device with one is `busy`, also a farm that has room for more. `local` is also `busy`, without a `job`, while it renders for a host.
-- `warning` is `unreachable` when the device is on and the last try to connect failed.
+- `warning` is `unreachable` when the device is on and the last try to connect failed, `too_old` or `too_new` if that was because of its version, see Versions.
 - `addresses` are tried in order on every connect, e.g. LAN, then VPN, the first where the device with the right key answers is used. With several, each gets 4 s instead of 10 s to answer.
 - An address that gets better later isn't switched to until the connection drops.
 - A device is its `name`: with new addresses it keeps its state and its job, and its connection if that address is still one of them. Of several entries with the same name only the first counts.
@@ -340,11 +340,20 @@ A device reports these to its host on connect and when they change.
 ## Wire format
 
 - TCP, Nagle off. One connection per host and device pair, the host dials.
-- Before encryption: the dialer sends `tachytome` + protocol version `u16` LE. The listener answers with its own version. Different major, both close.
+- Before encryption: the dialer sends `tachytome` + protocol version `u16` LE. The listener answers with its own. Both go on with the older of the two, see Versions.
 - Then the handshake, then frames: `u32` LE length, then ChaCha20-Poly1305 ciphertext with a 64-bit counter nonce per direction. A frame that fails to decrypt closes the connection.
 - Plaintext: `u8` message type, then the body. Control messages are JSON, file chunks are raw bytes after a small fixed header (job id, offset).
 - A connection has 10 s to pair or to open its session. At most 32 that did neither yet are open, 8 from one address, more are closed right away and the host dials again.
 - Every format carries a version from its first commit.
+
+### Versions
+
+Machines are updated one by one, so every release speaks a range of protocol versions, `oldest_protocol_version` to `protocol_version`.
+- Fields and message types that an older one can ignore need no new version, unknown ones are skipped. Raise `protocol_version` for what an older one would get wrong, and only use it when both sides know it.
+- `oldest_protocol_version` goes up only with a breaking change. Below it the connection closes after both hellos. The dialer learns which side is too old: the listener's version is under its own range, or it is newer and closed right away.
+- Such a device is `offline` with the `warning` `too_old`, update it there, or `too_new`, update this machine. Pairing fails with the same words.
+- 0.0.6 and older speak exactly version 1 and refuse any other.
+- `status` has the `version` of the device's daemon, `daemon.json` this one's as `release`. Tachytome has the range of releases it works with in `src/version.lua` and says once which of the two to update.
 
 ### Handshake
 
@@ -363,12 +372,12 @@ Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Chec
 
 ### Messages
 
-| `u8` type | Name     | Body                                                                                                                    |
-|-----------|----------|-------------------------------------------------------------------------------------------------------------------------|
-| `0`       | `ping`   | 8 bytes the other side sends back.                                                                                      |
-| `1`       | `pong`   | The ping's 8 bytes, the host gets `rtt_ms` from it.                                                                     |
-| `2`       | `status` | Device to host, on connect and on change: `{busy, paused, slots, ffmpeg, encoders, features, id, machines}`, see below. |
-| `3`       | `unpair` | Forget the key. The receiver deletes it and closes, the sender waits up to 5 s for that.                                |
+| `u8` type | Name     | Body                                                                                                                             |
+|-----------|----------|----------------------------------------------------------------------------------------------------------------------------------|
+| `0`       | `ping`   | 8 bytes the other side sends back.                                                                                               |
+| `1`       | `pong`   | The ping's 8 bytes, the host gets `rtt_ms` from it.                                                                              |
+| `2`       | `status` | Device to host, on connect and on change: `{busy, paused, slots, ffmpeg, encoders, features, id, version, machines}`, see below. |
+| `3`       | `unpair` | Forget the key. The receiver deletes it and closes, the sender waits up to 5 s for that.                                         |
 
 These move jobs, `H` is the host and `D` the device:
 
@@ -485,7 +494,8 @@ The name is only this machine's name for the peer, `rename` changes it here and 
 | `error`       | Means                                                                  |
 |---------------|------------------------------------------------------------------------|
 | `unreachable` | Couldn't connect, or no answer in 10 s.                                |
-| `version`     | The other side has another major version.                              |
+| `too_old`     | The other side's version is too old for this one, see Versions.        |
+| `too_new`     | This one is too old for the other side.                                |
 | `not_open`    | No pairing window open on the device.                                  |
 | `busy`        | The device is pairing with another host, or just said no to a request. |
 | `wrong_code`  | The code or the tag didn't match.                                      |

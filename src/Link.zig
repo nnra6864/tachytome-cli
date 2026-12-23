@@ -416,6 +416,7 @@ pub fn handle(link: *Link, session: *Session, message: Session.Message) !void {
             link.update.profile = status.profile;
             link.update.last_seen = Io.Clock.real.now(io).toSeconds();
             link.update.is_unreachable = false;
+            link.update.version_issue = null;
             link.changed = true;
         },
         .rtt_ms => |rtt_ms| {
@@ -610,7 +611,13 @@ fn lost(link: *Link, reason: anyerror) void {
     const state: Devices.RemoteState = if (reason == error.UnknownKey) .unpaired else .offline;
     // A connection that just dropped gets a redial before the device counts as unreachable.
     const is_unreachable = !link.opened and state == .offline;
-    if (link.update.state == state and link.update.rtt_ms == null and link.update.is_unreachable == is_unreachable) return;
+    const issue: ?Devices.VersionIssue = switch (reason) {
+        error.PeerTooOld => .too_old,
+        error.PeerTooNew => .too_new,
+        else => null,
+    };
+    if (link.update.state == state and link.update.rtt_ms == null and link.update.is_unreachable == is_unreachable and link.update.version_issue == issue) return;
+    link.update.version_issue = issue;
     link.update.is_unreachable = is_unreachable;
     link.update.state = state;
     link.update.rtt_ms = null;

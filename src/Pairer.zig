@@ -204,7 +204,8 @@ fn failure(kind: pairing_file.Error, reason: anyerror) Result {
 fn errorKind(err: anyerror) pairing_file.Error {
     return switch (err) {
         error.Timeout => .unreachable_host,
-        error.VersionMismatch => .version,
+        error.PeerTooOld => .too_old,
+        error.PeerTooNew => .too_new,
         error.NotOpen => .not_open,
         error.Busy => .busy,
         error.WrongCode => .wrong_code,

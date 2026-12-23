@@ -144,12 +144,8 @@ fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, in_dir: Io.Dir, start_s: i6
                     return 0;
                 },
                 .failed => |reason| {
-                    if (std.mem.eql(u8, reason, @tagName(pairing_file.Error.off))) {
-                        try say(io, "Not paired: remote is off, turn it on with: tachytome remote on\n");
-                        return failed_exit_code;
-                    }
-                    var buf: [128]u8 = undefined;
-                    try say(io, try std.fmt.bufPrint(&buf, "Not paired: {s}\n", .{reason}));
+                    var buf: [192]u8 = undefined;
+                    try say(io, try std.fmt.bufPrint(&buf, "Not paired: {s}\n", .{pairing_file.describe(reason)}));
                     return failed_exit_code;
                 },
             }

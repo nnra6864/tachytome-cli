@@ -46,6 +46,8 @@ const Shown = struct {
         name: []const u8,
         address: ?[]const u8 = null,
         state: []const u8,
+        version: ?[]const u8 = null,
+        warning: ?[]const u8 = null,
     },
 };
 
@@ -97,12 +99,7 @@ const Command = struct {
                 try c.say("Not added: another device is called {s}, remove it first with: tachytome remove {s}\n", .{ taken.name, taken.name });
                 return failed_exit_code;
             }
-            const reason = last.@"error" orelse "failed";
-            if (std.mem.eql(u8, reason, @tagName(pairing_file.Error.off))) {
-                try c.say("Not added: remote is off, turn it on with: tachytome remote on\n", .{});
-            } else {
-                try c.say("Not added: {s}\n", .{reason});
-            }
+            try c.say("Not added: {s}\n", .{pairing_file.describe(last.@"error" orelse "failed")});
             return failed_exit_code;
         }
         try c.say("Not added: no answer\n", .{});
@@ -134,7 +131,13 @@ const Command = struct {
         var width: usize = 0;
         for (shown.devices) |device| width = @max(width, device.name.len);
         for (shown.devices) |device| {
-            try c.say("{[name]s: <[width]}  {[state]s}\n", .{ .name = device.name, .width = width, .state = device.state });
+            const warning = device.warning orelse "";
+            try c.say("{[name]s: <[width]}  {[state]s: <8}  {[more]s}\n", .{
+                .name = device.name,
+                .width = width,
+                .state = device.state,
+                .more = if (warning.len == 0) device.version orelse "" else pairing_file.describe(warning),
+            });
         }
         return 0;
     }

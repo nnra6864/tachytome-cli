@@ -80,13 +80,13 @@ timing: Timing = .{},
 /// The host's side: version hello, kind and key id, then the handshake. `reader` and `writer` must outlive
 /// the session. Has no time limit of its own.
 pub fn dial(gpa: Allocator, io: Io, reader: *Io.Reader, writer: *Io.Writer, own_name: []const u8, psk: [keys.psk_length]u8) !Session {
-    try Channel.dialHello(reader, writer);
+    const hello = try Channel.dialHello(reader, writer);
     const key_id = keys.id(psk);
     try writer.writeByte(constants.session_kind);
     try writer.writeAll(&key_id);
     try writeName(writer, own_name);
     try writer.flush();
-    switch (@as(Answer, @fromBackingInt(try reader.takeByte()))) {
+    switch (@as(Answer, @fromBackingInt(reader.takeByte() catch |e| return hello.explain(e)))) {
         .go_on => {},
         .unknown_key => return error.UnknownKey,
         _ => return error.BadAnswer,
@@ -453,7 +453,7 @@ const TestLink = struct {
     fn acceptDevice(link: *TestLink) anyerror!void {
         const reader = &link.device.reader.interface;
         const writer = &link.device.writer.interface;
-        try Channel.acceptHello(reader, writer);
+        _ = try Channel.acceptHello(reader, writer);
         try std.testing.expectEqual(constants.session_kind, try reader.takeByte());
         link.device.session = try accept(std.testing.allocator, std.testing.io, reader, writer, "device", link.tmp.dir, &link.peer);
         link.device.session.timing = quick;

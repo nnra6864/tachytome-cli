@@ -20,6 +20,7 @@ const Wire = struct {
 
 const WireProfile = struct {
     id: []const u8 = "",
+    version: []const u8 = "",
     /// Only a farm has it.
     machines: ?[]const WireMachine = null,
 };
@@ -37,6 +38,8 @@ const WireMachine = struct {
 pub const Profile = struct {
     /// Its install id in hex, empty before 0.0.7.
     id: []const u8 = "",
+    /// Its daemon's version, empty before 0.0.7.
+    version: []const u8 = "",
     /// Null for a device that renders its jobs itself.
     machines: ?[]const Machine = null,
     memory: ArenaAllocator.State = .init,
@@ -76,6 +79,7 @@ pub fn render(gpa: Allocator, room: Guests.Room, caps: Capabilities, profile: Pr
         .encoders = caps.encoders,
         .features = caps.features,
         .id = profile.id,
+        .version = profile.version,
         .machines = machines,
     }, .{});
 }
@@ -96,7 +100,7 @@ pub fn parse(gpa: Allocator, text: []const u8) !Status {
     return .{
         .room = .{ .busy = wire.busy, .paused = wire.paused, .slots = wire.slots },
         .caps = .{ .ffmpeg = wire.ffmpeg, .encoders = wire.encoders, .features = wire.features, .memory = arena.state },
-        .profile = .{ .id = more.id, .machines = machines, .memory = profile_arena.state },
+        .profile = .{ .id = more.id, .version = more.version, .machines = machines, .memory = profile_arena.state },
     };
 }
 
@@ -104,7 +108,7 @@ test "a status round trips, also before ffmpeg was probed" {
     const gpa = std.testing.allocator;
     const full: Capabilities = .{ .ffmpeg = "8.0", .encoders = &.{ "libx264", "aac" }, .features = &.{"setts"} };
     const machines = [_]Machine{ .{ .id = "w", .via = &.{"f"}, .free = true, .caps = full }, .{ .id = "" } };
-    const farm: Profile = .{ .id = "me", .machines = &machines };
+    const farm: Profile = .{ .id = "me", .version = "0.0.7", .machines = &machines };
     for ([_]Capabilities{ full, .{} }, [_]Guests.Room{ .{ .busy = true, .paused = true }, .{ .busy = false, .paused = false, .slots = 3 } }, [_]Profile{ .{}, farm }) |caps, room, profile| {
         const text = try render(gpa, room, caps, profile);
         defer gpa.free(text);
@@ -114,6 +118,7 @@ test "a status round trips, also before ffmpeg was probed" {
         try std.testing.expectEqual(room, status.room);
         try std.testing.expect(caps.eql(status.caps));
         try std.testing.expectEqualStrings(profile.id, status.profile.id);
+        try std.testing.expectEqualStrings(profile.version, status.profile.version);
         try std.testing.expectEqual(profile.isFarm(), status.profile.isFarm());
         if (profile.machines) |list| try std.testing.expect(Machine.eqlAll(list, status.profile.machines.?));
     }

@@ -4,11 +4,12 @@ const std = @import("std");
 const atomic_file = @import("atomic_file.zig");
 const constants = @import("constants.zig");
 const pausing = @import("pausing.zig");
+const own_version = @import("version.zig");
 
 const Io = std.Io;
 
 /// Large enough for any status line.
-pub const buffer_size = 224;
+pub const buffer_size = 256;
 
 /// What this machine is doing.
 pub const Doing = struct {
@@ -24,8 +25,8 @@ pub const Doing = struct {
 pub fn format(buf: []u8, pid: u32, port: u16, beat: i64, doing: Doing) ![]const u8 {
     return std.fmt.bufPrint(
         buf,
-        "{{\"version\":{d},\"pid\":{d},\"port\":{d},\"beat\":{d},\"rendering\":{},\"guest\":{},\"pause\":\"{t}\",\"queue_paused\":{}}}\n",
-        .{ constants.status_version, pid, port, beat, doing.is_rendering, doing.has_guest, doing.pause, doing.is_queue_paused },
+        "{{\"version\":{d},\"pid\":{d},\"port\":{d},\"beat\":{d},\"rendering\":{},\"guest\":{},\"pause\":\"{t}\",\"queue_paused\":{},\"release\":\"{s}\"}}\n",
+        .{ constants.status_version, pid, port, beat, doing.is_rendering, doing.has_guest, doing.pause, doing.is_queue_paused, own_version.current },
     );
 }
 
@@ -61,7 +62,7 @@ pub fn remove(io: Io, dir: Io.Dir) !void {
 test "format gives the documented fields" {
     var buf: [buffer_size]u8 = undefined;
     const json = try format(&buf, 4242, constants.default_port, 1_700_000_000, .{ .is_rendering = true, .has_guest = true, .pause = .when_done, .is_queue_paused = true });
-    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":4242,\"port\":23800,\"beat\":1700000000,\"rendering\":true,\"guest\":true,\"pause\":\"when_done\",\"queue_paused\":true}\n", json);
+    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":4242,\"port\":23800,\"beat\":1700000000,\"rendering\":true,\"guest\":true,\"pause\":\"when_done\",\"queue_paused\":true,\"release\":\"" ++ own_version.current ++ "\"}\n", json);
     try std.testing.expectEqual(Running{ .pid = 4242, .doing = .{ .is_rendering = true, .has_guest = true, .pause = .when_done, .is_queue_paused = true } }, running(std.testing.allocator, json, 1_700_000_000));
     _ = try format(&buf, std.math.maxInt(u32), std.math.maxInt(u16), std.math.maxInt(i64), .{ .pause = .when_done });
 }
@@ -74,7 +75,7 @@ test "write replaces the file and remove deletes it" {
     try write(io, tmp.dir, 1, 5000, 102, .{});
     var buf: [buffer_size]u8 = undefined;
     const content = try tmp.dir.readFile(io, constants.status_name, &buf);
-    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":1,\"port\":5000,\"beat\":102,\"rendering\":false,\"guest\":false,\"pause\":\"off\",\"queue_paused\":false}\n", content);
+    try std.testing.expectEqualStrings("{\"version\":1,\"pid\":1,\"port\":5000,\"beat\":102,\"rendering\":false,\"guest\":false,\"pause\":\"off\",\"queue_paused\":false,\"release\":\"" ++ own_version.current ++ "\"}\n", content);
     try remove(io, tmp.dir);
     try remove(io, tmp.dir);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, constants.status_name, .{}));

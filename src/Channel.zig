@@ -16,8 +16,37 @@ const frame_scratch_length = constants.frame_max_bytes + Noise.tag_length;
 const magic = constants.wire_magic;
 const hello_length = magic.len + 2;
 
-/// What either side of this version sends first.
-pub const hello_bytes: [hello_length]u8 = (magic ++ std.mem.toBytes(std.mem.nativeToLittle(u16, constants.protocol_version))).*;
+/// The wire versions a daemon speaks.
+pub const Range = struct {
+    oldest: u16 = constants.oldest_protocol_version,
+    newest: u16 = constants.protocol_version,
+};
+
+/// The versions both sides said.
+pub const Hello = struct {
+    dialer: u16,
+    listener: u16,
+
+    /// The one both speak.
+    pub fn common(hello: Hello) u16 {
+        return @min(hello.dialer, hello.listener);
+    }
+
+    /// Call it with an error of the dialer's first read after the hello: a newer listener that doesn't speak our
+    /// version anymore closes right then.
+    pub fn explain(hello: Hello, err: anytype) (@TypeOf(err) || Error) {
+        const is_closed = switch (@as(anyerror, err)) {
+            error.EndOfStream, error.ReadFailed => true,
+            else => false,
+        };
+        return if (is_closed and hello.listener > hello.dialer) error.PeerTooNew else err;
+    }
+
+    /// What was sent, the dialer's first, for a transcript.
+    pub fn bytes(hello: Hello) [2 * hello_length]u8 {
+        return helloBytes(hello.dialer) ++ helloBytes(hello.listener);
+    }
+};
 
 const length_prefix = u32;
 const no_ad = "";
@@ -25,7 +54,9 @@ const no_ad = "";
 /// What the version exchange and the framing can fail with, besides reader, writer and Noise errors.
 pub const Error = error{
     BadMagic,
-    VersionMismatch,
+    /// It doesn't speak any version this one does.
+    PeerTooOld,
+    PeerTooNew,
     BadFrameLength,
     FrameTooLarge,
     BufferTooSmall,
@@ -109,31 +140,38 @@ pub fn deinit(ch: *Channel) void {
 }
 
 /// The dialer's version exchange that starts every connection, before a session or a pairing.
-pub fn dialHello(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
-    return dialHelloVersion(reader, writer, constants.protocol_version);
+pub fn dialHello(reader: *std.Io.Reader, writer: *std.Io.Writer) !Hello {
+    return dialHelloVersion(reader, writer, .{});
 }
 
 /// The listener's version exchange, it answers with its own version before comparing.
-pub fn acceptHello(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
-    return acceptHelloVersion(reader, writer, constants.protocol_version);
+pub fn acceptHello(reader: *std.Io.Reader, writer: *std.Io.Writer) !Hello {
+    return acceptHelloVersion(reader, writer, .{});
 }
 
-fn dialHelloVersion(reader: *std.Io.Reader, writer: *std.Io.Writer, version: u16) !void {
-    try writeHello(writer, version);
-    if (try readHello(reader) != version) return error.VersionMismatch;
+fn dialHelloVersion(reader: *std.Io.Reader, writer: *std.Io.Writer, own: Range) !Hello {
+    try writeHello(writer, own.newest);
+    const listener = try readHello(reader);
+    if (listener < own.oldest) return error.PeerTooOld;
+    return .{ .dialer = own.newest, .listener = listener };
 }
 
-fn acceptHelloVersion(reader: *std.Io.Reader, writer: *std.Io.Writer, version: u16) !void {
-    const peer_version = try readHello(reader);
-    // Answer before comparing, so a dialer with another version learns ours.
-    try writeHello(writer, version);
-    if (peer_version != version) return error.VersionMismatch;
+fn acceptHelloVersion(reader: *std.Io.Reader, writer: *std.Io.Writer, own: Range) !Hello {
+    const dialer = try readHello(reader);
+    // Answer before comparing, so a dialer that is too old learns why.
+    try writeHello(writer, own.newest);
+    if (dialer < own.oldest) return error.PeerTooOld;
+    return .{ .dialer = dialer, .listener = own.newest };
 }
 
 fn writeHello(writer: *std.Io.Writer, version: u16) !void {
-    try writer.writeAll(magic);
-    try writer.writeInt(u16, version, .little);
+    try writer.writeAll(&helloBytes(version));
     try writer.flush();
+}
+
+/// What a side whose newest version is `version` sends first.
+pub fn helloBytes(version: u16) [hello_length]u8 {
+    return (magic ++ std.mem.toBytes(std.mem.nativeToLittle(u16, version))).*;
 }
 
 fn readHello(reader: *std.Io.Reader) !u16 {
@@ -215,12 +253,12 @@ const Link = struct {
     }
 
     fn dial(link: *Link) !Channel {
-        try dialHello(&link.client_reader.interface, &link.client_writer.interface);
+        _ = try dialHello(&link.client_reader.interface, &link.client_writer.interface);
         return initiate(link.io, &link.client_reader.interface, &link.client_writer.interface, link.client_scratch, test_prologue, test_psk);
     }
 
     fn accept(link: *Link) !Channel {
-        try acceptHello(&link.server_reader.interface, &link.server_writer.interface);
+        _ = try acceptHello(&link.server_reader.interface, &link.server_writer.interface);
         return respond(link.io, &link.server_reader.interface, &link.server_writer.interface, link.server_scratch, test_prologue, test_psk);
     }
 };
@@ -261,13 +299,6 @@ fn stopEcho(link: *Link, echo: *Echo, thread: std.Thread) void {
     std.testing.allocator.free(echo.buffer);
 }
 
-fn helloBytes(version: u16) [hello_length]u8 {
-    var bytes: [hello_length]u8 = undefined;
-    @memcpy(bytes[0..magic.len], magic);
-    std.mem.writeInt(u16, bytes[magic.len..][0..2], version, .little);
-    return bytes;
-}
-
 fn memoryChannels(
     out_a: *std.Io.Writer,
     out_b: *std.Io.Writer,
@@ -302,21 +333,39 @@ test "a dialer and a listener with the same version agree" {
     try std.testing.expectEqual(error.EndOfStream, echo.err.?);
 }
 
-test "a listener with another version answers first and both ends report a mismatch" {
-    const dialer_hello = helloBytes(2);
-    var reader: std.Io.Reader = .fixed(&dialer_hello);
-    var out: [64]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&out);
-    const result = acceptHelloVersion(&reader, &writer, 1);
-    try std.testing.expectError(error.VersionMismatch, result);
-    try std.testing.expectEqualSlices(u8, &helloBytes(1), writer.buffered());
-
-    const listener_hello = helloBytes(1);
-    var reader2: std.Io.Reader = .fixed(&listener_hello);
-    var writer2: std.Io.Writer = .fixed(&out);
-    const result2 = dialHelloVersion(&reader2, &writer2, 2);
-    try std.testing.expectError(error.VersionMismatch, result2);
-    try std.testing.expectEqualSlices(u8, &helloBytes(2), writer2.buffered());
+test "two versions meet at the older one, one that is too old is told" {
+    const cases = [_]struct { dialer: Range, listener: Range, common: ?u16 }{
+        .{ .dialer = .{ .oldest = 1, .newest = 1 }, .listener = .{ .oldest = 1, .newest = 3 }, .common = 1 },
+        .{ .dialer = .{ .oldest = 2, .newest = 4 }, .listener = .{ .oldest = 1, .newest = 3 }, .common = 3 },
+        .{ .dialer = .{ .oldest = 1, .newest = 1 }, .listener = .{ .oldest = 2, .newest = 3 }, .common = null },
+        .{ .dialer = .{ .oldest = 2, .newest = 3 }, .listener = .{ .oldest = 1, .newest = 1 }, .common = null },
+    };
+    for (cases) |case| {
+        const dialer_hello = helloBytes(case.dialer.newest);
+        const listener_hello = helloBytes(case.listener.newest);
+        var out: [64]u8 = undefined;
+        var reader: std.Io.Reader = .fixed(&dialer_hello);
+        var writer: std.Io.Writer = .fixed(&out);
+        const accepted = acceptHelloVersion(&reader, &writer, case.listener);
+        try std.testing.expectEqualSlices(u8, &listener_hello, writer.buffered());
+        reader = .fixed(&listener_hello);
+        writer = .fixed(&out);
+        const dialed = dialHelloVersion(&reader, &writer, case.dialer);
+        try std.testing.expectEqualSlices(u8, &dialer_hello, writer.buffered());
+        if (case.common) |common| {
+            try std.testing.expectEqual(common, (try accepted).common());
+            try std.testing.expectEqualSlices(u8, &(try accepted).bytes(), &(try dialed).bytes());
+        } else if (case.dialer.newest < case.listener.newest) {
+            try std.testing.expectError(error.PeerTooOld, accepted);
+            const hello = try dialed;
+            try std.testing.expectEqual(error.PeerTooNew, hello.explain(error.EndOfStream));
+            try std.testing.expectEqual(error.Canceled, hello.explain(error.Canceled));
+        } else {
+            try std.testing.expectError(error.PeerTooOld, dialed);
+        }
+    }
+    const same: Hello = .{ .dialer = 1, .listener = 1 };
+    try std.testing.expectEqual(error.EndOfStream, same.explain(error.EndOfStream));
 }
 
 test "a connection that does not start with the magic is refused" {

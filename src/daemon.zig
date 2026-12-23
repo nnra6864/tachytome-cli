@@ -238,7 +238,7 @@ fn publish(gpa: std.mem.Allocator, hub: *const Hub, parts: Parts) void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const machines = farm.machinesOf(arena.allocator(), hub, parts.own_id) catch |e| return log.err("cannot tell the hosts what this machine can do: {t}", .{e});
-    parts.pairing.publish(hub.devices.offered(), .{ .id = parts.own_id, .machines = machines });
+    parts.pairing.publish(hub.devices.offered(), .{ .id = parts.own_id, .version = version.current, .machines = machines });
 }
 
 /// Pairing and the connections to devices, which follow the list and the keys.

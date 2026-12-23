@@ -90,6 +90,7 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Pausing the queue from a terminal, `P` or `tachytome pause-queue`.
 - [x] Options for machines without mpv, `tachytome set`: whether a farm renders too, what a restart does with the jobs of hosts.
 - [x] Farms behind farms, and hosts that are devices of their own farm.
+- [x] Machines of different versions work together, what is too far apart says which side to update.
 
 ## Loose ends
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.

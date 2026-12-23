@@ -203,10 +203,10 @@ fn dialFlipping(
     flip: ?usize,
 ) Error!Paired {
     if (!validName(own_name)) return error.BadName;
-    try Channel.dialHello(reader, writer);
+    const hello = try Channel.dialHello(reader, writer);
     try writer.writeByte(constants.pair_kind);
     try writer.flush();
-    try readStatus(reader);
+    readStatus(reader) catch |e| return hello.explain(e);
 
     var sid: [sid_length]u8 = undefined;
     io.random(&sid);
@@ -365,7 +365,7 @@ const Device = struct {
     fn serve(device: *Device) !void {
         const reader = &device.link.server_reader.interface;
         const writer = &device.link.server_writer.interface;
-        try Channel.acceptHello(reader, writer);
+        _ = try Channel.acceptHello(reader, writer);
         if (try reader.takeByte() != constants.pair_kind) return error.WrongKind;
         var accepted = try accept(device.link.io, reader, writer, device.window, "device", &device.used);
         defer accepted.deinit();

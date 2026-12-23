@@ -171,7 +171,7 @@ fn serve(listener: *Listener, io: Io, stream: Io.net.Stream, slot: usize) void {
 
 /// Hello and kind, then a whole pairing, or what `next` goes on with.
 fn begin(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer, next: *Next) anyerror!void {
-    try Channel.acceptHello(reader, writer);
+    const hello = try Channel.acceptHello(reader, writer);
     switch (try reader.takeByte()) {
         constants.pair_kind => try listener.pair(io, reader, writer),
         constants.session_kind => {
@@ -184,7 +184,7 @@ fn begin(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer, ne
             const free = listener.ask.claim(io, true, Io.Clock.awake.now(io).toMilliseconds());
             if (free) next.* = .{ .request = null };
             var agreed: asking.Agreed = undefined;
-            try asking.accept(io, reader, writer, free, listener.own_name, &agreed);
+            try asking.accept(io, reader, writer, hello, free, listener.own_name, &agreed);
             next.* = .{ .request = agreed };
         },
         else => return error.BadKind,
@@ -281,7 +281,7 @@ const TestClient = struct {
 
     /// Whether the listener answers its hello instead of closing.
     fn isAnswered(client: *TestClient) bool {
-        Channel.dialHello(&client.reader.interface, &client.writer.interface) catch return false;
+        _ = Channel.dialHello(&client.reader.interface, &client.writer.interface) catch return false;
         return true;
     }
 };

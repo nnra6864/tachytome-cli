@@ -44,21 +44,22 @@ pub const Agreed = struct {
     }
 };
 
-/// Both public keys and names, the host's first.
+/// Both public keys, names and versions, the host's first.
 const Sides = struct {
     ea: [X25519.public_length]u8,
     eb: [X25519.public_length]u8,
     host: []const u8,
     device: []const u8,
+    hello: Channel.Hello,
 };
 
 /// The host's side up to the number: version hello, kind and the keys.
 pub fn dial(io: Io, reader: *Io.Reader, writer: *Io.Writer, own_name: []const u8, agreed: *Agreed) Error!void {
     if (!pairing.validName(own_name)) return error.BadName;
-    try Channel.dialHello(reader, writer);
+    const hello = try Channel.dialHello(reader, writer);
     try writer.writeByte(constants.ask_kind);
     try writer.flush();
-    try pairing.readStatus(reader);
+    pairing.readStatus(reader) catch |e| return hello.explain(e);
 
     var pair = X25519.KeyPair.generate(io);
     defer secureZero(u8, &pair.secret_key);
@@ -75,14 +76,14 @@ pub fn dial(io: Io, reader: *Io.Reader, writer: *Io.Writer, own_name: []const u8
     try writer.flush();
 
     const nb = try pairing.readFixed(reader, nonce_length);
-    const sides: Sides = .{ .ea = pair.public_key, .eb = eb, .host = own_name, .device = agreed.name() };
+    const sides: Sides = .{ .ea = pair.public_key, .eb = eb, .host = own_name, .device = agreed.name(), .hello = hello };
     if (!std.mem.eql(u8, &promised, &commit(&sides, &nb))) return error.BadCommit;
     try settle(agreed, &sides, &na, &nb, pair.secret_key, eb);
 }
 
-/// The device's side up to the number, called once the listener ran `Channel.acceptHello` and read
-/// `constants.ask_kind`. Sends the status, not `free` is `Busy`.
-pub fn accept(io: Io, reader: *Io.Reader, writer: *Io.Writer, free: bool, own_name: []const u8, agreed: *Agreed) Error!void {
+/// The device's side up to the number, called once the listener ran `Channel.acceptHello`, which gave
+/// `hello`, and read `constants.ask_kind`. Sends the status, not `free` is `Busy`.
+pub fn accept(io: Io, reader: *Io.Reader, writer: *Io.Writer, hello: Channel.Hello, free: bool, own_name: []const u8, agreed: *Agreed) Error!void {
     if (!free) return pairing.refuse(writer, .busy, error.Busy);
     if (!pairing.validName(own_name)) return error.BadName;
     try writer.writeByte(@backingInt(pairing.Status.go_on));
@@ -94,7 +95,7 @@ pub fn accept(io: Io, reader: *Io.Reader, writer: *Io.Writer, free: bool, own_na
     defer secureZero(u8, &pair.secret_key);
     var nb: Nonce = undefined;
     io.random(&nb);
-    const sides: Sides = .{ .ea = ea, .eb = pair.public_key, .host = agreed.name(), .device = own_name };
+    const sides: Sides = .{ .ea = ea, .eb = pair.public_key, .host = agreed.name(), .device = own_name, .hello = hello };
     try pairing.writeField(writer, &pair.public_key);
     try pairing.writeField(writer, own_name);
     try pairing.writeField(writer, &commit(&sides, &nb));
@@ -237,12 +238,11 @@ fn commit(sides: *const Sides, nb: *const Nonce) [Sha256.digest_length]u8 {
     return digest;
 }
 
-/// `T`. Both hellos are the same bytes, other versions never get here.
+/// `T`.
 fn transcriptOf(sides: *const Sides, na: *const Nonce, nb: *const Nonce) Transcript {
     var hash = Sha512.init(.{});
     hash.update(constants.ask_transcript_label);
-    hash.update(&Channel.hello_bytes);
-    hash.update(&Channel.hello_bytes);
+    hash.update(&sides.hello.bytes());
     addSides(&hash, sides);
     addField(&hash, na);
     addField(&hash, nb);
@@ -282,7 +282,7 @@ fn keyOf(shared: *const [X25519.shared_length]u8, transcript: *const Transcript)
 }
 
 test "the commitment, the transcript, the number and the key match an independent implementation" {
-    const sides: Sides = .{ .ea = @splat(1), .eb = @splat(2), .host = "desktop", .device = "laptop" };
+    const sides: Sides = .{ .ea = @splat(1), .eb = @splat(2), .host = "desktop", .device = "laptop", .hello = .{ .dialer = 1, .listener = 1 } };
     const na: Nonce = @splat(3);
     const nb: Nonce = @splat(4);
     try std.testing.expectEqualStrings("2c802cc3ee4b484d062c085c3e3960bd8fe317e67e9a4c91d83814b7a1d8abe3", &std.fmt.bytesToHex(commit(&sides, &nb), .lower));
@@ -295,7 +295,7 @@ test "the commitment, the transcript, the number and the key match an independen
 /// What a device that is up to the number sends, for `dial`.
 fn deviceScript(buffer: []u8, eb: [32]u8, promised: [32]u8, nb: Nonce) ![]const u8 {
     var out: Io.Writer = .fixed(buffer);
-    try out.writeAll(&Channel.hello_bytes);
+    try out.writeAll(&Channel.helloBytes(constants.protocol_version));
     try out.writeByte(@backingInt(pairing.Status.go_on));
     try pairing.writeField(&out, &eb);
     try pairing.writeField(&out, "device");
@@ -324,7 +324,7 @@ test "a public key that gives an all zero secret is refused" {
     var output: [512]u8 = undefined;
     var writer: Io.Writer = .fixed(&output);
     var agreed: Agreed = undefined;
-    try std.testing.expectError(error.IdentityElement, accept(std.testing.io, &reader, &writer, true, "device", &agreed));
+    try std.testing.expectError(error.IdentityElement, accept(std.testing.io, &reader, &writer, .{ .dialer = 1, .listener = 1 }, true, "device", &agreed));
 }
 
 test "a taken request answers busy before anything else" {
@@ -332,6 +332,6 @@ test "a taken request answers busy before anything else" {
     var output: [8]u8 = undefined;
     var writer: Io.Writer = .fixed(&output);
     var agreed: Agreed = undefined;
-    try std.testing.expectError(error.Busy, accept(std.testing.io, &reader, &writer, false, "device", &agreed));
+    try std.testing.expectError(error.Busy, accept(std.testing.io, &reader, &writer, .{ .dialer = 1, .listener = 1 }, false, "device", &agreed));
     try std.testing.expectEqualSlices(u8, &.{@backingInt(pairing.Status.busy)}, writer.buffered());
 }

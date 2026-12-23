@@ -217,8 +217,12 @@ pub const orphan_check_ms: i64 = 50;
 /// How often a probe command checks whether the daemon is stopping.
 pub const probe_stop_check_ms: i64 = 100;
 
-/// Wire protocol version two daemons compare before anything is encrypted.
+/// Newest wire protocol this version speaks. Two daemons use the older one of theirs, new fields and message types
+/// need no new version, only what an older one would get wrong.
 pub const protocol_version: u16 = 1;
+
+/// Oldest wire protocol this version still speaks. Raise it only with a breaking change.
+pub const oldest_protocol_version: u16 = 1;
 
 /// Written first on every connection, followed by the version as `u16` LE.
 pub const wire_magic = "tachytome";

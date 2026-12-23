@@ -259,11 +259,12 @@ pub fn publish(hosts: *Hosts, caps: Capabilities, profile: device_status.Profile
     var arena: std.heap.ArenaAllocator = .init(hosts.gpa);
     errdefer arena.deinit();
     const id = try arena.allocator().dupe(u8, profile.id);
+    const version = try arena.allocator().dupe(u8, profile.version);
     const machines = if (profile.machines) |list| try Machine.cloneAll(list, arena.allocator()) else null;
     hosts.caps.deinit(hosts.gpa);
     hosts.caps = caps_copy;
     hosts.profile.deinit(hosts.gpa);
-    hosts.profile = .{ .id = id, .machines = machines, .memory = arena.state };
+    hosts.profile = .{ .id = id, .version = version, .machines = machines, .memory = arena.state };
     hosts.generation += 1;
 }
 

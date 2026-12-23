@@ -11,7 +11,17 @@ const Io = std.Io;
 pub const buffer_size = 4096;
 
 /// Why an attempt failed. `off` is remote turned off here. `name_taken` did not really: the key is there, but its name has another, see `Taken`.
-pub const Error = enum { unreachable_host, version, not_open, busy, wrong_code, name_taken, declined, expired, lost, off, failed };
+pub const Error = enum { unreachable_host, too_old, too_new, not_open, busy, wrong_code, name_taken, declined, expired, lost, off, failed };
+
+/// What the terminal says about the `error` of an attempt.
+pub fn describe(reason: []const u8) []const u8 {
+    return switch (std.meta.stringToEnum(Error, reason) orelse return reason) {
+        .off => "remote is off, turn it on with: tachytome remote on",
+        .too_old => "its tachytome is too old for this one, update it there",
+        .too_new => "its tachytome is too new for this one, update this one with: tachytome update",
+        else => reason,
+    };
+}
 
 /// A pairing request both users are being asked about. `address` is null for one that came in.
 pub const Request = struct {
@@ -176,4 +186,11 @@ test "write replaces the file" {
     var buf: [buffer_size]u8 = undefined;
     const content = try tmp.dir.readFile(io, constants.pairing_name, &buf);
     try std.testing.expectEqualStrings("{\"version\":1,\"code\":null,\"until\":null,\"request\":null,\"taken\":null,\"last\":null}\n", content);
+}
+
+test "versions that don't go together say which side to update" {
+    try std.testing.expect(std.mem.find(u8, describe("too_old"), "update it there") != null);
+    try std.testing.expect(std.mem.find(u8, describe("too_new"), "tachytome update") != null);
+    try std.testing.expectEqualStrings("busy", describe("busy"));
+    try std.testing.expectEqualStrings("from the future", describe("from the future"));
 }
