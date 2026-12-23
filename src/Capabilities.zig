@@ -47,6 +47,25 @@ pub fn build(gpa: Allocator, outputs: Outputs, tester: anytype) (Allocator.Error
     return .{ .ffmpeg = text, .encoders = encoders.items, .features = found.items, .memory = arena.state };
 }
 
+/// A copy that owns its memory, free it with `deinit`.
+pub fn clone(src: Capabilities, gpa: Allocator) Allocator.Error!Capabilities {
+    var arena = ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    return .{
+        .ffmpeg = if (src.ffmpeg) |text| try a.dupe(u8, text) else null,
+        .encoders = try dupeStrings(a, src.encoders),
+        .features = try dupeStrings(a, src.features),
+        .memory = arena.state,
+    };
+}
+
+fn dupeStrings(arena: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
+    const copy = try arena.alloc([]const u8, list.len);
+    for (list, copy) |from, *to| to.* = try arena.dupe(u8, from);
+    return copy;
+}
+
 /// True when both hold the same version, encoders and features.
 pub fn eql(a: Capabilities, b: Capabilities) bool {
     if ((a.ffmpeg == null) != (b.ffmpeg == null)) return false;

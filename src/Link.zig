@@ -386,7 +386,7 @@ pub fn handle(link: *Link, session: *Session, message: Session.Message) !void {
             defer link.mutex.unlock(io);
             if (link.update.caps) |*unread| unread.deinit(shared.gpa);
             link.update.caps = status.caps;
-            link.update.state = if (status.busy) .busy else .idle;
+            link.update.state = if (status.room.paused) .paused else if (status.room.busy) .busy else .idle;
             link.update.last_seen = Io.Clock.real.now(io).toSeconds();
             link.update.is_unreachable = false;
             link.changed = true;

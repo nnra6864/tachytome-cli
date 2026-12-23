@@ -32,7 +32,7 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
     const local_slot: schedule.Slot = .{
         .name = constants.local_device_name,
         .caps = hub.devices.local,
-        .free = local.isFree() and !hub.hasGuest(),
+        .free = hub.pause == .off and local.isFree() and !hub.hasGuest(),
     };
     targets[0] = null;
     slots[0] = local_slot;

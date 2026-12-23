@@ -18,13 +18,14 @@ const log = @import("log.zig");
 const own_name = @import("own_name.zig");
 const Pairing = @import("Pairing.zig");
 const pairing_file = @import("pairing_file.zig");
+const pausing = @import("pausing.zig");
 const Prober = @import("Prober.zig");
 const Queue = @import("Queue.zig");
 const recovery = @import("recovery.zig");
-const remote = @import("remote.zig");
 const signals = @import("signals.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
+const switch_file = @import("switch_file.zig");
 const version = @import("version.zig");
 
 const Io = std.Io;
@@ -105,7 +106,9 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     defer links.deinit();
     hub.links = &links;
     defer hub.links = null;
-    hub.setRemote(remote.read(io, dir));
+    hub.setRemote(switch_file.read(io, dir, constants.remote_name));
+    if (switch_file.read(io, dir, constants.pause_name)) try pausing.set(&hub, .on);
+    hub.pause_dirty = false;
     const dirs: Dirs = .{ .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
     mainLoop(io, init.gpa, dirs, &hub, .{
         .prober = &prober,
@@ -143,19 +146,19 @@ pub fn acquireLock(io: Io, dir: Io.Dir) !?Io.File {
 fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts) void {
     const pid = processId();
     var last_beat_ms: i64 = 0;
-    var was_rendering = false;
+    var was_doing: status.Doing = .{};
     var client_checks: ClientChecks = .{};
     var cuts: Cuts = .{};
     defer cuts.deinit(gpa);
     var first = true;
     while (!signals.stopRequested()) {
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
-        const is_rendering = hub.isRendering();
-        if (first or is_rendering != was_rendering or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
+        const doing: status.Doing = .{ .is_rendering = hub.isRendering(), .has_guest = hub.hasGuest(), .pause = hub.pause };
+        if (first or !std.meta.eql(doing, was_doing) or now_ms - last_beat_ms >= constants.beat_interval_s * 1000) {
             const unix = Io.Clock.real.now(io).toSeconds();
-            status.write(io, dirs.daemon, pid, parts.pairing.port, unix, is_rendering) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
+            status.write(io, dirs.daemon, pid, parts.pairing.port, unix, doing) catch |e| log.warn("could not write {s}: {t}", .{ constants.status_name, e });
             last_beat_ms = now_ms;
-            was_rendering = is_rendering;
+            was_doing = doing;
         }
         const unix_ms = Io.Clock.real.now(io).toMilliseconds();
         if (client_checks.isDue(now_ms, unix_ms)) checkClients(io, gpa, dirs.clients, hub, unix_ms);
@@ -167,7 +170,8 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         errands.poll(io, hub, parts.links, dirs.jobs, now_ms);
         dispatch.run(io, hub, parts.local, parts.links, dirs.jobs, now_ms);
         if (parts.guests.poll(now_ms, Io.Clock.real.now(io).toSeconds())) hub.devices_dirty = true;
-        if (first or hub.devices_dirty) parts.pairing.publish(hub.isRendering(), hub.devices.offered());
+        pausing.poll(hub);
+        if (first or hub.devices_dirty) parts.pairing.publish(hub.devices.offered());
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
@@ -290,7 +294,7 @@ fn takeRequests(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
     inbox.delete(io, dirs.in, names);
 }
 
-/// Writes `queue.json`, `devices.json` and `remote.json` when they changed, each once. A failed write is logged, the next change retries.
+/// Writes `queue.json`, `devices.json`, `remote.json` and `pause.json` when they changed, each once. A failed write is logged, the next change retries.
 pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     if (hub.queue_dirty) {
         hub.queue_dirty = false;
@@ -298,11 +302,16 @@ pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     }
     if (hub.remote_dirty) {
         hub.remote_dirty = false;
-        remote.write(io, dir, hub.remote) catch |e| log.warn("could not write {s}: {t}", .{ constants.remote_name, e });
+        saveSwitch(io, dir, constants.remote_name, hub.remote);
+    }
+    if (hub.pause_dirty) {
+        hub.pause_dirty = false;
+        // After a restart there is no render to wait for.
+        saveSwitch(io, dir, constants.pause_name, hub.pause != .off);
     }
     if (hub.devices_dirty) {
         hub.devices_dirty = false;
-        saveFile(io, dir, hub.gpa, constants.devices_name, hub.devices.render(hub.gpa, &hub.queue, hub.hasGuest()));
+        saveFile(io, dir, hub.gpa, constants.devices_name, hub.devices.render(hub.gpa, &hub.queue, .{ .has_guest = hub.hasGuest(), .is_paused = hub.pause == .on }));
     }
 }
 
@@ -313,6 +322,10 @@ fn saveFile(io: Io, dir: Io.Dir, gpa: std.mem.Allocator, name: []const u8, rende
     };
     defer gpa.free(text);
     atomic_file.write(io, dir, name, text) catch |e| log.warn("could not write {s}: {t}", .{ name, e });
+}
+
+fn saveSwitch(io: Io, dir: Io.Dir, name: []const u8, on: bool) void {
+    switch_file.write(io, dir, name, on) catch |e| log.warn("could not write {s}: {t}", .{ name, e });
 }
 
 /// `pairing.json` is removed on start and stop, so a code from a daemon that is gone never shows.

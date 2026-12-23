@@ -13,7 +13,18 @@ const windows = std.os.windows;
 const is_windows = builtin.os.tag == .windows;
 
 /// What the user did.
-pub const Event = enum { none, detach, interrupt, closed, @"resume" };
+pub const Event = enum {
+    none,
+    detach,
+    pause,
+    cancel,
+    wait,
+    escape,
+    interrupt,
+    closed,
+    /// It was suspended, this isn't a key.
+    @"resume",
+};
 
 const State = if (is_windows) windows.HANDLE else posix.termios;
 
@@ -101,13 +112,24 @@ fn readWindows(terminal: *const Terminal, timeout_ms: u31) Event {
     const key = records[0].event.key;
     // Shift and the like come without a character.
     if (key.down == 0 or key.char == 0) return .none;
-    return if (key.char == 'd') .detach else .none;
+    return keyEvent(key.char);
 }
 
-/// Only `d` detaches, not text with one in it, like a paste or what an arrow key sends.
+/// Only a key by itself counts, held or not, no text with it inside, like a paste or what an arrow key sends.
 fn eventOf(typed: []const u8) Event {
-    for (typed) |byte| if (byte != 'd') return .none;
-    return .detach;
+    if (!std.mem.allEqual(u8, typed, typed[0])) return .none;
+    return keyEvent(typed[0]);
+}
+
+fn keyEvent(char: u16) Event {
+    return switch (char) {
+        'd' => .detach,
+        'p' => .pause,
+        'c' => .cancel,
+        'w' => .wait,
+        std.ascii.control_code.esc => .escape,
+        else => .none,
+    };
 }
 
 // Also false when stdin isn't this process's terminal.
@@ -118,8 +140,10 @@ fn isInForeground() bool {
     return group == std.os.linux.getpgid(0);
 }
 
-test "d detaches, a paste or an arrow key doesn't" {
+test "a key does something, a paste or an arrow key doesn't" {
     try std.testing.expectEqual(.detach, eventOf("d"));
+    try std.testing.expectEqual(.pause, eventOf("pp"));
+    try std.testing.expectEqual(.escape, eventOf("\x1b"));
     try std.testing.expectEqual(.none, eventOf("q"));
     try std.testing.expectEqual(.none, eventOf("cd dir"));
     try std.testing.expectEqual(.none, eventOf("\x1b[D"));

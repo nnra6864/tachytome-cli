@@ -32,14 +32,15 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 
 ## Running
 
-| Command                      | Does                                                                                   |
-|------------------------------|----------------------------------------------------------------------------------------|
-| `tachytome`                  | In a terminal attaches, see Attaching. Else runs the daemon until stopped.             |
-| `tachytome --exit-when-idle` | Same, but exits after 60 s with no live client and no job left. What Tachytome starts. |
-| `tachytome pair`             | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.         |
-| `tachytome remote on\|off`   | Turns remote on or off, see Remote. For machines without mpv open.                     |
-| `tachytome update [address]` | Replaces it with the newest release, see Updating.                                     |
-| `tachytome version`          | Prints its version, `--version` too.                                                   |
+| Command                      | Does                                                                                                       |
+|------------------------------|------------------------------------------------------------------------------------------------------------|
+| `tachytome`                  | In a terminal attaches, see Attaching. Else runs the daemon until stopped.                                 |
+| `tachytome --exit-when-idle` | Same, but exits after 60 s with no live client and no job left. What Tachytome starts.                     |
+| `tachytome pair`             | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.                             |
+| `tachytome remote on\|off`   | Turns remote on or off, see Remote. For machines without mpv open.                                         |
+| `tachytome pause`            | Stops rendering on this machine, `pause-when-done` after the render it has, `resume` goes on, see Pausing. |
+| `tachytome update [address]` | Replaces it with the newest release, see Updating.                                                         |
+| `tachytome version`          | Prints its version, `--version` too.                                                                       |
 
 Tachytome starts `tachytome --exit-when-idle` in the background when no daemon runs.
 A plain `tachytome` started while an idle-exit one runs sends it `stay`, so it stops exiting when idle, and exits unless it's in a terminal.
@@ -50,11 +51,12 @@ Any other argument prints usage and exits 2.
 `tachytome` in a terminal starts a daemon in the background if none runs, sends `stay`, and shows the last 100 lines of `daemon.log` and every new one.
 The keys stay on the last line, under the log.
 
-| Does            | Then                                                                                               |
-|-----------------|----------------------------------------------------------------------------------------------------|
-| `d`             | Detaches, the daemon keeps running, also one that would have exited when idle.                     |
-| Terminal closes | Same.                                                                                              |
-| Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves. |
+| Does            | Then                                                                                                                                            |
+|-----------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
+| `d`             | Detaches, the daemon keeps running, also one that would have exited when idle.                                                                  |
+| `p`             | Pauses this machine or resumes it, see Pausing. While it renders for a host, asks: `c` gives that render back, `w` waits for it, Esc leaves it. |
+| Terminal closes | Same.                                                                                                                                           |
+| Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves.                                              |
 
 - Autostart, a job in a shell's background and redirected output are no terminal, the daemon runs right there.
 - If none can be started in the background it runs right there too, which prints why.
@@ -72,29 +74,30 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | macOS   | `~/Library/Application Support/tachytome`                    |
 | Windows | `%LOCALAPPDATA%\tachytome`                                   |
 
-| Path                    | Writer | What                                                                        |
-|-------------------------|--------|-----------------------------------------------------------------------------|
-| `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                               |
-| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`.    |
-| `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.       |
-| `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes. |
-| `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.  |
-| `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                           |
-| `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.    |
-| `daemon/id.json`        | daemon | This install's random id, see Ids.                                          |
-| `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                |
-| `daemon/source.json`    | both   | `version`, `url`, where the daemon was downloaded from, see Updating.       |
-| `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.             |
-| `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.           |
-| `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.     |
-| `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                  |
+| Path                    | Writer | What                                                                                       |
+|-------------------------|--------|--------------------------------------------------------------------------------------------|
+| `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                                              |
+| `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`, `guest`, `pause`. |
+| `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.                      |
+| `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes.                |
+| `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                 |
+| `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                                          |
+| `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.                   |
+| `daemon/id.json`        | daemon | This install's random id, see Ids.                                                         |
+| `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                               |
+| `daemon/pause.json`     | daemon | `version`, `on`, see Pausing. Missing is off.                                              |
+| `daemon/source.json`    | both   | `version`, `url`, where the daemon was downloaded from, see Updating.                      |
+| `daemon/keys/`          | daemon | One PSK per paired peer, see Keys. Never in Tachytome's config.                            |
+| `daemon/pairing.json`   | daemon | The open pairing window and the latest attempt, see pairing.json.                          |
+| `daemon/work/<id>/`     | daemon | On a device: the job's input and output, and `job.json`, what is known.                    |
+| `daemon/daemon.log`     | daemon | Log, rotated to `daemon.log.1` past 1 MiB.                                                 |
 
 `daemon/` is `0700`, the daemon sets that on every start, whoever made the folder. On Windows it has the permissions of `%LOCALAPPDATA%`.
 Every file written for the other side is written to a temp name in the same folder and renamed, so a reader never sees half a file.
 The daemon reads `in/` every 250 ms and handles requests in file name order, Lua names them `<unix ms>-<client>-<n>.json`.
 It saves `queue.json` before it deletes them, so a crash loses no render.
 Lua reads `queue.json` and status files on its existing 0.5 s timer, only when their mtime changed.
-`rendering` is whether this machine renders, for itself or for a host.
+`rendering` is whether this machine renders, for itself or for a host, `guest` whether it's for a host. `pause` is `off`, `when_done` or `on`.
 A daemon whose `beat` is older than 10 s counts as not running, a client whose file is older than 15 s as gone.
 
 ### Requests
@@ -114,6 +117,8 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `hold`, `unhold`              | `id`                                                    | Never started while held, until `unhold` or its client goes away.           |
 | `pause`, `resume`             | `id`                                                    | Pauses or resumes a running job's ffmpeg.                                   |
 | `queue_pause`, `queue_resume` |                                                         | Stops or starts handing out new jobs, running ones go on.                   |
+| `machine_pause`               | `when_done`                                             | Pauses this machine, see Pausing.                                           |
+| `machine_resume`              |                                                         | Resumes it.                                                                 |
 | `retry`                       | `id`                                                    | A `failed` job goes back to the end of the queue.                           |
 | `claim`                       | `id`                                                    | This client finishes a `done` job, see Finishing.                           |
 | `ack`                         | `id`                                                    | The client finished the job, the daemon drops it.                           |
@@ -184,7 +189,7 @@ A failed job leaves no temp output.
 
 ### devices.json
 
-`{"version": 1, "devices": [...]}`, each entry: `name`, `addresses` (as sent), `address` (the one it is connected at, else null), `paired`, `state` (`offline`, `idle`, `busy`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds), `warning` (`unreachable` or null).
+`{"version": 1, "devices": [...]}`, each entry: `name`, `addresses` (as sent), `address` (the one it is connected at, else null), `paired`, `state` (`offline`, `idle`, `busy`, `paused`, `unpaired`, `off`), `job` (id or null), `ffmpeg` (version string), `encoders` (names that passed the self test), `features`, `rtt_ms`, `last_seen` (unix seconds), `warning` (`unreachable` or null).
 
 - `job` is the job of this machine's queue the device has. `local` is also `busy`, without a `job`, while it renders for a host.
 - `warning` is `unreachable` when the device is on and the last try to connect failed.
@@ -211,6 +216,16 @@ While it's off:
 
 `tachytome remote on`, and `tachytome pair` while remote is on, ask to let the port through when ufw or firewalld is on and has no rule from here yet, only at a terminal on Linux, with `never` to not ask again. `sudo` runs the commands, without it they are printed. Tachytome asks the same when remote is turned on, and in Devices while it's on.
 Both add the same rule and share the record `firewall` in the state dir: `ufw <port>`, `firewalld <port>` or `never`. Tachytome's uninstaller removes the rule by it.
+
+## Pausing
+
+A paused machine renders nothing, for itself or for a host, until it's resumed. The queue goes on without it, `queue_pause` is the one that stops all of it.
+- `tachytome pause` stops at once. Its own render is frozen and goes on after `resume`, one of a host goes back to the front of that host's queue, so the next device takes it.
+- `tachytome pause-when-done` takes nothing new and pauses once the render it has is done, one that is still uploading counts.
+- An output the host hasn't fetched yet stays, paused or not.
+- It's kept over restarts in `daemon/pause.json`. `when_done` is kept as paused, a restart leaves no render to wait for.
+- Resuming one paused render by itself works while the machine is paused.
+- Hosts show the device as `paused`. It counts as in reach, so a job only it can render waits and doesn't fail.
 
 ## Scheduling
 
@@ -299,29 +314,30 @@ Mutual auth by knowing the PSK, forward secrecy from the fresh X25519 keys. Chec
 |-----------|----------|------------------------------------------------------------------------------------------|
 | `0`       | `ping`   | 8 bytes the other side sends back.                                                       |
 | `1`       | `pong`   | The ping's 8 bytes, the host gets `rtt_ms` from it.                                      |
-| `2`       | `status` | Device to host, on connect and on change: `{busy, ffmpeg, encoders, features}`.          |
+| `2`       | `status` | Device to host, on connect and on change: `{busy, paused, ffmpeg, encoders, features}`.  |
 | `3`       | `unpair` | Forget the key. The receiver deletes it and closes, the sender waits up to 5 s for that. |
 
 These move jobs, `H` is the host and `D` the device:
 
-| `u8` type | Name       | Way    | Body                                                                                               |
-|-----------|------------|--------|----------------------------------------------------------------------------------------------------|
+| `u8` type | Name       | Way    | Body                                                                                                |
+|-----------|------------|--------|-----------------------------------------------------------------------------------------------------|
 | `4`       | `offer`    | H -> D | `{id, args, size, input_ext, output_ext, grace_s}`, for a URL input `url` and `headers`, no `size`. |
-| `5`       | `drop`     | H -> D | `{id}`: stop it and delete its files.                                                              |
-| `6`       | `pause`    | H -> D | `{id, paused}`                                                                                     |
-| `7`       | `fetch`    | H -> D | `{id, bytes}`: send the output from byte `bytes` on.                                               |
-| `8`       | `received` | both   | `{id, bytes}`: how much of the file is written, after every chunk.                                 |
-| `9`       | `end`      | both   | `{id, hash}`: that was the last chunk, `hash` is the BLAKE3 of the whole file in hex.              |
-| `10`      | `report`   | D -> H | `{id, state, bytes, progress, error, log}`, on connect for every job of this host and on change.   |
-| `11`      | `listed`   | D -> H | Every job was reported, sent once per connection.                                                  |
-| `12`      | `dropped`  | D -> H | `{id}`: it's gone, also when there was none.                                                       |
-| `13`      | `chunk`    | both   | `u8` length + job id, `u64` LE offset, up to 1 MiB of the file.                                    |
+| `5`       | `drop`     | H -> D | `{id}`: stop it and delete its files.                                                               |
+| `6`       | `pause`    | H -> D | `{id, paused}`                                                                                      |
+| `7`       | `fetch`    | H -> D | `{id, bytes}`: send the output from byte `bytes` on.                                                |
+| `8`       | `received` | both   | `{id, bytes}`: how much of the file is written, after every chunk.                                  |
+| `9`       | `end`      | both   | `{id, hash}`: that was the last chunk, `hash` is the BLAKE3 of the whole file in hex.               |
+| `10`      | `report`   | D -> H | `{id, state, bytes, progress, error, log}`, on connect for every job of this host and on change.    |
+| `11`      | `listed`   | D -> H | Every job was reported, sent once per connection.                                                   |
+| `12`      | `dropped`  | D -> H | `{id}`: it's gone, also when there was none.                                                        |
+| `13`      | `chunk`    | both   | `u8` length + job id, `u64` LE offset, up to 1 MiB of the file.                                     |
 
 - A `report`'s `state` is `uploading` (`bytes` is how much of the input is there), `rendering`, `paused`, `done` (`bytes` is the output's size), `failed`, or `refused` for an offer the device didn't take. `error: "busy"` puts it back in line, any other fails it.
 - A sender has at most 4 MiB on its way that aren't `received` yet.
 - After a `drop` the host ignores reports about that job and offers the device nothing until `dropped`, so an edited job is never mixed up with its old copy.
 
 Unknown types are ignored.
+A paused device is also `busy`, for hosts before 0.0.7. One that gives a render back reports it as `refused` with `busy`.
 
 ### Pairing
 
@@ -357,16 +373,16 @@ Pairing without typing a code, the code stays for when nobody is at the device.
 
 Both have to answer: someone in the middle shows each side a different number, so a side that didn't look would pair with them.
 
-| Step           | Bytes                                                                                                                     |
-|----------------|---------------------------------------------------------------------------------------------------------------------------|
-| host -> device | The version hello, then `u8` kind: `2` request.                                                                           |
-| device -> host | `u8`: `0` go on, `2` another request runs, or this one's user just said no. Anything but `0`, both close.                    |
-| host -> device | `Ea` (a fresh X25519 public key), the host's name.                                                                        |
-| device -> host | `Eb` (its own), the device's name, `C`.                                                                                   |
-| host -> device | `Na` (32 random bytes).                                                                                                   |
-| device -> host | `Nb` (32 random bytes). The host closes if it doesn't match `C`.                                                          |
-| host -> device | After the host's yes: the PSK + the host's id sealed with ChaCha20-Poly1305, key `K`, nonce 0, AD `T`.                    |
-| device -> host | After the device's yes and the step above: it stores the key, then sends its id sealed with `K`, nonce 1, AD `T`.         |
+| Step           | Bytes                                                                                                             |
+|----------------|-------------------------------------------------------------------------------------------------------------------|
+| host -> device | The version hello, then `u8` kind: `2` request.                                                                   |
+| device -> host | `u8`: `0` go on, `2` another request runs, or this one's user just said no. Anything but `0`, both close.         |
+| host -> device | `Ea` (a fresh X25519 public key), the host's name.                                                                |
+| device -> host | `Eb` (its own), the device's name, `C`.                                                                           |
+| host -> device | `Na` (32 random bytes).                                                                                           |
+| device -> host | `Nb` (32 random bytes). The host closes if it doesn't match `C`.                                                  |
+| host -> device | After the host's yes: the PSK + the host's id sealed with ChaCha20-Poly1305, key `K`, nonce 0, AD `T`.            |
+| device -> host | After the device's yes and the step above: it stores the key, then sends its id sealed with `K`, nonce 1, AD `T`. |
 
 - `C` is `SHA-256("tachytome request commit" ++ Nb ++ Ea ++ Eb ++ both names)`.
 - `T` is `SHA-512("tachytome request" ++ both version hellos ++ Ea ++ Eb ++ both names ++ Na ++ Nb)`.
@@ -410,19 +426,19 @@ The name is only this machine's name for the peer, `rename` changes it here and 
 `daemon/pairing.json`, rewritten on change, both for the device and the host side:
 `version`, `code` and `until` (unix seconds) while a window is open, else null, `request`, see Pairing by request, `taken`: `{name, address}` of a device that waits for a name, or null, and `last`: the latest attempt either side, `{at, name, address, ok, error}` or null.
 
-| `error`       | Means                                     |
-|---------------|-------------------------------------------|
-| `unreachable` | Couldn't connect, or no answer in 10 s.   |
-| `version`     | The other side has another major version. |
-| `not_open`    | No pairing window open on the device.     |
+| `error`       | Means                                                                  |
+|---------------|------------------------------------------------------------------------|
+| `unreachable` | Couldn't connect, or no answer in 10 s.                                |
+| `version`     | The other side has another major version.                              |
+| `not_open`    | No pairing window open on the device.                                  |
 | `busy`        | The device is pairing with another host, or just said no to a request. |
-| `wrong_code`  | The code or the tag didn't match.         |
-| `name_taken`  | Paired, but another device has that name. |
-| `declined`    | A user said no to the request.            |
-| `expired`     | Not both answered the request in time.    |
-| `lost`        | The other side went away during one.      |
-| `off`         | Remote is off on this machine.            |
-| `failed`      | Anything else, the reason is in the log.  |
+| `wrong_code`  | The code or the tag didn't match.                                      |
+| `name_taken`  | Paired, but another device has that name.                              |
+| `declined`    | A user said no to the request.                                         |
+| `expired`     | Not both answered the request in time.                                 |
+| `lost`        | The other side went away during one.                                   |
+| `off`         | Remote is off on this machine.                                         |
+| `failed`      | Anything else, the reason is in the log.                               |
 
 On the host, pairing never overwrites another device's key. When the name is taken by one, the new key stays in memory, `taken` shows the device, and Tachytome asks:
 - Overwrite: `pair_keep` with `to` the same name.
@@ -455,11 +471,11 @@ A device whose host is gone for `grace` drops an unfinished upload or a paused j
 
 ## Platforms
 
-| Target                                 | Notes                                                                                                                  |
-|----------------------------------------|------------------------------------------------------------------------------------------------------------------------|
-| x86_64 and aarch64 Linux, musl, static | Also runs in Termux on Android.                                                                                        |
+| Target                                 | Notes                                                                                                                |
+|----------------------------------------|----------------------------------------------------------------------------------------------------------------------|
+| x86_64 and aarch64 Linux, musl, static | Also runs in Termux on Android.                                                                                      |
 | x86_64 and aarch64 Windows             | Windows subsystem, no console window. `pair` and usage print to the parent's console, cmd.exe doesn't wait for them. |
-| x86_64 and aarch64 macOS               |                                                                                                                        |
+| x86_64 and aarch64 macOS               |                                                                                                                      |
 
 Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Windows.
 

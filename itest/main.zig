@@ -639,6 +639,105 @@ test "pause, resume, replace and cancel reach a job on a device" {
     try h.waitDevice("idle", true);
 }
 
+test "a paused machine freezes its render until it's resumed and stays paused over a restart" {
+    var h = try Harness.start();
+    defer h.deinit();
+    errdefer h.dumpLog();
+    const input = try slowInput(&h);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("m1", &slow, input, temp, null);
+    try h.waitFor("m1", .running_pid);
+    const first = try h.jobPid("m1");
+    try h.sleep(300);
+    try h.send("machine_pause", "\"when_done\":false");
+    try h.waitFor("m1", .{ .state = "paused" });
+    try h.sleep(500);
+    try std.testing.expect(try h.isStopped(first));
+    try h.send("machine_resume", "");
+    try h.waitFor("m1", .{ .state = "rendering" });
+    try h.sleep(500);
+    try std.testing.expect(!try h.isStopped(first));
+
+    try h.send("machine_pause", "\"when_done\":false");
+    try h.waitFor("m1", .{ .state = "paused" });
+    try h.stop();
+    try h.restart();
+    try h.waitFor("m1", .{ .state = "waiting" });
+    try h.sleep(1500);
+    try h.waitFor("m1", .{ .state = "waiting" });
+    try h.send("machine_resume", "");
+    try h.waitFor("m1", .{ .state = "done" });
+    try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
+}
+
+test "a paused device gives its render back and the next device takes it" {
+    var lab = try Lab.init(60, true);
+    defer lab.deinit();
+    const h = &lab.host;
+    errdefer h.dumpLog();
+    errdefer lab.device.dumpLog();
+    const input = try slowInput(h);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("m2", &slow, input, temp, null);
+    try h.waitProgress("m2");
+    try lab.expectOn("m2", lab.name);
+    const old = try lab.device.guestPid("m2");
+    try lab.device.send("machine_pause", "\"when_done\":false");
+    try h.waitFor("m2", .running_pid);
+    try lab.expectOn("m2", "local");
+    try lab.device.waitDead(old);
+    try lab.device.waitNoGuest("m2");
+    try h.waitDevice("paused", true);
+    try h.waitFor("m2", .{ .state = "done" });
+    try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
+    try lab.device.send("machine_resume", "");
+    try h.waitDevice("idle", true);
+}
+
+test "p in a terminal asks about the render of another machine, waiting pauses once it's done" {
+    var lab = try Lab.init(60, false);
+    defer lab.deinit();
+    const h = &lab.host;
+    const d = &lab.device;
+    errdefer h.dumpLog();
+    errdefer d.dumpLog();
+    try d.stop();
+    d.kind = .terminal;
+    try d.restart();
+    try d.waitOutput("p pause, d detach");
+    try h.waitDevice("idle", true);
+    const input = try slowInput(h);
+    defer h.gpa.free(input);
+    const temp = try h.path("out.mkv");
+    defer h.gpa.free(temp);
+    try h.submit("m3", &slow, input, temp, null);
+    try h.waitProgress("m3");
+    // The status follows a moment later.
+    try h.sleep(1000);
+    try d.press("p");
+    try d.waitOutput("c cancel it, w wait for it, Esc back");
+    try d.press("w");
+    try d.waitOutput("Pausing when done, p resume");
+    try h.submit("m4", &slow, input, temp, null);
+    try h.waitFor("m3", .{ .state = "done" });
+    try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
+    try d.waitOutput("Paused, p resume");
+    try h.waitDevice("paused", true);
+    try h.waitFor("m4", .{ .state = "waiting" });
+    try d.press("p");
+    try h.waitProgress("m4");
+    try h.sleep(1000);
+    try d.press("p");
+    try h.sleep(500);
+    try d.press("c");
+    try h.waitFor("m4", .{ .state = "waiting" });
+    try h.waitDevice("paused", true);
+}
+
 test "a job goes on after the host restarts, and is rendered again after the device was killed" {
     var lab = try Lab.init(60, false);
     defer lab.deinit();

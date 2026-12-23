@@ -8,9 +8,9 @@ const constants = @import("constants.zig");
 const firewall = @import("firewall.zig");
 const inbox = @import("inbox.zig");
 const pairing_file = @import("pairing_file.zig");
-const remote = @import("remote.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
+const switch_file = @import("switch_file.zig");
 
 const Io = std.Io;
 
@@ -90,7 +90,7 @@ pub fn run(init: std.process.Init) !u8 {
     defer dir.close(io);
 
     // Before the code, which only lasts 2 minutes.
-    if (remote.read(io, dir)) try firewall.offer(io, gpa, dir, init.environ_map.get(constants.port_env));
+    if (switch_file.read(io, dir, constants.remote_name)) try firewall.offer(io, gpa, dir, init.environ_map.get(constants.port_env));
     const start_s = Io.Clock.real.now(io).toSeconds();
     if (!daemonRuns(io, gpa, dir)) {
         try startDaemon(io);

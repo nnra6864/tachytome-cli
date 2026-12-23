@@ -23,7 +23,7 @@ pub const Entry = struct {
 };
 
 /// How a paired device that is on is doing.
-pub const RemoteState = enum { offline, idle, busy, unpaired };
+pub const RemoteState = enum { offline, idle, busy, paused, unpaired };
 
 /// What is known about one device in the list besides `local`, where it is all defaults.
 pub const Remote = struct {
@@ -162,7 +162,7 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, update: Update) bool
     remote.state = update.state;
     remote.rtt_ms = update.rtt_ms;
     remote.is_unreachable = update.is_unreachable;
-    if (update.state == .idle or update.state == .busy) remote.paused_queue = false;
+    if (isConnected(update.state)) remote.paused_queue = false;
     if (update.last_seen) |at| remote.last_seen = at;
     if (update.caps) |caps| _ = replaceCaps(gpa, &remote.caps, caps);
     if (update.address) |address| {
@@ -170,6 +170,13 @@ pub fn apply(d: *Devices, gpa: Allocator, name: []const u8, update: Update) bool
         remote.address = address;
     }
     return true;
+}
+
+fn isConnected(state: RemoteState) bool {
+    return switch (state) {
+        .idle, .busy, .paused => true,
+        .offline, .unpaired => false,
+    };
 }
 
 /// Marks a device whose connection was closed from here. Returns true when that changed something.
@@ -230,9 +237,16 @@ pub fn set(d: *Devices, gpa: Allocator, next: Config) Allocator.Error!bool {
     return true;
 }
 
+/// What `local` does besides the jobs of the queue.
+pub const Here = struct {
+    /// It renders for a host.
+    has_guest: bool = false,
+    is_paused: bool = false,
+};
+
 /// The JSON of `devices.json`, caller frees. A device shows the job it has in `q`, and `local` is `busy` while
-/// it has one or, with `has_guest`, renders for a host.
-pub fn render(d: *const Devices, gpa: Allocator, q: *const Queue, has_guest: bool) ![]u8 {
+/// it has one too.
+pub fn render(d: *const Devices, gpa: Allocator, q: *const Queue, here: Here) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     var jw: Stringify = .{ .writer = &aw.writer };
@@ -243,7 +257,7 @@ pub fn render(d: *const Devices, gpa: Allocator, q: *const Queue, has_guest: boo
     try jw.beginArray();
     for (d.config.list, d.remotes) |entry, remote| {
         const job = if (q.runningOn(entry.name)) |index| q.jobs.items[index].id else null;
-        try writeEntry(&jw, entry, remote, d.local, job, has_guest);
+        try writeEntry(&jw, entry, remote, d.local, job, here);
     }
     try jw.endArray();
     try jw.endObject();
@@ -251,14 +265,14 @@ pub fn render(d: *const Devices, gpa: Allocator, q: *const Queue, has_guest: boo
     return aw.toOwnedSlice();
 }
 
-fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities, job: ?[]const u8, has_guest: bool) !void {
+fn writeEntry(jw: *Stringify, entry: Entry, remote: Remote, local: Capabilities, job: ?[]const u8, here: Here) !void {
     const is_local = std.mem.eql(u8, entry.name, constants.local_device_name);
-    const local_state: []const u8 = if (job != null or has_guest) "busy" else "idle";
+    const local_state: []const u8 = if (here.is_paused) "paused" else if (job != null or here.has_guest) "busy" else "idle";
     const remote_state: []const u8 = if (remote.paired) @tagName(remote.state) else "unpaired";
     const state: []const u8 = if (!entry.on) "off" else if (is_local) local_state else remote_state;
     const warning: ?[]const u8 = if (entry.on and remote.paired and remote.is_unreachable) constants.unreachable_error else null;
     const caps = if (is_local) local else remote.caps;
-    const is_connected = remote.paired and (remote.state == .idle or remote.state == .busy);
+    const is_connected = remote.paired and isConnected(remote.state);
     try jw.beginObject();
     try jw.objectField("name");
     try jw.write(entry.name);
@@ -291,7 +305,7 @@ test "an empty list renders an empty file" {
     const gpa = std.testing.allocator;
     var d: Devices = .{};
     defer d.deinit(gpa);
-    const text = try d.render(gpa, &.{}, false);
+    const text = try d.render(gpa, &.{}, .{});
     defer gpa.free(text);
     try std.testing.expectEqualStrings("{\"version\":1,\"devices\":[]}\n", text);
 }
@@ -306,7 +320,7 @@ test "local is idle, the others unpaired, and a device that is off says off" {
         .{ .name = "nas", .addresses = &.{ "nas:5000", "100.64.0.9" }, .on = false },
     };
     _ = try d.set(gpa, .{ .list = &list });
-    const text = try d.render(gpa, &.{}, false);
+    const text = try d.render(gpa, &.{}, .{});
     defer gpa.free(text);
     const tail = ",\"job\":null,\"ffmpeg\":null,\"encoders\":[],\"features\":[],\"rtt_ms\":null,\"last_seen\":null,\"warning\":null}";
     const expected = "{\"version\":1,\"devices\":[" ++
@@ -355,7 +369,7 @@ test "local shows its capabilities and the other devices stay empty" {
     };
     _ = try d.set(gpa, .{ .list = &list });
     try std.testing.expect(d.setLocal(gpa, try localCaps(gpa, two_encoders)));
-    const text = try d.render(gpa, &.{}, false);
+    const text = try d.render(gpa, &.{}, .{});
     defer gpa.free(text);
     const expected = "{\"version\":1,\"devices\":[" ++
         "{\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"idle\",\"job\":null," ++
@@ -392,13 +406,16 @@ test "a device shows the job it has, and local is busy with one of a host too" {
         \\{"id":"j1","owner":1,"args":[],"input":{"path":"p"},"temp":"t","state":"rendering","running_on":"local"}]}
     );
     defer q.deinit(gpa);
-    const guest = try d.render(gpa, &.{}, true);
+    const guest = try d.render(gpa, &.{}, .{ .has_guest = true });
     defer gpa.free(guest);
     try std.testing.expect(std.mem.indexOf(u8, guest, "\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"busy\",\"job\":null") != null);
-    const text = try d.render(gpa, &q, false);
+    const text = try d.render(gpa, &q, .{});
     defer gpa.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"name\":\"local\",\"addresses\":[],\"address\":null,\"paired\":false,\"state\":\"busy\",\"job\":\"j1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"state\":\"unpaired\",\"job\":\"j2\"") != null);
+    const paused = try d.render(gpa, &q, .{ .is_paused = true });
+    defer gpa.free(paused);
+    try std.testing.expect(std.mem.indexOf(u8, paused, "\"state\":\"paused\",\"job\":\"j1\"") != null);
 }
 
 test "what a connection learned shows, and survives turning the device off, moving it and new addresses" {
@@ -410,12 +427,12 @@ test "what a connection learned shows, and survives turning the device off, movi
     _ = try d.set(gpa, .{ .list = &.{ phone, nas } });
     d.remotes[0].paired = true;
     try std.testing.expect(d.apply(gpa, "phone", .{ .state = .busy, .caps = try localCaps(gpa, two_encoders), .address = try gpa.dupe(u8, "a"), .rtt_ms = 3, .last_seen = 100 }));
-    const connected = try d.render(gpa, &.{}, false);
+    const connected = try d.render(gpa, &.{}, .{});
     defer gpa.free(connected);
     try std.testing.expect(std.mem.find(u8, connected, "\"addresses\":[\"a\"],\"address\":\"a\",\"paired\":true,\"state\":\"busy\"") != null);
     // Offline keeps what is known.
     try std.testing.expect(d.apply(gpa, "phone", .{ .state = .offline }));
-    const text = try d.render(gpa, &.{}, false);
+    const text = try d.render(gpa, &.{}, .{});
     defer gpa.free(text);
     try std.testing.expect(std.mem.find(u8, text, "\"addresses\":[\"a\"],\"address\":null,\"paired\":true,\"state\":\"offline\",\"job\":null,\"ffmpeg\":\"7.1.1\"") != null);
     try std.testing.expect(std.mem.find(u8, text, "\"rtt_ms\":null,\"last_seen\":100,\"warning\":null}") != null);

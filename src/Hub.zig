@@ -12,6 +12,7 @@ const Links = @import("Links.zig");
 const log = @import("log.zig");
 const pairing_rules = @import("pairing.zig");
 const Pairing = @import("Pairing.zig");
+const pausing = @import("pausing.zig");
 const Queue = @import("Queue.zig");
 const recovery = @import("recovery.zig");
 const request = @import("request.zig");
@@ -28,9 +29,14 @@ queue_dirty: bool = false,
 devices_dirty: bool = false,
 /// The device list is new, the main loop syncs the connections with it.
 list_changed: bool = false,
-/// Whether this machine talks to others, see remote.zig. Change it with `setRemote`.
+/// Whether this machine talks to others, see "Remote" in doc/DESIGN.md. Change it with `setRemote`.
 remote: bool = false,
 remote_dirty: bool = false,
+/// Whether this machine renders at all. Change it with `pausing.set`.
+pause: pausing.Mode = .off,
+pause_dirty: bool = false,
+/// Id of the job here that was paused with the machine.
+frozen: ?[]u8 = null,
 /// The pid a `stop` request named, the main loop stops if it is its own.
 stop_pid: ?u32 = null,
 /// Temp outputs of failed jobs that were cancelled, `deleteLeftovers` deletes them.
@@ -51,6 +57,7 @@ pub fn init(gpa: Allocator, exit_when_idle: bool) Hub {
 pub fn deinit(hub: *Hub) void {
     for (hub.leftovers.items) |path| hub.gpa.free(path);
     hub.leftovers.deinit(hub.gpa);
+    hub.setFrozen(null);
     hub.queue.deinit(hub.gpa);
     hub.clients.deinit(hub.gpa);
     hub.devices.deinit(hub.gpa);
@@ -85,6 +92,14 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .unhold => |id| q.unhold(id),
         .queue_pause => pauseQueue(q, true),
         .queue_resume => pauseQueue(q, false),
+        .machine_pause => |when_done| blk: {
+            try pausing.set(hub, if (when_done) .when_done else .on);
+            break :blk false;
+        },
+        .machine_resume => blk: {
+            try pausing.set(hub, .off);
+            break :blk false;
+        },
         .pause => |id| q.pauseJob(id),
         .@"resume" => |id| q.resumeJob(id),
         .retry => |id| q.retry(id),
@@ -185,6 +200,12 @@ pub fn setRemote(hub: *Hub, on: bool) void {
     log.info("remote is {s}", .{if (on) "on" else "off"});
 }
 
+/// Takes over `id`, allocated with `gpa`.
+pub fn setFrozen(hub: *Hub, id: ?[]u8) void {
+    if (hub.frozen) |old| hub.gpa.free(old);
+    hub.frozen = id;
+}
+
 /// Gives up a pairing whose name was taken, and tells the device.
 fn dropKept(hub: *Hub, p: *Pairing) void {
     var kept = p.takeKept() orelse return;
@@ -228,6 +249,11 @@ pub fn localProgram(hub: *const Hub) []const u8 {
 /// Whether this machine renders, or is about to, for itself or for a host.
 pub fn isRendering(hub: *const Hub) bool {
     return hub.queue.runningOn(constants.local_device_name) != null or hub.hasGuest();
+}
+
+/// Whether an ffmpeg runs here, or is about to, that a pause has to stop or wait for.
+pub fn rendersHere(hub: *const Hub) bool {
+    return hub.isRendering();
 }
 
 /// Whether a host's job takes up this machine.

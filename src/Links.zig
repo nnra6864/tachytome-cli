@@ -159,6 +159,7 @@ fn loadKey(l: *const Links, name: []const u8) ?[keys.psk_length]u8 {
     };
 }
 
+const Capabilities = @import("Capabilities.zig");
 const Guests = @import("Guests.zig");
 const Hub = @import("Hub.zig");
 const Pairing = @import("Pairing.zig");
@@ -203,6 +204,12 @@ const TestSide = struct {
         _ = side.links.poll(devices);
     }
 
+    /// What it tells its hosts, `busy` with a render of its own.
+    fn say(side: *TestSide, busy: bool, caps: Capabilities) void {
+        if (busy) std.debug.assert(side.guests.claimLocal()) else side.guests.releaseLocal();
+        side.pairing.publish(caps);
+    }
+
     fn storeKey(side: *TestSide, name: []const u8, psk: [keys.psk_length]u8) !void {
         try keys.save(std.testing.io, side.pairing.keys_dir, name, psk);
         side.pairing.refreshKeys();
@@ -225,7 +232,7 @@ const TestPair = struct {
         errdefer pair.device.deinit();
         try pair.device.storeKey("host", psk);
         pair.device.step();
-        pair.device.pairing.publish(true, .{ .ffmpeg = "8.0", .encoders = &.{"libx264"} });
+        pair.device.say(true, .{ .ffmpeg = "8.0", .encoders = &.{"libx264"} });
         try pair.host.init("host", 0);
         errdefer pair.host.deinit();
         try pair.host.storeKey("device", psk);
@@ -273,10 +280,14 @@ test "a device's status reaches the host, and changes follow" {
     try std.testing.expect(pair.remote().paired);
     try std.testing.expectEqualStrings("8.0", pair.remote().caps.ffmpeg.?);
     try std.testing.expect(pair.remote().last_seen != null);
-    pair.device.pairing.publish(false, .{ .ffmpeg = "9.0" });
+    pair.device.say(false, .{ .ffmpeg = "9.0" });
     try pair.stepUntil(.idle);
     try std.testing.expectEqualStrings("9.0", pair.remote().caps.ffmpeg.?);
     try std.testing.expect(pair.remote().rtt_ms != null);
+    pair.device.guests.setPause(.on);
+    try pair.stepUntil(.paused);
+    pair.device.guests.setPause(.off);
+    try pair.stepUntil(.idle);
 }
 
 test "turning remote off closes every connection, on dials again" {
@@ -412,7 +423,7 @@ test "renaming a device keeps its connection, its state and its job" {
     try std.testing.expectEqualStrings("phone", host.hub.queue.jobs.items[1].device.?);
 
     // Only the same connection can bring this.
-    pair.device.pairing.publish(false, .{ .ffmpeg = "9.0" });
+    pair.device.say(false, .{ .ffmpeg = "9.0" });
     try pair.stepUntil(.idle);
     try std.testing.expectEqual(1, host.links.list.items.len);
     try std.testing.expectEqual(link, host.links.findNamed("phone").?);
@@ -499,7 +510,7 @@ test "new addresses keep the connection when it uses one of them, otherwise the 
     const by_name = try std.fmt.bufPrint(&buffers[1], "localhost:{d}", .{port});
 
     try setAddresses(&pair, &.{ by_name, by_ip });
-    pair.device.pairing.publish(false, .{ .ffmpeg = "9.0" });
+    pair.device.say(false, .{ .ffmpeg = "9.0" });
     try pair.stepUntil(.idle);
     try std.testing.expectEqualStrings(by_ip, pair.remote().address.?);
 

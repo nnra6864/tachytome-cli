@@ -7,7 +7,7 @@ const console = @import("console.zig");
 const daemon = @import("daemon.zig");
 const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
-const remote_command = @import("remote_command.zig");
+const switch_command = @import("switch_command.zig");
 const Terminal = @import("Terminal.zig");
 const update_command = @import("update_command.zig");
 const version = @import("version.zig");
@@ -29,11 +29,11 @@ pub fn main(init: std.process.Init) !u8 {
                 return 1;
             };
         },
-        .remote => |on| {
+        .@"switch" => |wish| {
             console.attachParent();
             log.init(init.io, true);
-            return remote_command.run(init, on) catch |e| {
-                log.err("cannot turn remote {s}: {t}", .{ if (on) "on" else "off", e });
+            return switch_command.run(init, wish) catch |e| {
+                log.err("cannot do that: {t}", .{e});
                 return 1;
             };
         },
@@ -123,6 +123,7 @@ test {
     std.testing.refAllDecls(@import("pair_command.zig"));
     std.testing.refAllDecls(@import("pairing.zig"));
     std.testing.refAllDecls(@import("pairing_file.zig"));
+    std.testing.refAllDecls(@import("pausing.zig"));
     std.testing.refAllDecls(@import("peer_id.zig"));
     std.testing.refAllDecls(@import("Pending.zig"));
     std.testing.refAllDecls(@import("portable.zig"));
@@ -131,8 +132,6 @@ test {
     std.testing.refAllDecls(@import("Progress.zig"));
     std.testing.refAllDecls(@import("Queue.zig"));
     std.testing.refAllDecls(@import("recovery.zig"));
-    std.testing.refAllDecls(@import("remote.zig"));
-    std.testing.refAllDecls(@import("remote_command.zig"));
     std.testing.refAllDecls(@import("Render.zig"));
     std.testing.refAllDecls(@import("request.zig"));
     std.testing.refAllDecls(@import("schedule.zig"));
@@ -142,6 +141,8 @@ test {
     std.testing.refAllDecls(@import("state_dir.zig"));
     std.testing.refAllDecls(@import("status.zig"));
     std.testing.refAllDecls(@import("StderrTail.zig"));
+    std.testing.refAllDecls(@import("switch_command.zig"));
+    std.testing.refAllDecls(@import("switch_file.zig"));
     std.testing.refAllDecls(@import("tcp.zig"));
     std.testing.refAllDecls(@import("Terminal.zig"));
     std.testing.refAllDecls(@import("test_util.zig"));

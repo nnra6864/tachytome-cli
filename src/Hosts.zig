@@ -23,10 +23,10 @@ io: Io,
 keys_dir: Io.Dir,
 guests: *Guests,
 mutex: Io.Mutex = .init,
-/// Guarded by `mutex`, like `status` and `generation`.
+/// Guarded by `mutex`, like `caps` and `generation`.
 list: std.ArrayList(*Host) = .empty,
-status: []u8 = &.{},
-/// Counts the published statuses, 0 is none yet.
+caps: Capabilities = .{},
+/// Counts the published capabilities, 0 is none yet.
 generation: u32 = 0,
 /// Set when a host unpaired and its key was deleted here.
 keys_changed: std.atomic.Value(bool) = .init(false),
@@ -43,8 +43,9 @@ const Host = struct {
     /// Its new name once it was renamed, guarded by `Hosts.mutex`. The session ends then, and the next one uses it.
     renamed_buffer: [constants.name_max_bytes]u8 = undefined,
     renamed_length: usize = 0,
-    /// Only `tick` uses these three.
+    /// Only `tick` uses these four.
     sent_generation: u32 = 0,
+    sent_room: ?Guests.Room = null,
     seen_changes: u64 = 0,
     listed: bool = false,
     mutex: Io.Mutex = .init,
@@ -123,7 +124,7 @@ const Host = struct {
     pub fn tick(host: *Host, session: *Session) !void {
         if (host.leaving.load(.acquire)) return session.sendUnpair();
         const hosts = host.hosts;
-        if (try hosts.copyNewer(&host.sent_generation)) |text| {
+        if (try hosts.nextStatus(host)) |text| {
             defer hosts.gpa.free(text);
             try session.sendStatus(text);
         }
@@ -198,10 +199,10 @@ pub fn init(gpa: Allocator, io: Io, keys_dir: Io.Dir, guests: *Guests) Hosts {
     return .{ .gpa = gpa, .io = io, .keys_dir = keys_dir, .guests = guests };
 }
 
-/// Frees the status. Every `serve` must have returned.
+/// Frees the capabilities. Every `serve` must have returned.
 pub fn deinit(hosts: *Hosts) void {
     hosts.list.deinit(hosts.gpa);
-    hosts.gpa.free(hosts.status);
+    hosts.caps.deinit(hosts.gpa);
     hosts.* = undefined;
 }
 
@@ -224,14 +225,15 @@ pub fn serve(hosts: *Hosts, session: *Session, peer: *const keys.Found) void {
     log.info("host {s} disconnected: {t}", .{ peer.name(), reason });
 }
 
-/// Sends every host, connected now or later, what this device can do and whether it is busy, if that changed.
-pub fn publish(hosts: *Hosts, busy: bool, caps: Capabilities) Allocator.Error!void {
-    const text = try device_status.render(hosts.gpa, busy, caps);
+/// Sends every host, connected now or later, what this device can do, if that changed. Whether it has room for a
+/// job they get from `guests`.
+pub fn publish(hosts: *Hosts, caps: Capabilities) Allocator.Error!void {
     hosts.mutex.lockUncancelable(hosts.io);
     defer hosts.mutex.unlock(hosts.io);
-    if (std.mem.eql(u8, text, hosts.status)) return hosts.gpa.free(text);
-    hosts.gpa.free(hosts.status);
-    hosts.status = text;
+    if (hosts.generation > 0 and hosts.caps.eql(caps)) return;
+    const copy = try caps.clone(hosts.gpa);
+    hosts.caps.deinit(hosts.gpa);
+    hosts.caps = copy;
     hosts.generation += 1;
 }
 
@@ -301,12 +303,15 @@ fn remove(hosts: *Hosts, host: *Host) void {
     _ = hosts.list.swapRemove(index);
 }
 
-/// A copy of the status if it is newer than `seen.*`, which it updates. The caller frees it.
-fn copyNewer(hosts: *Hosts, seen: *u32) !?[]u8 {
+/// The status if `host` doesn't know it yet. The caller frees it.
+fn nextStatus(hosts: *Hosts, host: *Host) !?[]u8 {
+    const room = hosts.guests.room();
     hosts.mutex.lockUncancelable(hosts.io);
     defer hosts.mutex.unlock(hosts.io);
-    if (hosts.generation == seen.*) return null;
-    const text = try hosts.gpa.dupe(u8, hosts.status);
-    seen.* = hosts.generation;
+    if (hosts.generation == 0) return null;
+    if (hosts.generation == host.sent_generation and std.meta.eql(host.sent_room, room)) return null;
+    const text = try device_status.render(hosts.gpa, room, hosts.caps);
+    host.sent_generation = hosts.generation;
+    host.sent_room = room;
     return text;
 }

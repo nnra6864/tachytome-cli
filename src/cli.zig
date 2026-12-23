@@ -1,13 +1,13 @@
 //! The command line: which command a run is.
 
 const std = @import("std");
+const switch_command = @import("switch_command.zig");
 
 /// What the arguments ask for.
 pub const Command = union(enum) {
     daemon: DaemonOptions,
     pair,
-    /// On or off.
-    remote: bool,
+    @"switch": switch_command.Wish,
     /// Where to get it from, null for where it came from last.
     update: ?[]const u8,
     version,
@@ -20,7 +20,7 @@ pub const DaemonOptions = struct {
 };
 
 /// Printed for any argument that is not understood.
-pub const usage_text = "usage: tachytome [--exit-when-idle | pair | remote on|off | update [address] | version]\n";
+pub const usage_text = "usage: tachytome [--exit-when-idle | pair | remote on|off | pause | pause-when-done | resume | update [address] | version]\n";
 
 /// Exit code after `usage_text`.
 pub const usage_exit_code: u8 = 2;
@@ -29,13 +29,16 @@ pub const usage_exit_code: u8 = 2;
 pub fn parse(args: []const []const u8) Command {
     if (args.len == 0) return .{ .daemon = .{} };
     if (args.len == 2 and std.mem.eql(u8, args[0], "remote")) {
-        if (std.mem.eql(u8, args[1], "on")) return .{ .remote = true };
-        if (std.mem.eql(u8, args[1], "off")) return .{ .remote = false };
+        if (std.mem.eql(u8, args[1], "on")) return .{ .@"switch" = .{ .remote = true } };
+        if (std.mem.eql(u8, args[1], "off")) return .{ .@"switch" = .{ .remote = false } };
     }
     if (args.len == 2 and std.mem.eql(u8, args[0], "update")) return .{ .update = args[1] };
     if (args.len > 1) return .usage;
     if (std.mem.eql(u8, args[0], "--exit-when-idle")) return .{ .daemon = .{ .exit_when_idle = true } };
     if (std.mem.eql(u8, args[0], "pair")) return .pair;
+    if (std.mem.eql(u8, args[0], "pause")) return .{ .@"switch" = .{ .pause = .on } };
+    if (std.mem.eql(u8, args[0], "pause-when-done")) return .{ .@"switch" = .{ .pause = .when_done } };
+    if (std.mem.eql(u8, args[0], "resume")) return .{ .@"switch" = .{ .pause = .off } };
     if (std.mem.eql(u8, args[0], "update")) return .{ .update = null };
     if (std.mem.eql(u8, args[0], "version") or std.mem.eql(u8, args[0], "--version")) return .version;
     return .usage;
@@ -54,11 +57,18 @@ test "pair is pair" {
 }
 
 test "remote takes on or off" {
-    try std.testing.expectEqual(Command{ .remote = true }, parse(&.{ "remote", "on" }));
-    try std.testing.expectEqual(Command{ .remote = false }, parse(&.{ "remote", "off" }));
+    try std.testing.expectEqual(Command{ .@"switch" = .{ .remote = true } }, parse(&.{ "remote", "on" }));
+    try std.testing.expectEqual(Command{ .@"switch" = .{ .remote = false } }, parse(&.{ "remote", "off" }));
     try std.testing.expectEqual(Command.usage, parse(&.{"remote"}));
     try std.testing.expectEqual(Command.usage, parse(&.{ "remote", "yes" }));
     try std.testing.expectEqual(Command.usage, parse(&.{ "remote", "on", "off" }));
+}
+
+test "pause stops right away or when the render is done, resume goes on" {
+    try std.testing.expectEqual(Command{ .@"switch" = .{ .pause = .on } }, parse(&.{"pause"}));
+    try std.testing.expectEqual(Command{ .@"switch" = .{ .pause = .when_done } }, parse(&.{"pause-when-done"}));
+    try std.testing.expectEqual(Command{ .@"switch" = .{ .pause = .off } }, parse(&.{"resume"}));
+    try std.testing.expectEqual(Command.usage, parse(&.{ "pause", "now" }));
 }
 
 test "update takes an address or none" {

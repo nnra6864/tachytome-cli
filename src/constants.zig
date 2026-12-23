@@ -33,14 +33,29 @@ pub const status_name = "daemon.json";
 /// Pairing file read by Tachytome.
 pub const pairing_name = "pairing.json";
 
-/// Whether remote is on, see remote.zig.
+/// Whether remote is on, see switch_file.zig.
 pub const remote_name = "remote.json";
+
+/// Whether this machine is paused.
+pub const pause_name = "pause.json";
+
+/// Whether this machine hands the jobs of its hosts on to its own devices.
+pub const farm_name = "farm.json";
+
+/// In the state dir itself, shared with Tachytome: the device list.
+pub const device_list_name = "device_list.json";
+
+/// Version of the device list's format.
+pub const device_list_version: u32 = 1;
+
+/// The device list is not trusted past this size.
+pub const device_list_max_bytes: usize = 1024 * 1024;
 
 /// In the state dir itself, shared with Tachytome: the firewall rule that was added, or not to ask.
 pub const firewall_name = "firewall";
 
-/// Version of the remote file format.
-pub const remote_version: u32 = 1;
+/// Version of the files `switch_file` reads.
+pub const switch_version: u32 = 1;
 
 /// Where this program was downloaded from, see source.zig.
 pub const source_name = "source.json";

@@ -6,6 +6,7 @@ const constants = @import("constants.zig");
 const fields = @import("fields.zig");
 const Hub = @import("Hub.zig");
 const log = @import("log.zig");
+const pausing = @import("pausing.zig");
 const request = @import("request.zig");
 
 const Allocator = std.mem.Allocator;
@@ -111,6 +112,19 @@ pub fn writeRemote(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, on: bool) !void 
     var name_buf: [64]u8 = undefined;
     var body_buf: [96]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buf, "{{\"type\":\"remote\",\"version\":{d},\"client\":{d},\"on\":{}}}\n", .{ constants.request_version, pid, on });
+    try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
+}
+
+/// Asks a running daemon to pause this machine or to go on.
+pub fn writePause(io: Io, dir: Io.Dir, unix_ms: i64, pid: u32, mode: pausing.Mode) !void {
+    const wish = switch (mode) {
+        .off => "machine_resume\"",
+        .when_done => "machine_pause\",\"when_done\":true",
+        .on => "machine_pause\",\"when_done\":false",
+    };
+    var name_buf: [64]u8 = undefined;
+    var body_buf: [128]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"type\":\"{s},\"version\":{d},\"client\":{d}}}\n", .{ wish, constants.request_version, pid });
     try atomic_file.write(io, dir, try requestName(&name_buf, unix_ms, pid, 0), body);
 }
 
@@ -266,6 +280,20 @@ test "writeStay writes a request the daemon understands" {
     defer hub.deinit();
     drain(io, tmp.dir, gpa, &hub);
     try std.testing.expect(!hub.idle.enabled);
+}
+
+test "writePause writes requests the daemon understands" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var hub = Hub.init(gpa, false);
+    defer hub.deinit();
+    for ([_]pausing.Mode{ .when_done, .on, .off, .on }) |mode| {
+        try writePause(io, tmp.dir, 1_700_000_000_123, 4321, mode);
+        drain(io, tmp.dir, gpa, &hub);
+        try std.testing.expectEqual(mode, hub.pause);
+    }
 }
 
 test "writePairCode writes a request that parses" {

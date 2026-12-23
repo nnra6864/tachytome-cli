@@ -7,6 +7,7 @@ const constants = @import("constants.zig");
 const inbox = @import("inbox.zig");
 const LogTail = @import("LogTail.zig");
 const pair_command = @import("pair_command.zig");
+const pausing = @import("pausing.zig");
 const signals = @import("signals.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
@@ -17,24 +18,28 @@ const Io = std.Io;
 
 const status_max_bytes = 4096;
 /// What to do about something the user did.
-const Action = enum { none, detach, leave, stop };
+const Action = union(enum) { none, detach, leave, stop, pause: pausing.Mode };
 
-/// Remembers what Ctrl+C was already pressed for.
+/// Remembers what the keys pressed so far were for.
 const Presses = struct {
     asked_ms: ?i64 = null,
     stopping_ms: ?i64 = null,
+    /// Asks what to do with the render of another machine.
+    is_choosing: bool = false,
 
-    /// `now_ms` is the awake clock, `is_rendering` only matters for Ctrl+C.
-    fn next(presses: *Presses, event: Terminal.Event, now_ms: i64, is_rendering: bool) Action {
+    /// `now_ms` is the awake clock, `doing` what the daemon last said.
+    fn next(presses: *Presses, event: Terminal.Event, now_ms: i64, doing: status.Doing) Action {
         switch (event) {
             .none, .@"resume" => return .none,
             .detach => return .detach,
             .closed => return .leave,
+            .pause, .cancel, .wait, .escape => return presses.nextPause(event, doing),
             .interrupt => {},
         }
+        presses.is_choosing = false;
         // It takes too long, the daemon goes on stopping without us.
         if (presses.stopping_ms != null) return .leave;
-        if (is_rendering and !presses.isAsking(now_ms)) {
+        if (doing.is_rendering and !presses.isAsking(now_ms)) {
             presses.asked_ms = now_ms;
             return .none;
         }
@@ -42,10 +47,36 @@ const Presses = struct {
         return .stop;
     }
 
+    /// The render of this machine just freezes, the one of another has to go back or finish, so that asks first.
+    fn nextPause(presses: *Presses, event: Terminal.Event, doing: status.Doing) Action {
+        if (presses.stopping_ms != null) return .none;
+        if (presses.is_choosing) {
+            const action: Action = switch (event) {
+                .cancel => .{ .pause = .on },
+                .wait => .{ .pause = .when_done },
+                .escape => .none,
+                else => return .none,
+            };
+            presses.is_choosing = false;
+            return action;
+        }
+        if (event != .pause) return .none;
+        if (doing.pause != .off) return .{ .pause = .off };
+        if (!doing.has_guest) return .{ .pause = .on };
+        presses.is_choosing = true;
+        return .none;
+    }
+
     /// What the bottom line says.
-    fn text(presses: *const Presses, now_ms: i64) []const u8 {
+    fn text(presses: *const Presses, now_ms: i64, pause: pausing.Mode) []const u8 {
         if (presses.stopping_ms != null) return "Stopping";
-        return if (presses.isAsking(now_ms)) "Rendering, Ctrl+C again to stop it" else "d detach, Ctrl+C stop";
+        if (presses.isAsking(now_ms)) return "Rendering, Ctrl+C again to stop it";
+        if (presses.is_choosing) return "Rendering for another machine, c cancel it, w wait for it, Esc back";
+        return switch (pause) {
+            .off => "p pause, d detach, Ctrl+C stop",
+            .when_done => "Pausing when done, p resume, d detach, Ctrl+C stop",
+            .on => "Paused, p resume, d detach, Ctrl+C stop",
+        };
     }
 
     /// Whether it was asked to stop so long ago that it won't.
@@ -122,12 +153,12 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
     var lines: Io.Writer.Allocating = .init(gpa);
     defer lines.deinit();
     var presses: Presses = .{};
-    var daemon: status.Running = .{ .pid = 0, .is_rendering = false };
+    var daemon: status.Running = .{ .pid = 0 };
     var seen_ms = awakeMs(io);
     while (true) {
         lines.clearRetainingCapacity();
         try tail.poll(io, dir, &lines.writer);
-        try screen.show(lines.written(), presses.text(awakeMs(io)));
+        try screen.show(lines.written(), presses.text(awakeMs(io), daemon.doing.pause));
         const event = try terminal.read(constants.tick_ms);
         if (event == .@"resume") try screen.redraw();
         const now_ms = awakeMs(io);
@@ -156,7 +187,7 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
             try end(&screen, terminal, try std.fmt.bufPrint(&text_buf, "It didn't stop, this does it: {s} {d}\n", .{ command, daemon.pid }));
             return 1;
         }
-        switch (presses.next(event, now_ms, daemon.is_rendering)) {
+        switch (presses.next(event, now_ms, daemon.doing)) {
             .none => {},
             .detach => {
                 try screen.show("Detached, it keeps running\n", "");
@@ -167,6 +198,7 @@ fn follow(io: Io, gpa: Allocator, dir: Io.Dir, in_dir: Io.Dir, tail: *LogTail, t
                 return 0;
             },
             .stop => try inbox.writeStop(io, in_dir, unixMs(io), pair_command.ownPid(), daemon.pid),
+            .pause => |mode| try inbox.writePause(io, in_dir, unixMs(io), pair_command.ownPid(), mode),
         }
     }
 }
@@ -200,33 +232,50 @@ fn unixMs(io: Io) i64 {
 
 test "Ctrl+C stops an idle daemon right away, a second one leaves it stopping" {
     var presses: Presses = .{};
-    try std.testing.expectEqual(.stop, presses.next(.interrupt, 0, false));
-    try std.testing.expectEqual(.none, presses.next(.none, 1, false));
-    try std.testing.expectEqual(.leave, presses.next(.interrupt, 2, true));
+    try std.testing.expectEqual(.stop, presses.next(.interrupt, 0, .{}));
+    try std.testing.expectEqual(.none, presses.next(.none, 1, .{}));
+    try std.testing.expectEqual(.leave, presses.next(.interrupt, 2, .{ .is_rendering = true }));
 }
 
 test "Ctrl+C while rendering asks first, again if the last one was long ago" {
     const later = constants.attach_again_ms + 1;
     var presses: Presses = .{};
-    try std.testing.expectEqual(.none, presses.next(.interrupt, 0, true));
-    try std.testing.expectEqualStrings("Rendering, Ctrl+C again to stop it", presses.text(1));
-    try std.testing.expectEqualStrings("d detach, Ctrl+C stop", presses.text(later));
-    try std.testing.expectEqual(.none, presses.next(.interrupt, later, true));
-    try std.testing.expectEqual(.stop, presses.next(.interrupt, later + 1, true));
-    try std.testing.expectEqualStrings("Stopping", presses.text(later + 1));
+    try std.testing.expectEqual(.none, presses.next(.interrupt, 0, .{ .is_rendering = true }));
+    try std.testing.expectEqualStrings("Rendering, Ctrl+C again to stop it", presses.text(1, .off));
+    try std.testing.expectEqualStrings("p pause, d detach, Ctrl+C stop", presses.text(later, .off));
+    try std.testing.expectEqual(.none, presses.next(.interrupt, later, .{ .is_rendering = true }));
+    try std.testing.expectEqual(.stop, presses.next(.interrupt, later + 1, .{ .is_rendering = true }));
+    try std.testing.expectEqualStrings("Stopping", presses.text(later + 1, .off));
 }
 
 test "a daemon that doesn't stop is given up on, one that nobody stopped never is" {
     var presses: Presses = .{};
     try std.testing.expect(!presses.isStuck(constants.attach_stop_ms * 2));
-    try std.testing.expectEqual(.stop, presses.next(.interrupt, 5, false));
+    try std.testing.expectEqual(.stop, presses.next(.interrupt, 5, .{}));
     try std.testing.expect(!presses.isStuck(5 + constants.attach_stop_ms));
     try std.testing.expect(presses.isStuck(6 + constants.attach_stop_ms));
 }
 
 test "d detaches also while it stops" {
     var presses: Presses = .{ .stopping_ms = 0 };
-    try std.testing.expectEqual(.detach, presses.next(.detach, 0, true));
+    try std.testing.expectEqual(.detach, presses.next(.detach, 0, .{ .is_rendering = true }));
+}
+
+test "p pauses and resumes, a render for another machine asks first" {
+    const guest: status.Doing = .{ .is_rendering = true, .has_guest = true };
+    var presses: Presses = .{};
+    try std.testing.expectEqual(Action{ .pause = .on }, presses.next(.pause, 0, .{}));
+    try std.testing.expectEqual(Action{ .pause = .on }, presses.next(.pause, 0, .{ .is_rendering = true }));
+    try std.testing.expectEqual(Action{ .pause = .off }, presses.next(.pause, 0, .{ .pause = .on }));
+    try std.testing.expectEqual(Action{ .pause = .off }, presses.next(.pause, 0, .{ .is_rendering = true, .has_guest = true, .pause = .when_done }));
+    try std.testing.expectEqual(.none, presses.next(.wait, 0, guest));
+
+    for ([_]Terminal.Event{ .cancel, .wait, .escape }, [_]Action{ .{ .pause = .on }, .{ .pause = .when_done }, .none }) |key, action| {
+        try std.testing.expectEqual(.none, presses.next(.pause, 0, guest));
+        try std.testing.expect(std.mem.startsWith(u8, presses.text(0, .off), "Rendering for another machine"));
+        try std.testing.expectEqual(action, presses.next(key, 0, guest));
+        try std.testing.expectEqualStrings("p pause, d detach, Ctrl+C stop", presses.text(0, .off));
+    }
 }
 
 test "the bottom line stays under the log and is only written when something changed" {

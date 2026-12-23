@@ -44,6 +44,8 @@ pid: ?u32 = null,
 want_paused: bool = false,
 /// The host doesn't want it any more, or nobody does.
 dropping: bool = false,
+/// This machine doesn't want it any more. The host is told to put it back in line, then it is `dropping`.
+returning: bool = false,
 /// Size of the output once `done`.
 size: u64 = 0,
 error_text: ?[]const u8 = null,
@@ -113,6 +115,7 @@ pub fn setHost(guest: *Guest, gpa: Allocator, name: []const u8) Allocator.Error!
 
 /// Whether it takes up this machine: it arrives, renders or is about to.
 pub fn isActive(guest: *const Guest) bool {
+    if (guest.returning) return false;
     return guest.render != null or switch (guest.state) {
         .uploading, .ready, .rendering => true,
         .done, .failed => false,
@@ -130,6 +133,7 @@ pub fn fail(guest: *Guest, gpa: Allocator, error_text: []const u8, log_text: []c
 
 /// What the host gets to hear.
 pub fn report(guest: *const Guest) wire.Report {
+    if (guest.returning) return .{ .id = guest.offer.id, .state = .refused, .@"error" = constants.busy_error };
     return .{
         .id = guest.offer.id,
         .state = switch (guest.state) {

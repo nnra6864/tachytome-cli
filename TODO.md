@@ -84,6 +84,7 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Several addresses per device, e.g. its LAN and its NetBird one: the host tries them in order and uses the first that answers with the device's key, `devices` and `devices.json` carry the list, and a job goes on when the address changes.
 - [x] Pairing by request, see DESIGN. The port is open whenever remote is on. The screens are Tachytome's TODO.
 - [x] `remote`: a switch, off by default, without which nothing listens or is dialed, from Tachytome or `tachytome remote on|off`.
+- [x] Pausing one machine: `tachytome pause`, `pause-when-done`, `resume` and `p` in the terminal, a host's render goes back to it.
 
 ## Loose ends
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.

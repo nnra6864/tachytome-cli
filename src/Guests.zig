@@ -9,6 +9,7 @@ const Guest = @import("Guest.zig");
 const job_file = @import("job_file.zig");
 const log = @import("log.zig");
 const os_process = @import("os_process.zig");
+const pausing = @import("pausing.zig");
 const portable = @import("portable.zig");
 const Render = @import("Render.zig");
 const Session = @import("Session.zig");
@@ -26,6 +27,7 @@ mutex: Io.Mutex = .init,
 /// Guarded by `mutex`, like everything below.
 list: std.ArrayList(*Guest) = .empty,
 local_busy: bool = false,
+machine_pause: pausing.Mode = .off,
 stopping: bool = false,
 /// Counts what hosts should hear about.
 changes: u64 = 0,
@@ -91,6 +93,32 @@ pub fn isBusy(g: *Guests) bool {
     return g.active() != null;
 }
 
+/// Paused, this machine takes no jobs, and `on` also gives back what it has, with the next `poll`.
+pub fn setPause(g: *Guests, mode: pausing.Mode) void {
+    g.lock();
+    defer g.unlock();
+    g.machine_pause = mode;
+}
+
+/// What the hosts hear about whether this machine takes a job. `paused` is only true once nothing renders, until
+/// then it's `busy`, which older hosts know too.
+pub const Room = struct { busy: bool, paused: bool };
+
+/// Whether there is room for a job right now.
+pub fn room(g: *Guests) Room {
+    g.lock();
+    defer g.unlock();
+    return g.roomNow();
+}
+
+fn roomNow(g: *const Guests) Room {
+    const is_rendering = g.local_busy or g.active() != null;
+    return .{
+        .busy = is_rendering or g.machine_pause != .off,
+        .paused = g.machine_pause == .on or (g.machine_pause == .when_done and !is_rendering),
+    };
+}
+
 /// Whether the daemon has to stay: a job is not finished, or its host is connected and may fetch it.
 pub fn needsDaemon(g: *Guests) bool {
     g.lock();
@@ -118,7 +146,7 @@ pub fn offer(g: *Guests, host: []const u8, job: wire.Offer) ?[]const u8 {
     if (!portable.check(job.args)) return constants.args_error;
     g.lock();
     defer g.unlock();
-    if (g.stopping or g.local_busy or g.active() != null or g.find(job.id) != null) return constants.busy_error;
+    if (g.stopping or g.roomNow().busy or g.find(job.id) != null) return constants.busy_error;
     g.add(host, job) catch |e| {
         log.warn("cannot take job {s} from {s}: {t}", .{ job.id, host, e });
         return constants.transfer_error;
@@ -233,6 +261,8 @@ pub fn nextReport(g: *Guests, gpa: Allocator, host: []const u8, seen: *u64) Allo
     const guest = oldest orelse return null;
     const text = try wire.render(gpa, guest.report());
     seen.* = guest.changed_at;
+    // If this one gets lost with the connection, the next one doesn't list the job.
+    if (guest.returning) guest.dropping = true;
     return text;
 }
 
@@ -245,11 +275,16 @@ pub fn poll(g: *Guests, now_ms: i64, unix_s: i64) bool {
     while (i < g.list.items.len) {
         const guest = g.list.items[i];
         expire(guest, now_ms, unix_s);
+        if (g.machine_pause == .on and guest.isActive() and !guest.dropping) g.giveBack(guest);
+        // Its host finds out when it's back.
+        if (guest.returning and !guest.host_here) guest.dropping = true;
         if (guest.dropping) {
             if (g.remove(guest)) {
                 _ = g.list.swapRemove(i);
                 continue;
             }
+        } else if (guest.returning) {
+            if (guest.render != null) kill(guest);
         } else if (guest.render != null) {
             g.follow(guest, unix_s);
         } else if (guest.state == .ready and !g.local_busy and !g.stopping and !g.anyRender()) {
@@ -259,6 +294,13 @@ pub fn poll(g: *Guests, now_ms: i64, unix_s: i64) bool {
     }
     defer g.busy_changed = false;
     return g.busy_changed;
+}
+
+fn giveBack(g: *Guests, guest: *Guest) void {
+    log.info("job {s}: given back to {s}", .{ guest.offer.id, guest.host });
+    guest.returning = true;
+    g.busy_changed = true;
+    g.changed(guest);
 }
 
 /// Without its host, an input that stays incomplete or a paused render would keep this machine busy forever.
@@ -475,7 +517,7 @@ fn findOf(g: *const Guests, host: []const u8, id: []const u8) ?*Guest {
 
 fn uploadingOf(g: *const Guests, host: []const u8, id: []const u8) ?*Guest {
     const guest = g.findOf(host, id) orelse return null;
-    return if (guest.state == .uploading and !guest.dropping) guest else null;
+    return if (guest.state == .uploading and !guest.dropping and !guest.returning) guest else null;
 }
 
 fn lock(g: *Guests) void {
@@ -552,6 +594,50 @@ test "one job at a time, from one host or local, and only its host can touch it"
     try std.testing.expect(!g.has("a", "1"));
     try std.testing.expect(!w.exists("1"));
     try std.testing.expect(g.claimLocal());
+}
+
+fn expectReport(g: *Guests, host: []const u8, seen: *u64, part: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const text = (try g.nextReport(gpa, host, seen)).?;
+    defer gpa.free(text);
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.find(u8, text, part) != null);
+}
+
+test "a paused machine takes nothing and gives its job back, when done it keeps the one it has" {
+    var w: TestWork = undefined;
+    try w.init();
+    defer w.deinit();
+    const g = &w.guests;
+    var seen: u64 = 0;
+    try std.testing.expectEqual(Room{ .busy = false, .paused = false }, g.room());
+    try std.testing.expectEqual(null, g.offer("a", testOffer("1")));
+    g.setHere("a", true);
+    try expectReport(g, "a", &seen, "uploading");
+
+    g.setPause(.when_done);
+    _ = g.poll(0, 0);
+    try std.testing.expectEqual(Room{ .busy = true, .paused = false }, g.room());
+    try std.testing.expectEqual(1, g.write("a", .{ .id = "1", .offset = 0, .data = "x" }).?);
+
+    g.setPause(.on);
+    try std.testing.expect(g.poll(0, 0));
+    try std.testing.expectEqual(Room{ .busy = true, .paused = true }, g.room());
+    try std.testing.expectEqual(null, g.write("a", .{ .id = "1", .offset = 1, .data = "y" }));
+    // It stays until its host was told.
+    _ = g.poll(0, 0);
+    try std.testing.expect(g.has("a", "1"));
+    try expectReport(g, "a", &seen, "\"state\":\"refused\",\"bytes\":0,\"error\":\"busy\"");
+    _ = g.poll(0, 0);
+    try std.testing.expect(!g.has("a", "1"));
+    try std.testing.expectEqualStrings(constants.busy_error, g.offer("a", testOffer("2")).?);
+
+    g.setPause(.off);
+    try std.testing.expectEqual(null, g.offer("a", testOffer("2")));
+    g.setHere("a", false);
+    g.setPause(.on);
+    _ = g.poll(0, 0);
+    try std.testing.expect(!g.has("a", "2"));
 }
 
 test "offers that name other files, odd ids or odd extensions are refused" {
