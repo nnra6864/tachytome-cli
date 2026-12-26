@@ -94,6 +94,14 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Containers for a device and a farm, with a compose file for Podman and Docker and a script to attach.
 - [x] `tachytome add` numbers a device whose name is taken, or calls it what you say.
 
+## Farms for others
+In this order, each is its own step. `doc/DESIGN.md` and Tachytome change with the first one.
+- [ ] Invites: `tachytome invite` on a farm prints one line with its address and a long key, pasted in Tachytome's Devices instead of an address. It pairs without anybody answering on the farm, works once, and is one machine at a time. It can have a name and an end date, for itself and for the access it gives.
+- [ ] The owner's side as commands with `--json`: list hosts and invites, see what each renders, remove one. All a panel or a payment service needs, those are their own projects and only call these.
+- [ ] Tachytome says when access ended, and that the owner of a farm can see the clips.
+- [ ] Before strangers get one: every render in a sandbox, without the machine's files and its network, also for URLs. `src/portable.zig` only catches mistakes.
+- [ ] Limits per host: renders at once, size, time and disk, and hosts take turns so none has the farm for itself.
+
 ## When all is done
 - [ ] A ready made container image, so nobody has to build it: the release workflow builds it for x86_64 and aarch64 and puts it in a registry, GitHub's or the forge's own, and `compose.yaml` pulls it. Building it yourself stays possible.
 
