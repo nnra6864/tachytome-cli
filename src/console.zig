@@ -16,6 +16,8 @@ const open_existing: u32 = 3;
 const console_input_name = std.unicode.utf8ToUtf16LeStringLiteral("CONIN$");
 const window_title = std.unicode.utf8ToUtf16LeStringLiteral("Tachytome");
 const enable_processed_input: u32 = 0x1;
+const enable_processed_output: u32 = 0x1;
+const enable_escape_sequences: u32 = 0x4;
 const utf8_code_page: u32 = 65001;
 const console_output_name = std.unicode.utf8ToUtf16LeStringLiteral("CONOUT$");
 
@@ -69,6 +71,8 @@ fn takeWindow(params: *windows.RTL_USER_PROCESS_PARAMETERS) ?windows.HANDLE {
     const input = openConsole(console_input_name) orelse return null;
     // Ctrl+C as an event, without line input and echo.
     if (SetConsoleMode(input, enable_processed_input) == 0) return null;
+    // Windows before 10 can't, the daemon runs without a window there.
+    if (SetConsoleMode(output, enable_processed_output | enable_escape_sequences) == 0) return null;
     params.hStdOutput = output;
     params.hStdError = output;
     return input;

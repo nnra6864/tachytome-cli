@@ -54,20 +54,24 @@ Any other argument prints usage and exits 2.
 
 ### Attaching
 
-`tachytome` in a terminal starts a daemon in the background if none runs, sends `stay`, and shows the last 100 lines of `daemon.log` and every new one.
-The keys stay on the last line, under the log.
+`tachytome` in a terminal starts a daemon in the background if none runs, sends `stay` and `list`, and shows a panel over the whole terminal: the devices, the renders of this machine and of others, the settings, and the end of `daemon.log`.
+It is a client like Tachytome, it only reads the files below and sends requests. A line above the keys has questions, news and what Enter does.
 
-| Does            | Then                                                                                                                                            |
-|-----------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
-| `d`             | Detaches, the daemon keeps running, also one that would have exited when idle.                                                                  |
-| `p`             | Pauses this machine or resumes it, see Pausing. While it renders for a host, asks: `c` gives that render back, `w` waits for it, Esc leaves it. |
-| `P`             | Pauses the queue or resumes it, like `pause-queue`.                                                                                             |
-| `c`             | Opens pairing like `tachytome pair`. The code and its time stay on the last line while it's open, whoever opened it.                            |
-| `a`             | Asks for the address and the code of a device and adds it, like `tachytome add`. Esc or Ctrl+C there cancels.                                   |
-| `y`, `n`        | Accept or refuse a machine that wants to pair, which is asked about whenever one does. The log line of a request says to run `tachytome`.       |
-| Terminal closes | Same as `d`.                                                                                                                                           |
-| Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves.                                              |
+| Key                      | Does                                                                                                                                            |
+|--------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
+| `j`, `k`, arrows         | Pick a row.                                                                                                                                     |
+| Enter, Tab               | On a device turns it on or off, on a setting changes it, on a render pauses or resumes it, or tries a failed one again.                         |
+| `d`                      | Removes and unpairs a device, or cancels a render. Asks first.                                                                                  |
+| `a`                      | Asks for the address and the code of a device and adds it, like `tachytome add`. Esc or Ctrl+C there cancels.                                   |
+| `c`                      | Opens pairing like `tachytome pair`. The code and its time are shown while it's open, whoever opened it.                                        |
+| `y`, `n`                 | Accept or refuse a machine that wants to pair, which is asked about whenever one does. The log line of a request says to run `tachytome`.       |
+| `p`                      | Pauses this machine or resumes it, see Pausing. While it renders for a host, asks: `c` gives that render back, `w` waits for it, Esc leaves it. |
+| `P`                      | Pauses the queue or resumes it, like `pause-queue`.                                                                                             |
+| `l`                      | Shows only the log, and back.                                                                                                                   |
+| `q`, the terminal closes | Leaves, the daemon keeps running, also one that would have exited when idle.                                                                    |
+| Ctrl+C                   | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves.                                              |
 
+- Renders of other machines are only shown, their own machine pauses and cancels them.
 - Autostart, a job in a shell's background and redirected output are no terminal, the daemon runs right there.
 - If none can be started in the background it runs right there too, which prints why.
 - It ends when the daemon does, by itself or because something else stopped it.
@@ -94,6 +98,7 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                                            |
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                                                                     |
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.                                              |
+| `daemon/guests.json`    | daemon | The renders hosts gave this machine, for the panel, see guests.json.                                                  |
 | `daemon/id.json`        | daemon | This install's random id, see Ids.                                                                                    |
 | `daemon/remote.json`    | daemon | `version`, `on`, see Remote. Missing is off.                                                                          |
 | `daemon/farm.json`      | daemon | `version`, `on`, see Farms. Missing is off.                                                                           |
@@ -217,6 +222,11 @@ A failed job leaves no temp output.
 - A device's key is looked up by its `name` in the list, so that has to be the name it paired under, or got by `rename`.
 - `ffmpeg`, `encoders` and `features` stay while a device is offline or off, until the daemon restarts.
 - `last_seen` alone doesn't rewrite the file, it is as fresh as the entry's last other change.
+
+### guests.json
+
+`{"version": 1, "guests": [...]}`, each entry a render of a host: `id`, `host`, `state`, `device` (which has it, `local` for this machine, else null), `progress` as in `jobs/<id>.json`. Written at most once a second, and only when it changed.
+`state` is `receiving` (its input arrives), `waiting`, `sending` (to a device of this farm), `rendering`, `paused`, `done` until the host fetched it, or `failed`.
 
 ## Remote
 

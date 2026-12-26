@@ -719,9 +719,9 @@ test "p in a terminal asks about the render of another machine, waiting pauses o
     try d.stop();
     d.kind = .terminal;
     try d.restart();
-    try d.waitOutput("p pause, P pause queue, c pair, a add, d detach");
+    try d.waitOutput("p pause, P pause queue");
     try d.press("P");
-    try d.waitOutput("Queue paused, p pause, P resume queue");
+    try d.waitOutput("p pause, P resume queue");
     try std.testing.expectEqual(1, try d.countInLog("queue paused"));
     try d.press("P");
     try d.waitLogged("queue resumed");
@@ -736,14 +736,16 @@ test "p in a terminal asks about the render of another machine, waiting pauses o
     try h.waitProgress("m3");
     // The status follows a moment later.
     try h.sleep(1000);
+    try d.waitOutput("rendering for another machine");
+    try d.waitOutput("from ");
     try d.press("p");
     try d.waitOutput("c cancel it, w wait for it, Esc back");
     try d.press("w");
-    try d.waitOutput("Pauses when done, p resume");
+    try d.waitOutput("pauses when done");
     try h.submit("m4", &slow, input, temp, null);
     try h.waitFor("m3", .{ .state = "done" });
     try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
-    try d.waitOutput("Paused, p resume");
+    try d.waitOutput("\x1b[33mpaused\x1b[0m");
     try h.waitDevice("paused", true);
     try h.waitFor("m4", .{ .state = "waiting" });
     try d.press("p");
@@ -1048,9 +1050,8 @@ test "in an attached terminal c shows a code, y answers a request and a adds a d
     try other.askDevice(device_port);
     try other.waitPairing(.request);
     const request = try other.pairingRequest();
-    try shown.waitOutput(try std.fmt.bufPrint(&expected, "wants to pair, number: {s}", .{request.number}));
-    try shown.waitOutput("run tachytome to answer");
-    try shown.waitOutput(try std.fmt.bufPrint(&expected, "Does it show {s} too? y accept, n refuse", .{request.number}));
+    try shown.waitLogged("run tachytome to answer");
+    try shown.waitOutput(try std.fmt.bufPrint(&expected, " show {s} too? y accept, n refuse", .{request.number}));
     try shown.press("y");
     try shown.waitOutput("Accepted, waiting for its yes");
     try other.answerRequest(&request.id, true);
@@ -1066,8 +1067,49 @@ test "in an attached terminal c shows a code, y answers a request and a adds a d
     try shown.press(&wanted);
     try shown.press("\n");
     try shown.waitOutput("Added ");
+
+    // The new device is under this machine, which is picked.
+    const name = try peerName(&shown);
+    defer shown.gpa.free(name);
+    try shown.waitDeviceNamed(1, name, "idle");
+    try shown.sleep(1500);
+    try shown.press("j");
+    try shown.waitOutput("Enter turn off, d remove");
+    try shown.press("\n");
+    try shown.waitDeviceNamed(1, name, "off");
+    try shown.waitOutput("Enter turn on, d remove");
     try shown.press("d");
+    try shown.waitOutput("Remove and unpair ");
+    try shown.press("y");
+    try shown.waitOutput("Removed ");
+    try shown.press("q");
     try std.testing.expectEqual(0, try shown.waitExit());
+}
+
+test "the settings in an attached terminal change what the daemon does" {
+    var h = try Harness.startInTerminal();
+    defer h.deinit();
+    errdefer h.dumpLog();
+    try h.waitOutput("q leave, Ctrl+C stop");
+    try h.waitLogged("remote is on");
+    try h.sleep(1500);
+    // This machine, then the settings.
+    try h.press("j");
+    try h.sleep(300);
+    try h.press("\n");
+    try h.waitLogged("remote is off");
+    try h.press("j");
+    try h.sleep(300);
+    try h.press("\n");
+    try h.waitLogged("farm is on");
+    try h.waitOutput("Remote is off, a farm needs it on");
+    try h.press("j");
+    try h.sleep(300);
+    try h.press("\n");
+    try h.waitLogged("options read");
+    try h.command(&.{"set"}, 0, "farm-renders on");
+    try h.press("q");
+    try std.testing.expectEqual(0, try h.waitExit());
 }
 
 /// A host whose only device is a farm, which has one worker and renders itself too. All have the same hostname,
@@ -1411,13 +1453,13 @@ test "machines that share a name are numbered when added, or called what you say
 
 const ctrl_c = "\x03";
 
-test "tachytome in a terminal starts a daemon, d leaves it running, and Ctrl+C in the next one stops it" {
+test "tachytome in a terminal starts a daemon, q leaves it running, and Ctrl+C in the next one stops it" {
     var h = try Harness.startInTerminal();
     defer h.deinit();
     errdefer h.dumpLog();
-    try h.waitOutput("d detach, Ctrl+C stop");
+    try h.waitOutput("q leave, Ctrl+C stop");
     try h.waitOutput("remote is on");
-    try h.press("d");
+    try h.press("q");
     try std.testing.expectEqual(0, try h.waitExit());
     try h.waitOutput("Detached, it keeps running");
     const daemon = try h.daemonPid();
@@ -1426,7 +1468,7 @@ test "tachytome in a terminal starts a daemon, d leaves it running, and Ctrl+C i
     try std.testing.expect(h.pidAlive(daemon));
 
     try h.restart();
-    try h.waitOutput("d detach, Ctrl+C stop");
+    try h.waitOutput("q leave, Ctrl+C stop");
     try h.waitOutput("remote is on");
     try std.testing.expectEqual(daemon, try h.daemonPid());
     try h.press(ctrl_c);

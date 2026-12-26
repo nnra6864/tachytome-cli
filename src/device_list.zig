@@ -52,6 +52,14 @@ pub fn without(arena: Allocator, list: []const Entry, name: []const u8) Allocato
     return try std.mem.concat(arena, Entry, &.{ list[0..index], list[index + 1 ..] });
 }
 
+/// `list` with the device `name` on or off, null when it isn't in there.
+pub fn turned(arena: Allocator, list: []const Entry, name: []const u8, on: bool) Allocator.Error!?[]const Entry {
+    const index = find(list, name) orelse return null;
+    const copy = try arena.dupe(Entry, list);
+    copy[index].on = on;
+    return copy;
+}
+
 fn find(list: []const Entry, name: []const u8) ?usize {
     for (list, 0..) |entry, i| if (std.mem.eql(u8, entry.name, name)) return i;
     return null;
@@ -75,6 +83,8 @@ test "the list round trips, a missing one is only this machine" {
     try std.testing.expectEqualStrings("local", list[0].name);
     try std.testing.expectEqualStrings("desk", list[1].name);
     try std.testing.expectEqual(2, list[1].addresses.len);
+    try std.testing.expect(!(try turned(arena, list, "desk", false)).?[1].on);
+    try std.testing.expectEqual(null, try turned(arena, list, "phone", false));
     try std.testing.expectEqual(null, try without(arena, list, "phone"));
     try std.testing.expectEqual(1, (try without(arena, list, "desk")).?.len);
 }

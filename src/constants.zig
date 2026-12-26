@@ -141,6 +141,15 @@ pub const options_name = "options.json";
 /// Version written to `options.json`.
 pub const options_version: u32 = 1;
 
+/// The renders other machines gave this one, for the panel of `tachytome`.
+pub const guest_list_name = "guests.json";
+
+/// Version written to `guests.json`.
+pub const guest_list_version: u32 = 1;
+
+/// `guests.json` isn't written more often than this.
+pub const guest_list_interval_ms: i64 = 1000;
+
 /// Name of the device that is this machine.
 pub const local_device_name = "local";
 
@@ -162,6 +171,15 @@ pub const idle_exit_ms: i64 = 60 * 1000;
 
 /// Lines of the log `tachytome` shows of a daemon that already ran.
 pub const attach_lines: usize = 100;
+
+/// The panel of `tachytome` keeps this much of the log.
+pub const panel_log_max_bytes: usize = 64 * 1024;
+
+/// How often the panel reads what the devices and the renders do.
+pub const panel_refresh_ms: i64 = 1000;
+
+/// After the user did something it reads that every tick for this long.
+pub const panel_eager_ms: i64 = 1500;
 
 /// Ctrl+C stops a rendering daemon when it's pressed again within this long.
 pub const attach_again_ms: i64 = 10 * 1000;

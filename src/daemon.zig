@@ -10,6 +10,7 @@ const dispatch = @import("dispatch.zig");
 const device_list = @import("device_list.zig");
 const errands = @import("errands.zig");
 const farm = @import("farm.zig");
+const GuestList = @import("GuestList.zig");
 const Guests = @import("Guests.zig");
 const Hub = @import("Hub.zig");
 const inbox = @import("inbox.zig");
@@ -164,6 +165,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
     var client_checks: ClientChecks = .{};
     var cuts: Cuts = .{};
     defer cuts.deinit(gpa);
+    var guest_list: GuestList = .{};
     var first = true;
     while (!signals.stopRequested()) {
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
@@ -199,6 +201,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
+        guest_list.poll(io, gpa, dirs.daemon, parts.guests, now_ms);
         if (hub.stop_pid) |stop_pid| {
             hub.stop_pid = null;
             // One left for a daemon that was already gone must not stop this one.

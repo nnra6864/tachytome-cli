@@ -1,4 +1,4 @@
-//! Asks for the address and the code of a device on the bottom line of the attached terminal.
+//! Asks for the address and the code of a device on one line of the panel.
 
 const std = @import("std");
 const constants = @import("constants.zig");

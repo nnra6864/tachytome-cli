@@ -5,7 +5,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Adding = @import("Adding.zig");
 const constants = @import("constants.zig");
-const device_list = @import("device_list.zig");
 const pair_command = @import("pair_command.zig");
 const pairing = @import("pairing.zig");
 const pairing_file = @import("pairing_file.zig");
@@ -58,15 +57,10 @@ const Command = struct {
     }
 
     fn remove(c: *const Command, name: []const u8) !u8 {
-        const list = try device_list.read(c.arena, c.io, c.place.state);
-        const rest = if (std.mem.eql(u8, name, constants.local_device_name)) null else try device_list.without(c.arena, list, name);
-        if (rest == null) {
+        if (std.mem.eql(u8, name, constants.local_device_name) or !try c.place.remove(c.arena, name)) {
             try c.say("No device {s}\n", .{name});
             return failed_exit_code;
         }
-        // While the daemon still knows its address, so the device hears of it too.
-        try c.place.send(c.arena, .{ .type = "unpair", .name = name });
-        try c.place.save(c.arena, rest.?);
         try c.say("Removed {s}\n", .{name});
         return 0;
     }

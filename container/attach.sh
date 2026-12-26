@@ -1,6 +1,6 @@
 #!/bin/sh
 # Attaches to the tachytome container on this machine, or runs a tachytome command in it:
-#   ./attach.sh                          its log, the last line shows the keys
+#   ./attach.sh                          its panel, the last line shows the keys
 #   ./attach.sh pair                     a code to pair with
 #   ./attach.sh add 192.168.1.21 123456  a device for the farm
 # If several run, -c <container> before the rest picks one.

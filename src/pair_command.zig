@@ -20,7 +20,7 @@ const failed_exit_code: u8 = 1;
 const file_max_bytes = 4096;
 /// The window is gone a moment after `until`, so a file that still shows it this long after is stale.
 pub const until_slack_s: i64 = 2;
-/// The line with the code, here and in the attached terminal.
+/// The line with the code, here and in the panel.
 pub const code_format = "Pairing code: {s} (valid for {d} s)";
 
 /// What `pairing.json` holds that this command needs.

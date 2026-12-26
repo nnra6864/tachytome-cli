@@ -24,12 +24,9 @@ const never_record = "never\n";
 pub fn offer(io: Io, gpa: std.mem.Allocator, daemon_dir: Io.Dir, port_text: ?[]const u8) !void {
     if (builtin.os.tag != .linux) return;
     if (!try Io.File.stdin().isTty(io) or !try Io.File.stdout().isTty(io)) return;
-    const tool = active(io, gpa) orelse return;
     var state = try daemon_dir.openDir(io, "..", .{});
     defer state.close(io);
-    var record_buf: [64]u8 = undefined;
-    const record: ?[]const u8 = state.readFile(io, constants.firewall_name, &record_buf) catch null;
-    if (isSettled(tool, record, exists(io, ufw_profile_path))) return;
+    const tool = unsettled(io, gpa, state) orelse return;
 
     const port = findPort(io, gpa, daemon_dir, port_text);
     var buf: [script_max_bytes + 256]u8 = undefined;
@@ -47,6 +44,18 @@ pub fn offer(io: Io, gpa: std.mem.Allocator, daemon_dir: Io.Dir, port_text: ?[]c
     var new_buf: [64]u8 = undefined;
     try atomic_file.write(io, state, constants.firewall_name, try std.fmt.bufPrint(&new_buf, "{t} {d}\n", .{ tool, port }));
     try say(io, try std.fmt.bufPrint(&buf, "{t} lets port {d} through\n", .{ tool, port }));
+}
+
+/// Whether `offer` would have something to ask.
+pub fn isInTheWay(io: Io, gpa: std.mem.Allocator, state: Io.Dir) bool {
+    return builtin.os.tag == .linux and unsettled(io, gpa, state) != null;
+}
+
+fn unsettled(io: Io, gpa: std.mem.Allocator, state: Io.Dir) ?Tool {
+    const tool = active(io, gpa) orelse return null;
+    var record_buf: [64]u8 = undefined;
+    const record: ?[]const u8 = state.readFile(io, constants.firewall_name, &record_buf) catch null;
+    return if (isSettled(tool, record, exists(io, ufw_profile_path))) null else tool;
 }
 
 /// Whether there is nothing to ask: the rule is there, or the user said never.

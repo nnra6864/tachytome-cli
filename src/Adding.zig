@@ -1,4 +1,4 @@
-//! Adds a device with the code it shows, for `tachytome add` and the attached terminal: asks the daemon to pair,
+//! Adds a device with the code it shows, for `tachytome add` and the panel: asks the daemon to pair,
 //! gives the device another name if its own is taken, and puts it in the list once it paired.
 
 const std = @import("std");
@@ -36,7 +36,12 @@ pub const Place = struct {
 
     /// Null when it isn't there or can't be read yet. Lives in `arena`.
     pub fn readFile(place: *const Place, comptime T: type, arena: Allocator, name: []const u8) ?T {
-        const text = place.daemon.readFileAlloc(place.io, name, arena, .limited(constants.device_list_max_bytes)) catch return null;
+        return place.readLargeFile(T, arena, name, constants.device_list_max_bytes);
+    }
+
+    /// The same for one that may have up to `max_bytes`.
+    pub fn readLargeFile(place: *const Place, comptime T: type, arena: Allocator, name: []const u8, max_bytes: usize) ?T {
+        const text = place.daemon.readFileAlloc(place.io, name, arena, .limited(max_bytes)) catch return null;
         return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
     }
 
@@ -44,6 +49,23 @@ pub const Place = struct {
     pub fn save(place: *const Place, arena: Allocator, list: []const Devices.Entry) !void {
         try device_list.write(arena, place.io, place.state, list);
         try place.send(arena, .{ .type = "list" });
+    }
+
+    /// Unpairs the device `name` and takes it off the list, false when it isn't in there.
+    pub fn remove(place: *const Place, arena: Allocator, name: []const u8) !bool {
+        const list = try device_list.read(arena, place.io, place.state);
+        const rest = try device_list.without(arena, list, name) orelse return false;
+        // While the daemon still knows its address, so the device hears of it too.
+        try place.send(arena, .{ .type = "unpair", .name = name });
+        try place.save(arena, rest);
+        return true;
+    }
+
+    /// Turns the device `name` on or off, false when it isn't in the list.
+    pub fn turn(place: *const Place, arena: Allocator, name: []const u8, on: bool) !bool {
+        const list = try device_list.read(arena, place.io, place.state);
+        try place.save(arena, try device_list.turned(arena, list, name, on) orelse return false);
+        return true;
     }
 };
 

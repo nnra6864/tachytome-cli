@@ -18,7 +18,7 @@ Then add the machine in Tachytome's Devices, `s-s` `D`, and say yes on both. Whe
 
 | Command                          | Does                                                                                           |
 |----------------------------------|------------------------------------------------------------------------------------------------|
-| `tachytome`                      | Starts it or attaches to it, the last line shows the keys, `c` and `a` pair.                   |
+| `tachytome`                      | Starts it and opens its panel: devices, renders, settings and the log. `q` leaves it running.   |
 | `tachytome remote on\|off`       | Lets paired machines connect, off by default.                                                  |
 | `tachytome pair`                 | Shows a code to pair with, or asks about a machine that wants to.                              |
 | `tachytome farm on\|off`         | Hands renders it gets on to its own devices.                                                   |
@@ -60,12 +60,12 @@ podman compose up -d device   # or farm
 ```
 
 The first start builds it, which takes a few minutes.<br>
-`./attach.sh` is `tachytome` in the container: alone it attaches, else it runs any command from the table, e.g. on a farm `./attach.sh add 192.168.1.21 123456`.
+`./attach.sh` is `tachytome` in the container: alone it opens the panel, else it runs any command from the table, e.g. on a farm `./attach.sh add 192.168.1.21 123456`.
 
 - `TACHYTOME_NAME=nas` in a file called `.env` next to `compose.yaml` names it, `TACHYTOME_PORT` changes the port.
 - It uses the machine's own network, so its firewall has to let the port in, and names like those of a VPN work.
 - For hardware encoders uncomment `devices` in `compose.yaml`.
-- When a machine asks to pair, `./attach.sh` shows its number, `y` accepts it.
+- When a machine asks to pair, the panel shows its number, `y` accepts it.
 - `git pull` and `podman compose up -d --build device` update it, without `--build` the old one keeps running. Pairings and renders are in a volume and stay.
 - Podman without root starts it with the machine after `systemctl --user enable podman-restart` and `loginctl enable-linger`.
 
