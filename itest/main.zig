@@ -719,7 +719,7 @@ test "p in a terminal asks about the render of another machine, waiting pauses o
     try d.stop();
     d.kind = .terminal;
     try d.restart();
-    try d.waitOutput("p pause, P pause queue, d detach");
+    try d.waitOutput("p pause, P pause queue, c pair, a add, d detach");
     try d.press("P");
     try d.waitOutput("Queue paused, p pause, P resume queue");
     try std.testing.expectEqual(1, try d.countInLog("queue paused"));
@@ -739,7 +739,7 @@ test "p in a terminal asks about the render of another machine, waiting pauses o
     try d.press("p");
     try d.waitOutput("c cancel it, w wait for it, Esc back");
     try d.press("w");
-    try d.waitOutput("Pausing when done, p resume");
+    try d.waitOutput("Pauses when done, p resume");
     try h.submit("m4", &slow, input, temp, null);
     try h.waitFor("m3", .{ .state = "done" });
     try std.testing.expectEqual(slow_frames, try h.countFrames(temp));
@@ -1016,6 +1016,57 @@ test "tachytome pair asks about a request, and a y there and a yes from the host
     try shown.waitOutput("\nPaired with ");
     try host.waitPairing(.paired);
     shown.stopBackground();
+}
+
+test "tachytome pair in a terminal counts down on one line" {
+    var shown = try Harness.startPairInTerminal(pair_command_port);
+    defer shown.deinit();
+    var host = try Harness.startOnPort(host_port);
+    defer host.deinit();
+    const code = try shown.pairingCode();
+    var expected: [64]u8 = undefined;
+    try shown.waitOutput(try std.fmt.bufPrint(&expected, "\rPairing code: {s} (valid for 116 s)", .{code}));
+    try host.pairWith(pair_command_port, &code);
+    try std.testing.expectEqual(0, try shown.waitExit());
+    try shown.waitOutput("\rPaired with ");
+    shown.stopBackground();
+}
+
+test "in an attached terminal c shows a code, y answers a request and a adds a device" {
+    var shown = try Harness.startInTerminalOnPort(device_port);
+    defer shown.deinit();
+    errdefer shown.dumpLog();
+    var other = try Harness.startOnPort(host_port);
+    defer other.deinit();
+    try shown.waitOutput("listening on port");
+
+    try shown.press("c");
+    const code = try shown.pairingCode();
+    var expected: [64]u8 = undefined;
+    try shown.waitOutput(try std.fmt.bufPrint(&expected, "Pairing code: {s} (valid for 117 s)", .{code}));
+
+    try other.askDevice(device_port);
+    try other.waitPairing(.request);
+    const request = try other.pairingRequest();
+    try shown.waitOutput(try std.fmt.bufPrint(&expected, "wants to pair, number: {s}", .{request.number}));
+    try shown.waitOutput("Does it show the same number? y yes, n no");
+    try shown.press("y");
+    try shown.waitOutput("Waiting for its yes");
+    try other.answerRequest(&request.id, true);
+    try other.waitPairing(.paired);
+    try shown.waitOutput("paired with host ");
+
+    try other.send("pair_code", "");
+    const wanted = try other.pairingCode();
+    try shown.press("a");
+    try shown.waitOutput("Address of the device");
+    try shown.press(try std.fmt.bufPrint(&expected, "127.0.0.1:{d}\n", .{host_port}));
+    try shown.waitOutput("Code 127.0.0.1:");
+    try shown.press(&wanted);
+    try shown.press("\n");
+    try shown.waitOutput("Added ");
+    try shown.press("d");
+    try std.testing.expectEqual(0, try shown.waitExit());
 }
 
 /// A host whose only device is a farm, which has one worker and renders itself too. All have the same hostname,

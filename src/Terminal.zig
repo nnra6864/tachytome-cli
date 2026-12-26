@@ -13,18 +13,35 @@ const windows = std.os.windows;
 const is_windows = builtin.os.tag == .windows;
 
 /// What the user did.
-pub const Event = enum {
+pub const Event = union(enum) {
     none,
-    detach,
-    pause,
-    pause_queue,
-    cancel,
-    wait,
-    escape,
+    typed: Typed,
     interrupt,
     closed,
     /// It was suspended, this isn't a key.
     @"resume",
+};
+
+/// What came in at once: a key, held or not, a paste, or what a key like an arrow sends.
+pub const Typed = struct {
+    buffer: [64]u8,
+    length: usize,
+
+    pub fn of(bytes: []const u8) Typed {
+        var typed: Typed = .{ .buffer = undefined, .length = bytes.len };
+        @memcpy(typed.buffer[0..bytes.len], bytes);
+        return typed;
+    }
+
+    pub fn text(typed: *const Typed) []const u8 {
+        return typed.buffer[0..typed.length];
+    }
+
+    /// The key when it is one by itself, null for text with it inside.
+    pub fn key(typed: *const Typed) ?u8 {
+        if (typed.length == 0 or !std.mem.allEqual(u8, typed.text(), typed.buffer[0])) return null;
+        return typed.buffer[0];
+    }
 };
 
 const State = if (is_windows) windows.HANDLE else posix.termios;
@@ -98,10 +115,10 @@ pub fn read(terminal: *const Terminal, timeout_ms: u31) !Event {
 fn readPosix(timeout_ms: u31) !Event {
     var fds = [_]posix.pollfd{.{ .fd = posix.STDIN_FILENO, .events = posix.POLL.IN, .revents = 0 }};
     if (try posix.poll(&fds, timeout_ms) == 0) return .none;
-    var buf: [64]u8 = undefined;
-    const len = posix.read(posix.STDIN_FILENO, &buf) catch return .closed;
-    if (len == 0) return .closed;
-    return eventOf(buf[0..len]);
+    var typed: Typed = .of("");
+    typed.length = posix.read(posix.STDIN_FILENO, &typed.buffer) catch return .closed;
+    if (typed.length == 0) return .closed;
+    return .{ .typed = typed };
 }
 
 fn readWindows(terminal: *const Terminal, timeout_ms: u31) Event {
@@ -113,25 +130,7 @@ fn readWindows(terminal: *const Terminal, timeout_ms: u31) Event {
     const key = records[0].event.key;
     // Shift and the like come without a character.
     if (key.down == 0 or key.char == 0) return .none;
-    return keyEvent(key.char);
-}
-
-/// Only a key by itself counts, held or not, no text with it inside, like a paste or what an arrow key sends.
-fn eventOf(typed: []const u8) Event {
-    if (!std.mem.allEqual(u8, typed, typed[0])) return .none;
-    return keyEvent(typed[0]);
-}
-
-fn keyEvent(char: u16) Event {
-    return switch (char) {
-        'd' => .detach,
-        'p' => .pause,
-        'P' => .pause_queue,
-        'c' => .cancel,
-        'w' => .wait,
-        std.ascii.control_code.esc => .escape,
-        else => .none,
-    };
+    return .{ .typed = .of(&.{std.math.cast(u8, key.char) orelse return .none}) };
 }
 
 // Also false when stdin isn't this process's terminal.
@@ -142,12 +141,10 @@ fn isInForeground() bool {
     return group == std.os.linux.getpgid(0);
 }
 
-test "a key does something, a paste or an arrow key doesn't" {
-    try std.testing.expectEqual(.detach, eventOf("d"));
-    try std.testing.expectEqual(.pause, eventOf("pp"));
-    try std.testing.expectEqual(.pause_queue, eventOf("P"));
-    try std.testing.expectEqual(.escape, eventOf("\x1b"));
-    try std.testing.expectEqual(.none, eventOf("q"));
-    try std.testing.expectEqual(.none, eventOf("cd dir"));
-    try std.testing.expectEqual(.none, eventOf("\x1b[D"));
+test "a key by itself is one, a paste or an arrow key isn't" {
+    try std.testing.expectEqual('d', Typed.of("d").key());
+    try std.testing.expectEqual('p', Typed.of("pp").key());
+    try std.testing.expectEqual(std.ascii.control_code.esc, Typed.of("\x1b").key());
+    try std.testing.expectEqual(null, Typed.of("cd dir").key());
+    try std.testing.expectEqual(null, Typed.of("\x1b[D").key());
 }

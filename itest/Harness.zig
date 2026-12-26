@@ -34,7 +34,7 @@ pub const PairingWant = union(enum) {
     error_is: []const u8,
 };
 
-const Kind = enum { daemon, daemon_hello, pair_command, terminal };
+const Kind = enum { daemon, daemon_hello, pair_command, terminal, pair_terminal };
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -71,6 +71,16 @@ pub fn startInTerminal() !Harness {
     return begin(null, .terminal);
 }
 
+/// Like `startInTerminal`, the daemon listens on `port`.
+pub fn startInTerminalOnPort(port: u16) !Harness {
+    return begin(port, .terminal);
+}
+
+/// Like `startPairCommand`, in a terminal of its own.
+pub fn startPairInTerminal(port: u16) !Harness {
+    return begin(port, .pair_terminal);
+}
+
 fn begin(port: ?u16, kind: Kind) !Harness {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -91,6 +101,12 @@ fn begin(port: ?u16, kind: Kind) !Harness {
     const remote_path = try std.fmt.allocPrint(gpa, "{s}/remote.json", .{daemon_dir});
     defer gpa.free(remote_path);
     try std_dir.writeFile(io, .{ .sub_path = remote_path, .data = "{\"version\":1,\"on\":true}\n" });
+    if (kind == .pair_terminal) {
+        // In a terminal it offers to open a firewall that is on.
+        const firewall_path = try std.fmt.allocPrint(gpa, "{s}/tachytome/firewall", .{state_home});
+        defer gpa.free(firewall_path);
+        try std_dir.writeFile(io, .{ .sub_path = firewall_path, .data = "never\n" });
+    }
     if (kind != .pair_command) {
         const in_dir = try std.fmt.allocPrint(gpa, "{s}/in", .{daemon_dir});
         defer gpa.free(in_dir);
@@ -114,14 +130,14 @@ fn spawnDaemon(h: *Harness, state_home: []const u8) !std.process.Child {
     try env.put("XDG_STATE_HOME", state_home);
     var port_buf: [8]u8 = undefined;
     if (h.port) |port| try env.put("TACHYTOME_PORT", try std.fmt.bufPrint(&port_buf, "{d}", .{port}));
-    if (h.kind == .pair_command or h.kind == .terminal) {
+    if (h.kind == .pair_command or h.kind == .terminal or h.kind == .pair_terminal) {
         const out_path = try h.path("pair.out");
         defer h.gpa.free(out_path);
         const out = try std.Io.Dir.cwd().createFile(h.io, out_path, .{});
         defer out.close(h.io);
-        const in_terminal: []const []const u8 = &.{ "script", "-qefc", build_options.daemon_path, "/dev/null" };
+        const in_terminal: []const []const u8 = &.{ "script", "-qefc", if (h.kind == .pair_terminal) build_options.daemon_path ++ " pair" else build_options.daemon_path, "/dev/null" };
         return std.process.spawn(h.io, .{
-            .argv = if (h.kind == .terminal) in_terminal else &.{ build_options.daemon_path, "pair" },
+            .argv = if (h.kind != .pair_command) in_terminal else &.{ build_options.daemon_path, "pair" },
             .environ_map = &env,
             .stdin = .pipe,
             .stdout = .{ .file = out },
@@ -290,7 +306,7 @@ pub fn countJobs(h: *Harness, id: []const u8) !usize {
 /// Kills a daemon that is still running, then frees everything.
 pub fn deinit(h: *Harness) void {
     h.kill();
-    if (h.kind == .pair_command or h.kind == .terminal) h.stopBackground();
+    if (h.kind == .pair_command or h.kind == .terminal or h.kind == .pair_terminal) h.stopBackground();
     h.gpa.free(h.daemon_dir);
     h.gpa.free(h.root);
     h.tmp.cleanup();

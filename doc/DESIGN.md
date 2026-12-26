@@ -62,7 +62,10 @@ The keys stay on the last line, under the log.
 | `d`             | Detaches, the daemon keeps running, also one that would have exited when idle.                                                                  |
 | `p`             | Pauses this machine or resumes it, see Pausing. While it renders for a host, asks: `c` gives that render back, `w` waits for it, Esc leaves it. |
 | `P`             | Pauses the queue or resumes it, like `pause-queue`.                                                                                             |
-| Terminal closes | Same.                                                                                                                                           |
+| `c`             | Opens pairing like `tachytome pair`. The code and its time stay on the last line while it's open, whoever opened it.                            |
+| `a`             | Asks for the address and the code of a device and adds it, like `tachytome add`. Esc or Ctrl+C there cancels.                                   |
+| `y`, `n`        | Answer a machine that wants to pair, which is asked about whenever one does.                                                                    |
+| Terminal closes | Same as `d`.                                                                                                                                           |
 | Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves.                                              |
 
 - Autostart, a job in a shell's background and redirected output are no terminal, the daemon runs right there.
@@ -515,7 +518,7 @@ Once stored, `last` is `ok` with the new name. A daemon that stops forgets a wai
 On the device's side nobody is asked: a host whose name another one has is called by its id in hex, until it's renamed. The log says so, `last` has the host's own name.
 A taken name whose key has no id is replaced there, it may be the same host from before ids.
 
-`tachytome pair` sends `pair_code` to the running daemon, starting a plain `tachytome` in the background if none runs, prints the code, and waits for `last` to say paired (exit 0) or the window to close (exit 1).
+`tachytome pair` sends `pair_code` to the running daemon, starting a plain `tachytome` in the background if none runs, prints the code, in a terminal with the time it has left counting down, and waits for `last` to say paired (exit 0) or the window to close (exit 1).
 `unpair` deletes the key here and tells the other side, whichever of the two is the host. A device in the list that isn't connected is dialed once for it, so Tachytome sends `unpair` before a `devices` without it.
 
 ### Liveness
@@ -552,6 +555,7 @@ Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Wind
 - `start.sh` turns remote on, the farm on or off by `TACHYTOME_FARM`, and becomes the daemon. It has no terminal, so it stays in the foreground and its log is the container's.
 - `XDG_STATE_HOME` is `/state`, a volume. Nothing else is written but `/tmp`, so the root file system is read-only.
 - It is root in the container without any capability, which rootless Podman maps to the user who started it.
+- It uses the machine's network and `/etc/resolv.conf`. In a network of its own it got other name servers than the machine, which don't know the names of a VPN, and Podman's config can set some for every container.
 - The name for pairing is the container's hostname, `compose.yaml` sets it, a random id would be forgotten with the container.
 - `attach.sh` runs `tachytome` in it with `exec`. The restart policy would bring a daemon stopped with Ctrl+C right back, so it stops the container then, which it sees by the log line.
 - `tachytome update` can't replace the program there and says how to build the image again.

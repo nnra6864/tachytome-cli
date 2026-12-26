@@ -8,6 +8,7 @@ const constants = @import("constants.zig");
 const firewall = @import("firewall.zig");
 const inbox = @import("inbox.zig");
 const pairing_file = @import("pairing_file.zig");
+const Screen = @import("Screen.zig");
 const state_dir = @import("state_dir.zig");
 const status = @import("status.zig");
 const switch_file = @import("switch_file.zig");
@@ -18,7 +19,9 @@ const Io = std.Io;
 const failed_exit_code: u8 = 1;
 const file_max_bytes = 4096;
 /// The window is gone a moment after `until`, so a file that still shows it this long after is stale.
-const until_slack_s: i64 = 2;
+pub const until_slack_s: i64 = 2;
+/// The line with the code, here and in the attached terminal.
+pub const code_format = "Pairing code: {s} (valid for {d} s)";
 
 /// What `pairing.json` holds that this command needs.
 pub const Snapshot = struct {
@@ -31,6 +34,7 @@ pub const Snapshot = struct {
         id: []const u8,
         name: []const u8,
         number: []const u8,
+        until: i64 = 0,
         incoming: bool,
         answered: bool,
     };
@@ -41,6 +45,16 @@ pub const Snapshot = struct {
         ok: bool,
         @"error": ?[]const u8 = null,
     };
+};
+
+/// Where this command writes. On a terminal the code stays on the last line and its time counts down.
+const Output = struct {
+    screen: Screen,
+    is_live: bool,
+
+    fn say(output: *Output, text: []const u8) !void {
+        try output.screen.show(text, "");
+    }
 };
 
 /// What to do after reading `pairing.json`.
@@ -107,6 +121,11 @@ pub fn run(init: std.process.Init) !u8 {
 }
 
 fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, in_dir: Io.Dir, start_s: i64) !u8 {
+    var out_buffer: [512]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &out_buffer);
+    // On Windows the shell has the last line already, it doesn't wait for this.
+    const is_live = builtin.os.tag != .windows and try Io.File.stdout().isTty(io);
+    var output: Output = .{ .screen = .{ .writer = &out.interface }, .is_live = is_live };
     var question: Question = .{};
     defer question.deinit(io);
     const waited_from_ms = Io.Clock.awake.now(io).toMilliseconds();
@@ -124,34 +143,36 @@ fn wait(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, in_dir: Io.Dir, start_s: i6
             defer if (parsed) |*p| p.deinit();
             const snapshot: Snapshot = if (parsed) |p| p.value else .{};
             const step = decide(snapshot, start_s, now_s, shown_any);
-            if (step == .wait or step == .window) try question.close(io);
+            if (step == .wait or step == .window) try question.close(&output);
             switch (step) {
                 .wait => {},
-                .window => |w| if (!shown_any or !std.mem.eql(u8, &shown, w.code)) {
+                .window => |w| {
                     if (w.code.len != shown.len) return failed_exit_code;
+                    const is_new = !shown_any or !std.mem.eql(u8, &shown, w.code);
                     @memcpy(&shown, w.code);
                     shown_any = true;
                     var buf: [128]u8 = undefined;
-                    try say(io, try std.fmt.bufPrint(&buf, "Pairing code: {s} (valid for {d} s)\n", .{ w.code, w.seconds_left }));
+                    const line = try std.fmt.bufPrint(&buf, code_format ++ "\n", .{ w.code, w.seconds_left });
+                    if (output.is_live) try output.screen.show("", line[0 .. line.len - 1]) else if (is_new) try output.say(line);
                 },
                 .request => |request| {
                     shown_any = true;
-                    try question.ask(io, in_dir, request);
+                    try question.ask(io, &output, in_dir, request);
                 },
                 .paired => |name| {
                     var buf: [constants.name_max_bytes + 32]u8 = undefined;
-                    try say(io, try std.fmt.bufPrint(&buf, "Paired with {s}\n", .{name}));
+                    try output.say(try std.fmt.bufPrint(&buf, "Paired with {s}\n", .{name}));
                     return 0;
                 },
                 .failed => |reason| {
                     var buf: [192]u8 = undefined;
-                    try say(io, try std.fmt.bufPrint(&buf, "Not paired: {s}\n", .{pairing_file.describe(reason)}));
+                    try output.say(try std.fmt.bufPrint(&buf, "Not paired: {s}\n", .{pairing_file.describe(reason)}));
                     return failed_exit_code;
                 },
             }
         }
         if (!shown_any and Io.Clock.awake.now(io).toMilliseconds() - waited_from_ms > constants.pair_start_wait_ms) {
-            try say(io, "Not paired: no pairing window\n");
+            try output.say("Not paired: no pairing window\n");
             return failed_exit_code;
         }
         try io.sleep(.fromMilliseconds(constants.pair_poll_ms), .awake);
@@ -172,16 +193,16 @@ const Question = struct {
     }
 
     /// Asks about `request` once, and passes on what was typed since.
-    fn ask(q: *Question, io: Io, in_dir: Io.Dir, request: Snapshot.Request) !void {
+    fn ask(q: *Question, io: Io, output: *Output, in_dir: Io.Dir, request: Snapshot.Request) !void {
         if (request.id.len != q.id_buffer.len) return;
         if (!q.is_shown or !std.mem.eql(u8, &q.id_buffer, request.id)) {
             @memcpy(&q.id_buffer, request.id);
             q.is_shown = true;
             q.typed.store(.none, .monotonic);
             var buf: [constants.name_max_bytes + 128]u8 = undefined;
-            try say(io, try std.fmt.bufPrint(&buf, "{s} wants to pair, number: {s}\n", .{ request.name, request.number }));
-            if (!can_read_answers) return say(io, "Answer it in Tachytome\n");
-            try say(io, "Does it show the same number? (y/n)\n");
+            try output.say(try std.fmt.bufPrint(&buf, "{s} wants to pair, number: {s}\n", .{ request.name, request.number }));
+            if (!can_read_answers) return output.say("Answer it in Tachytome\n");
+            try output.say("Does it show the same number? (y/n)\n");
             if (q.reader == null) q.reader = try io.concurrent(readAnswers, .{ q, io });
         }
         const answer = q.typed.swap(.none, .monotonic);
@@ -189,15 +210,15 @@ const Question = struct {
         try inbox.writeAskAnswer(io, in_dir, Io.Clock.real.now(io).toMilliseconds(), ownPid(), &q.id_buffer, answer == .yes);
         if (answer == .yes and !request.answered) {
             var buf: [constants.name_max_bytes + 32]u8 = undefined;
-            try say(io, try std.fmt.bufPrint(&buf, "Waiting for {s}\n", .{request.name}));
+            try output.say(try std.fmt.bufPrint(&buf, "Waiting for {s}\n", .{request.name}));
         }
     }
 
     /// The request is gone.
-    fn close(q: *Question, io: Io) !void {
+    fn close(q: *Question, output: *Output) !void {
         if (!q.is_shown) return;
         q.is_shown = false;
-        try say(io, "The request ended\n");
+        try output.say("The request ended\n");
     }
 
     fn readAnswers(q: *Question, io: Io) void {

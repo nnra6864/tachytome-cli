@@ -93,6 +93,8 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Machines of different versions work together, what is too far apart says which side to update.
 - [x] Containers for a device and a farm, with a compose file for Podman and Docker and a script to attach.
 - [x] `tachytome add` numbers a device whose name is taken, or calls it what you say.
+- [x] Pairing in the attached terminal, `c` for a code, `a` to add a device, `y` and `n` for a request, and the time a code has left counts down.
+- [x] Containers use the machine's network and name servers, so names of a VPN work.
 
 ## Farms for others
 In this order, each is its own step. `doc/DESIGN.md` and Tachytome change with the first one.
