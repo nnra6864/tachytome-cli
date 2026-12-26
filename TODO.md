@@ -96,9 +96,22 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Pairing in the attached terminal, `c` for a code, `a` to add a device, `y` and `n` for a request, and the time a code has left counts down.
 - [x] Containers use the machine's network and name servers, so names of a VPN work.
 
+- [x] A panel in the terminal instead of only the log: devices, renders, settings and keys for all of it.
+
+## What devices can do
+The next one. The human wants to think about it first, so talk about it before building.
+Tachytome should only offer what can be rendered: with only the PC on, its Nvidia encoders, with only the laptop on, none of them.
+- What is there: every machine tests its hardware encoders, a farm reports every machine behind it, `devices.json` has it all in `encoders` and `features`, and a render only goes where its `needs` are met.
+- What is missing is mostly in Tachytome: its encoder list and options only know this machine.
+- [ ] `[?]` Which devices count: those that are on, or only those in reach right now. Offline ones forget theirs when the daemon restarts.
+- [ ] `[?]` What a preset with an encoder nobody has right now does: hidden, shown as not available, or queued until such a device is back.
+- [ ] A render that waits for a device with its encoder says so, with which one, instead of only waiting.
+- [ ] The panel shows what each device can do.
+
 ## Farms for others
 In this order, each is its own step. `doc/DESIGN.md` and Tachytome change with the first one.
 - [ ] Invites: `tachytome invite` on a farm prints one line with its address and a long key, pasted in Tachytome's Devices instead of an address. It pairs without anybody answering on the farm, works once, and is one machine at a time. It can have a name and an end date, for itself and for the access it gives.
+- [ ] The panel lists the paired hosts too and can remove one, now it only shows their renders.
 - [ ] The owner's side as commands with `--json`: list hosts and invites, see what each renders, remove one. All a panel or a payment service needs, those are their own projects and only call these.
 - [ ] Tachytome says when access ended, and that the owner of a farm can see the clips.
 - [ ] Before strangers get one: every render in a sandbox, without the machine's files and its network, also for URLs. `src/portable.zig` only catches mistakes.
