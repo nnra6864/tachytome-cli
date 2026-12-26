@@ -36,6 +36,14 @@ if [ "$(printf '%s\n' "$names" | wc -l)" -gt 1 ]; then
     exit 1
 fi
 
+# `up` without --build keeps the old image. The binary is as old as the build, git gives what it pulls the time of the pull.
+root=$(dirname -- "$0")/..
+built=$("$engine" exec "$names" stat -c %Y /usr/local/bin/tachytome 2>/dev/null) || built=
+if [ -n "$built" ] && [ -n "$(find "$root/src" "$root/build.zig" "$root/build.zig.zon" -newermt "@$built" 2>/dev/null)" ]; then
+    service=$("$engine" inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$names")
+    echo "The container is older than the source here, this updates it: $engine compose up -d --build $service" >&2
+fi
+
 tty=-i
 if [ -t 0 ] && [ -t 1 ]; then tty=-it; fi
 since=$(date +%s)
