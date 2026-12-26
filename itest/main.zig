@@ -1049,9 +1049,10 @@ test "in an attached terminal c shows a code, y answers a request and a adds a d
     try other.waitPairing(.request);
     const request = try other.pairingRequest();
     try shown.waitOutput(try std.fmt.bufPrint(&expected, "wants to pair, number: {s}", .{request.number}));
-    try shown.waitOutput("Does it show the same number? y yes, n no");
+    try shown.waitOutput("run tachytome to answer");
+    try shown.waitOutput(try std.fmt.bufPrint(&expected, "Does it show {s} too? y accept, n refuse", .{request.number}));
     try shown.press("y");
-    try shown.waitOutput("Waiting for its yes");
+    try shown.waitOutput("Accepted, waiting for its yes");
     try other.answerRequest(&request.id, true);
     try other.waitPairing(.paired);
     try shown.waitOutput("paired with host ");

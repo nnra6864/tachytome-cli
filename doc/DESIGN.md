@@ -64,7 +64,7 @@ The keys stay on the last line, under the log.
 | `P`             | Pauses the queue or resumes it, like `pause-queue`.                                                                                             |
 | `c`             | Opens pairing like `tachytome pair`. The code and its time stay on the last line while it's open, whoever opened it.                            |
 | `a`             | Asks for the address and the code of a device and adds it, like `tachytome add`. Esc or Ctrl+C there cancels.                                   |
-| `y`, `n`        | Answer a machine that wants to pair, which is asked about whenever one does.                                                                    |
+| `y`, `n`        | Accept or refuse a machine that wants to pair, which is asked about whenever one does. The log line of a request says to run `tachytome`.       |
 | Terminal closes | Same as `d`.                                                                                                                                           |
 | Ctrl+C          | Sends `stop`. While this machine renders, only when pressed again within 10 s. After that, leaves.                                              |
 

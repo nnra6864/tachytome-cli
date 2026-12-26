@@ -33,7 +33,7 @@ const Pairing = union(enum) {
     none,
     code: struct { digits: [constants.pair_code_digits]u8, seconds_left: i64 },
     /// A machine wants to pair.
-    request: struct { id: Ask.Id, is_answered: bool, seconds_left: i64 },
+    request: struct { id: Ask.Id, number: Ask.Number, is_answered: bool, seconds_left: i64 },
 };
 
 /// Remembers what the keys pressed so far were for.
@@ -120,9 +120,9 @@ const Presses = struct {
         if (presses.is_typing) return presses.prompt.text(buffer[0..AddPrompt.text_max_bytes]);
         const printed = switch (pairing) {
             .request => |request| if (request.is_answered)
-                std.fmt.bufPrint(buffer, "Waiting for its yes, n no ({d} s left)", .{request.seconds_left})
+                std.fmt.bufPrint(buffer, "Accepted, waiting for its yes, n refuse ({d} s left)", .{request.seconds_left})
             else
-                std.fmt.bufPrint(buffer, "Does it show the same number? y yes, n no ({d} s left)", .{request.seconds_left}),
+                std.fmt.bufPrint(buffer, "Does it show {s} too? y accept, n refuse ({d} s left)", .{ request.number, request.seconds_left }),
             .code => |code| std.fmt.bufPrint(buffer, pair_command.code_format ++ leave_keys, .{ code.digits, code.seconds_left }),
             .none => if (presses.is_adding) "Adding it" ++ leave_keys else keysText(doing),
         };
@@ -293,8 +293,8 @@ fn lookAtPairing(place: Adding.Place, arena: Allocator, before: Pairing, lines: 
 
 /// A daemon that was killed leaves its file, so what ended long ago is nothing.
 fn pairingOf(snapshot: pair_command.Snapshot, now_s: i64) Pairing {
-    if (snapshot.request) |request| if (request.incoming and request.id.len == @sizeOf(Ask.Id) and now_s <= request.until + pair_command.until_slack_s) {
-        return .{ .request = .{ .id = request.id[0..@sizeOf(Ask.Id)].*, .is_answered = request.answered, .seconds_left = @max(request.until - now_s, 0) } };
+    if (snapshot.request) |request| if (request.incoming and request.id.len == @sizeOf(Ask.Id) and request.number.len == @sizeOf(Ask.Number) and now_s <= request.until + pair_command.until_slack_s) {
+        return .{ .request = .{ .id = request.id[0..@sizeOf(Ask.Id)].*, .number = request.number[0..@sizeOf(Ask.Number)].*, .is_answered = request.answered, .seconds_left = @max(request.until - now_s, 0) } };
     };
     const code = snapshot.code orelse return .none;
     const until = snapshot.until orelse return .none;
@@ -410,10 +410,10 @@ test "y and n answer a machine that wants to pair, and only then" {
     const id: Ask.Id = @splat('a');
     var snapshot: pair_command.Snapshot = .{ .code = "654321", .until = 1120, .request = .{ .id = &id, .name = "desk", .number = "123456", .until = 1100, .incoming = true, .answered = false } };
     const asked = pairingOf(snapshot, 1000);
-    try expectText("Does it show the same number? y yes, n no (100 s left)", &presses, 0, .{}, asked);
+    try expectText("Does it show 123456 too? y accept, n refuse (100 s left)", &presses, 0, .{}, asked);
     try std.testing.expectEqual(Action{ .answer = true }, presses.next(press('y'), 0, .{}, asked));
     snapshot.request.?.answered = true;
-    try expectText("Waiting for its yes, n no (90 s left)", &presses, 0, .{}, pairingOf(snapshot, 1010));
+    try expectText("Accepted, waiting for its yes, n refuse (90 s left)", &presses, 0, .{}, pairingOf(snapshot, 1010));
     try std.testing.expectEqual(Action{ .answer = false }, presses.next(press('n'), 0, .{}, asked));
     try std.testing.expectEqual(.none, presses.next(press('y'), 0, .{}, .none));
     // One this machine sent is the other one's to answer.

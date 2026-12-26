@@ -65,7 +65,8 @@ The first start builds it, which takes a few minutes.<br>
 - `TACHYTOME_NAME=nas` in a file called `.env` next to `compose.yaml` names it, `TACHYTOME_PORT` changes the port.
 - It uses the machine's own network, so its firewall has to let the port in, and names like those of a VPN work.
 - For hardware encoders uncomment `devices` in `compose.yaml`.
-- `git pull` and `podman compose up -d --build device` update it. Pairings and renders are in a volume and stay.
+- When a machine asks to pair, `./attach.sh` shows its number, `y` accepts it.
+- `git pull` and `podman compose up -d --build device` update it, without `--build` the old one keeps running. Pairings and renders are in a volume and stay.
 - Podman without root starts it with the machine after `systemctl --user enable podman-restart` and `loginctl enable-linger`.
 
 Addresses, firewall and everything else are in the [wiki](https://wiki.tachytome.nnstdios.com/master/en/devices/).

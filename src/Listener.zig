@@ -211,7 +211,7 @@ fn pair(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer) !vo
 
 /// Shows the request of a host and waits for both users. Null when this machine ended it by stopping.
 fn settle(listener: *Listener, io: Io, reader: *Io.Reader, writer: *Io.Writer, agreed: *asking.Agreed) ?Window.Outcome {
-    log.info("host {s} asks to pair", .{agreed.name()});
+    log.info("host {s} asks to pair, run tachytome to answer, or ./attach.sh for a container", .{agreed.name()});
     listener.ask.show(io, agreed.name(), agreed.number, Io.Clock.awake.now(io).toMilliseconds(), Io.Clock.real.now(io).toSeconds());
     var accepted: ?pairing.Accepted = null;
     defer if (accepted) |*a| a.deinit();
