@@ -13,8 +13,8 @@ x-tachytome: &tachytome
   build:
     context: ..
     dockerfile: container/Containerfile
-  ports:
-    - "${TACHYTOME_PORT:-23800}:23800"
+  # The machine's own network and name servers, so it finds others by the names the machine knows, e.g. those of a VPN.
+  network_mode: host
   restart: always
   read_only: true
   tmpfs:
@@ -37,7 +37,9 @@ services:
     hostname: "${TACHYTOME_NAME:-tachytome-device}"
     environment:
       TACHYTOME_FARM: "off"
+      TACHYTOME_PORT: "${TACHYTOME_PORT:-23800}"
     volumes:
+      - /etc/resolv.conf:/etc/resolv.conf:ro
       - device:/state
 
   farm:
@@ -45,7 +47,9 @@ services:
     hostname: "${TACHYTOME_NAME:-tachytome-farm}"
     environment:
       TACHYTOME_FARM: "on"
+      TACHYTOME_PORT: "${TACHYTOME_PORT:-23800}"
     volumes:
+      - /etc/resolv.conf:/etc/resolv.conf:ro
       - farm:/state
 
 volumes:
