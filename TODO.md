@@ -94,6 +94,9 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] Containers for a device and a farm, with a compose file for Podman and Docker and a script to attach.
 - [x] `tachytome add` numbers a device whose name is taken, or calls it what you say.
 
+## When all is done
+- [ ] A ready made container image, so nobody has to build it: the release workflow builds it for x86_64 and aarch64 and puts it in a registry, GitHub's or the forge's own, and `compose.yaml` pulls it. Building it yourself stays possible.
+
 ## Loose ends
 - [ ] Check on real Windows that `tachytome pair` and the usage text print in cmd.exe and PowerShell, wine can't show it.
 - [ ] A pairing `last` from the same unix second as the daemon's start counts as fresh.
