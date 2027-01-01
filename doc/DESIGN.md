@@ -5,10 +5,10 @@ It owns one queue for every mpv on the machine, keeps rendering when mpv closes 
 The same binary runs on every machine: on the host it queues and sends jobs, on a device it renders them.
 
 Tachytome works without it and keeps its own renderer, the daemon is a layer on top.
-Tachytome still builds every ffmpeg command, the daemon runs them and knows nothing about render settings, so features added to Tachytome need no daemon change.
+Tachytome in mpv builds its own ffmpeg commands, the daemon only runs them.
 It finishes the renders too, so they're done also when no player is open.
 
-Later it becomes an engine any player can use, step by step, see `TODO.md`: a player only sends the file, the marks and the options, the daemon makes the render out of them.
+It becomes an engine any player can use, step by step, see `TODO.md`: a player only sends the file, the marks and the options, the daemon makes the render out of them, see Making.
 Marks and everything else about playing stay in the player. Tachytome in mpv keeps all it has and needs no daemon.
 
 ## Words
@@ -103,6 +103,8 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes.                                           |
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                                            |
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                                                                     |
+| `daemon/making/*.json`  | daemon | `make` requests whose job isn't in the queue yet, see Making.                                                         |
+| `daemon/answers/*.json` | daemon | What became of them, deleted after 10 minutes.                                                                        |
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.                                              |
 | `daemon/guests.json`    | daemon | The renders hosts gave this machine, for the panel, see guests.json.                                                  |
 | `daemon/id.json`        | daemon | This install's random id, see Ids.                                                                                    |
@@ -139,6 +141,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 |-------------------------------|---------------------------------------------------------|----------------------------------------------------------------------------------|
 | `hello`                       | `ffmpeg`                                                | A client started, `ffmpeg` is the program it builds commands for.                |
 | `submit`                      | a Job, `at` (index, end if missing)                     | Queues a job.                                                                    |
+| `make`                        | `id`, `at`, `file`, ..., see Making                     | Makes a job out of a file, marks and options and queues it.                      |
 | `replace`                     | a Job                                                   | Swaps a job for an edited one with the same `id`, restarting it if it runs.      |
 | `settings`                    | `id`, `settings`, `writes`, `finish`                    | Swaps only `settings`, and the other two if given, a running job keeps going.    |
 | `keep`                        | `path`                                                  | That source isn't trashed after all, see Finishing.                              |
@@ -361,6 +364,51 @@ A source waits as long as any of these needs it, which is checked every second:
 
 Nothing is trashed in the first 10 s after the daemon started, so players that run already get to say what they use.
 One that changed or is gone is dropped. One whose folder is gone waits, its drive may come back. One that couldn't be trashed isn't tried again.
+
+## Making
+
+`make` is for players without Tachytome in them. The daemon runs Tachytome's own Lua on it, `src/engine.lua`, so a render is the same as one from mpv.
+
+| Field                  | What                                                                                                     |
+|------------------------|----------------------------------------------------------------------------------------------------------|
+| `id`                   | Of the job too. Letters, digits, `-` and `_`, up to 48, a UUID is best.                                  |
+| `at`                   | Where in the queue, as in `submit`.                                                                      |
+| `file`                 | A path or URL. A relative path starts at `cwd`.                                                          |
+| `mark_in`, `mark_out`  | In seconds, missing is the start or the end.                                                             |
+| `cut_outs`             | `[[from, to], ...]`, parts to leave out.                                                                 |
+| `presets`              | Names of presets to load, later ones win.                                                                |
+| `options`              | `{key: value}`, any option of Tachytome, wins over presets and configs.                                  |
+| `output`               | The name or path to write to, missing is what `filename_template` makes.                                 |
+| `title`, `headers`     | The title of a stream, and its `"Name: value"` headers.                                                  |
+| `device`               | The only one to render on.                                                                               |
+| `overwrite`            | The output may be there already.                                                                         |
+| `accept_losses`        | The user knows what the container drops.                                                                 |
+| `config`, `cwd`        | mpv's config folder instead of the usual one, and where relative paths start instead of the home folder. |
+
+Options, presets and effects come from Tachytome's configs in mpv's config folder, and the defaults without any.
+
+`answers/<id>.json` is written once the job is in the saved queue: `{"ok": true, "output", "name", "mark_in", "mark_out", "length", "turned_off"}`.
+Else `{"ok": false, "code", "text"}`, `text` in the language of the `language` option, with `lines` for some. Codes:
+
+| Code                | Why                                                                                     |
+|---------------------|-----------------------------------------------------------------------------------------|
+| `option`, `preset`  | There is no such option or preset.                                                      |
+| `file`              | It can't be read.                                                                       |
+| `marks`             | The marks leave nothing.                                                                |
+| `render`            | These options can't render it.                                                          |
+| `overwritten`       | A queued render is going to overwrite the file.                                         |
+| `device`            | There is no such device.                                                                |
+| `losses`            | The container drops what `lines` says, ask and send it with `accept_losses`.            |
+| `exists`            | The output is there or a queued render writes it, ask and send it with `overwrite`.     |
+| `headers`           | A restart lost the headers of the URL, send it again.                                   |
+| `error`             | Something broke, the log says more.                                                     |
+
+- Up to 4 are made at once, each on its own thread with a fresh Lua. `cancel` with the `id` ends one, it gets no answer.
+- One is in `making/` until its job is in the saved `queue.json`, without its headers, so a crash or `stop` loses none. The next daemon starts it over.
+- The daemon doesn't exit when idle while one is made, and its file isn't trashed.
+- Two with the same output made at once: the second one queued gets `exists`.
+
+Tachytome's files are in the binary, `lua/tachytome/` is a copy `./sync-lua.sh <tachytome>` makes. `lua/host.lua` gives them the few functions of mpv they use.
 
 ## Cutting
 

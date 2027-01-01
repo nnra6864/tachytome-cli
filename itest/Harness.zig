@@ -443,6 +443,23 @@ pub fn submitFinished(h: *Harness, id: []const u8, args: []const []const u8, inp
     try h.sendJob("submit", id, args, input, temp, null);
 }
 
+/// Sends a `make` of `file` into `output` with a fast encoder and no config, `more` are fields after those.
+pub fn make(h: *Harness, id: []const u8, file: []const u8, output: []const u8, more: []const u8) !void {
+    const fields = try std.fmt.allocPrint(h.gpa,
+        \\"id":"{s}","file":"{s}","output":"{s}","config":"{s}/mpv","options":{{"language":"en","video_encoder":"h264","preset":"ultrafast","space_replacement":" ","trash_source":false}}{s}
+    , .{ id, file, output, h.root, more });
+    defer h.gpa.free(fields);
+    try h.send("make", fields);
+}
+
+/// Waits up to 30 s for the answer to the `make` with `id`, which the caller frees.
+pub fn waitAnswer(h: *Harness, id: []const u8) ![]u8 {
+    const file = try std.fmt.allocPrint(h.gpa, "{s}/answers/{s}.json", .{ h.daemon_dir, id });
+    defer h.gpa.free(file);
+    try h.waitFile(file, true);
+    return std.Io.Dir.cwd().readFileAlloc(h.io, file, h.gpa, .limited(1 << 20));
+}
+
 /// Waits up to 30 s until `file` is there, or with `there` false until it's gone.
 pub fn waitFile(h: *Harness, file: []const u8, there: bool) !void {
     var waited: i64 = 0;

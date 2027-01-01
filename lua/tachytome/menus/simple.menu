@@ -1,0 +1,22 @@
+# Comes with Tachytome, updates replace this file
+# The default menu showing only what cutting needs, the other keys still work
+
+base default
+
+tachytome {
+    s-i hide
+    s-o hide
+    x   hide
+    X   hide
+
+    T   hide
+    P   hide
+    J   hide
+}
+
+video {
+    e hide
+    k hide
+    p hide
+    r hide
+}

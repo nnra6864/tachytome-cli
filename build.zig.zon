@@ -7,6 +7,9 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "lua",
         "src",
+        "tachytome.manifest",
+        "vendor",
     },
 }

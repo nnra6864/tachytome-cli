@@ -113,6 +113,7 @@ test {
     std.testing.refAllDecls(@import("device_status.zig"));
     std.testing.refAllDecls(@import("Devices.zig"));
     std.testing.refAllDecls(@import("dispatch.zig"));
+    std.testing.refAllDecls(@import("Engine.zig"));
     std.testing.refAllDecls(@import("Errand.zig"));
     std.testing.refAllDecls(@import("errands.zig"));
     std.testing.refAllDecls(@import("farm.zig"));
@@ -140,6 +141,7 @@ test {
     std.testing.refAllDecls(@import("Local.zig"));
     std.testing.refAllDecls(@import("log.zig"));
     std.testing.refAllDecls(@import("LogTail.zig"));
+    std.testing.refAllDecls(@import("Lua.zig"));
     std.testing.refAllDecls(@import("Machine.zig"));
     std.testing.refAllDecls(@import("Noise.zig"));
     std.testing.refAllDecls(@import("options.zig"));
@@ -166,7 +168,9 @@ test {
     std.testing.refAllDecls(@import("recovery.zig"));
     std.testing.refAllDecls(@import("Render.zig"));
     std.testing.refAllDecls(@import("request.zig"));
+    std.testing.refAllDecls(@import("run_command.zig"));
     std.testing.refAllDecls(@import("schedule.zig"));
+    std.testing.refAllDecls(@import("Script.zig"));
     std.testing.refAllDecls(@import("Session.zig"));
     std.testing.refAllDecls(@import("set_command.zig"));
     std.testing.refAllDecls(@import("signals.zig"));

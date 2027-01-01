@@ -108,8 +108,8 @@ The daemon does everything a render needs, so any player can use it, e.g. VLC: i
 Marks stay in the player, it knows the current time. Tachytome in mpv works fully without the daemon and always comes with all it needs.
 In this order, each is its own step. `doc/DESIGN.md` changes with each, Tachytome's `TODO.md` has the Lua side.
 - [x] Finishing renders: moving the output, trashing the source, counting the stats.
-- [ ] A small Lua inside the daemon runs Tachytome's own files, so nothing is written twice. A test builds the same ffmpeg command in both.
-- [ ] A request with a file, marks and options, the daemon makes the job. Options, presets and effects come from Tachytome's configs.
+- [x] A small Lua inside the daemon runs Tachytome's own files, so nothing is written twice. A test builds the same ffmpeg command in both.
+- [x] A request with a file, marks and options, the daemon makes the job. Options, presets and effects come from Tachytome's configs.
 - [ ] Cutting what's sent to devices, with no player open.
 - [ ] Cut-outs and joining.
 - [ ] Downloads.

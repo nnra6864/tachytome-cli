@@ -13,7 +13,7 @@ Read `doc/DESIGN.md` before touching anything, it is the contract with Tachytome
 1. **Never push**, never branch, rebase or amend. Commit each verified step on `master`.
 2. **One step at a time.** Do exactly one step from `TODO.md`, make its "Done when" pass, tick it, commit, then stop and report.
 3. **Don't trust your memory of Zig.** Std changes between versions. Look up every API you are not sure of in the std source (`zig env`, `.std_dir`) or `doc/generated/zig/` (`./fetch-docs.sh` makes it). Read `doc/ZIG_NOTES.md` first, add a line when you hit a gotcha.
-4. **No dependencies** without asking. Std has what this needs: `std.Io.net`, `std.process`, `std.crypto` (X25519, Ristretto255, ChaCha20-Poly1305, BLAKE3, HKDF), `std.json`.
+4. **No dependencies** without asking. Lua 5.2 in `vendor/lua` is the only one. Std has what this needs: `std.Io.net`, `std.process`, `std.crypto` (X25519, Ristretto255, ChaCha20-Poly1305, BLAKE3, HKDF), `std.json`.
 5. **Don't invent features.** Build what the step says. Ideas go under "Notes" in your report.
 6. **Ask about design, verify the rest yourself.** Compile errors, tests and APIs you check, protocol or UX choices you ask about.
 7. **Plain ASCII** in code, docs and commits, except the README's dedication. Check with `git diff --cached | grep -P '[^\x00-\x7F]'`.
@@ -51,6 +51,11 @@ Test what a careful senior developer would be nervous about: parsing, framing, t
 Network code is tested over loopback or an in-memory transport, never a real LAN.
 Skip tests for trivial code.
 
+## Tachytome's Lua
+
+`lua/tachytome/` and `lua/files.zig` are made by `./sync-lua.sh [<tachytome>]`, never edit them, change Tachytome and run it again.
+`lua/host.lua` and `lua/json.lua` are ours. Tachytome's files run on LuaJIT in mpv and on Lua 5.2 here, so only what both have.
+
 ## Commits
 
 `<type>: <what the user gets, in one plain sentence>`, types `feat`, `fix`, `docs`, `test`, `refactor`, `style`, lowercase after the colon:
@@ -66,7 +71,7 @@ End with the co-author line your tool requires, if any.
 1. Read the step in `TODO.md` and the part of `doc/DESIGN.md` it builds.
 2. Look up the APIs you need.
 3. Build that step only.
-4. `zig fmt`, `zig build test`, and `zig build -Dtarget=x86_64-windows` plus `-Dtarget=aarch64-linux-musl` still compile.
+4. `./sync-lua.sh --check`, `zig fmt`, `zig build test`, and `zig build -Dtarget=x86_64-windows` plus `-Dtarget=aarch64-linux-musl` still compile.
 5. Tick the step, commit.
 6. Report: what changed, how you verified it, gotchas added to `doc/ZIG_NOTES.md`, notes for the human.
 

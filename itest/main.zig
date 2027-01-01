@@ -91,6 +91,58 @@ test "the owner sees a finished render, its source stays as long as a player use
     try h.stop();
 }
 
+test "a file and its marks are made into a render" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const input = try h.makeInput("a 'clip'.mkv");
+    defer h.gpa.free(input);
+    const output = try h.path("out dir/made.mkv");
+    defer h.gpa.free(output);
+
+    try h.make("m1", input, output, ",\"mark_in\":0.2,\"mark_out\":0.7");
+    const answer = try h.waitAnswer("m1");
+    defer h.gpa.free(answer);
+    try expectPart(answer, "\"ok\":true");
+    try expectPart(answer, "\"name\":\"made.mkv\"");
+    try h.waitFile(output, true);
+    try h.waitFinished("m1");
+    try std.testing.expectEqual(5, try h.countFrames(output));
+    try h.expectExists(input);
+
+    // It's there now, so it has to be asked for.
+    try h.make("m2", input, output, "");
+    const refused = try h.waitAnswer("m2");
+    defer h.gpa.free(refused);
+    try expectPart(refused, "\"code\":\"exists\"");
+    try h.waitFor("m2", .gone);
+    try h.make("m3", input, output, ",\"overwrite\":true");
+    try h.waitFinished("m3");
+    try std.testing.expectEqual(frames, try h.countFrames(output));
+    try h.stop();
+}
+
+test "a render that is being made survives a crash" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const input = try h.makeInput("in.mkv");
+    defer h.gpa.free(input);
+    const output = try h.path("made.mkv");
+    defer h.gpa.free(output);
+    try h.make("m1", input, output, "");
+    // The daemon looks every 250 ms, so this is about when it has it.
+    try h.sleep(270);
+    try h.restart();
+    try h.waitFile(output, true);
+    try std.testing.expectEqual(frames, try h.countFrames(output));
+    try h.stop();
+}
+
+fn expectPart(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) != null) return;
+    std.debug.print("no {s} in {s}\n", .{ part, text });
+    return error.PartMissing;
+}
+
 test "the daemon folder is closed to other users, also when it was there before" {
     var h = try Harness.start();
     defer h.deinit();

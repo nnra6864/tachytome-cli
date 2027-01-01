@@ -8,6 +8,7 @@ const constants = @import("constants.zig");
 const Cuts = @import("Cuts.zig");
 const dispatch = @import("dispatch.zig");
 const device_list = @import("device_list.zig");
+const Engine = @import("Engine.zig");
 const errands = @import("errands.zig");
 const farm = @import("farm.zig");
 const Finisher = @import("Finisher.zig");
@@ -45,6 +46,7 @@ const Parts = struct {
     links: *Links,
     guests: *Guests,
     finisher: *Finisher,
+    engine: *Engine,
     /// In hex.
     own_id: []const u8,
 };
@@ -55,6 +57,12 @@ const Dirs = struct {
     in: Io.Dir,
     clients: Io.Dir,
     jobs: Io.Dir,
+    making: Io.Dir,
+    answers: Io.Dir,
+
+    fn forEngine(dirs: Dirs) Engine.Dirs {
+        return .{ .making = dirs.making, .answers = dirs.answers };
+    }
 
     fn forFinisher(dirs: Dirs) Finisher.Dirs {
         return .{ .state = dirs.state, .clients = dirs.clients, .jobs = dirs.jobs };
@@ -76,12 +84,18 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     try dir.createDirPath(io, constants.in_dir_name);
     try dir.createDirPath(io, constants.clients_dir_name);
     try dir.createDirPath(io, constants.jobs_dir_name);
+    try dir.createDirPath(io, constants.making_dir_name);
+    try dir.createDirPath(io, constants.answers_dir_name);
     var in_dir = try dir.openDir(io, constants.in_dir_name, .{ .iterate = true });
     defer in_dir.close(io);
     var clients_dir = try dir.openDir(io, constants.clients_dir_name, .{ .iterate = true });
     defer clients_dir.close(io);
     var jobs_dir = try dir.openDir(io, constants.jobs_dir_name, .{ .iterate = true });
     defer jobs_dir.close(io);
+    var making_dir = try dir.openDir(io, constants.making_dir_name, .{ .iterate = true });
+    defer making_dir.close(io);
+    var answers_dir = try dir.openDir(io, constants.answers_dir_name, .{ .iterate = true });
+    defer answers_dir.close(io);
 
     const lock_file = try acquireLock(io, dir) orelse {
         log.info("already running", .{});
@@ -132,7 +146,20 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     if (switch_file.read(io, dir, constants.farm_name)) hub.setFarm(true);
     hub.options = option_file.read(io, dir);
     if (hub.options.on_restart == .@"give-back") guests.giveBackAll();
-    const dirs: Dirs = .{ .state = state_dir_handle, .daemon = dir, .in = in_dir, .clients = clients_dir, .jobs = jobs_dir };
+    const dirs: Dirs = .{
+        .state = state_dir_handle,
+        .daemon = dir,
+        .in = in_dir,
+        .clients = clients_dir,
+        .jobs = jobs_dir,
+        .making = making_dir,
+        .answers = answers_dir,
+    };
+    var engine: Engine = .init(init.gpa);
+    defer engine.deinit();
+    engine.load(io, dirs.forEngine(), &hub.queue);
+    hub.engine = &engine;
+    defer hub.engine = null;
     mainLoop(io, init.gpa, dirs, &hub, .{
         .prober = &prober,
         .default_prober = &default_prober,
@@ -141,6 +168,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
         .links = &links,
         .guests = &guests,
         .finisher = &finisher,
+        .engine = &engine,
         .own_id = &own_id,
     });
     removePairingFile(io, dir);
@@ -189,7 +217,8 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         }
         const unix_ms = Io.Clock.real.now(io).toMilliseconds();
         if (client_checks.isDue(now_ms, unix_ms)) checkClients(io, gpa, dirs.clients, hub, unix_ms);
-        takeRequests(io, gpa, dirs, hub);
+        takeRequests(io, gpa, dirs, hub, parts.engine);
+        parts.engine.poll(io, hub);
         hub.deleteLeftovers(io);
         if (hub.list_file_changed) readList(io, gpa, dirs.state, hub);
         if (hub.options_changed) {
@@ -213,6 +242,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
+        parts.engine.settle(io, dirs.forEngine(), now_ms);
         guest_list.poll(io, gpa, dirs.daemon, parts.guests, now_ms);
         if (hub.stop_pid) |stop_pid| {
             hub.stop_pid = null;
@@ -358,11 +388,12 @@ fn copyBadQueue(io: Io, dir: Io.Dir, bytes: []const u8) !void {
 }
 
 /// Handles the requests. The queue is saved before they are deleted, and before a job of theirs can start.
-fn takeRequests(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
+fn takeRequests(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, engine: *Engine) void {
     var names = inbox.handle(io, dirs.in, gpa, hub);
     defer names.deinit(gpa);
     // The flag stays set, the rest of the tick goes by it.
     if (names.items.len > 0 and hub.queue_dirty) saveFile(io, dirs.daemon, gpa, constants.queue_name, hub.queue.render(gpa));
+    engine.save(io, dirs.forEngine());
     inbox.delete(io, dirs.in, names);
 }
 

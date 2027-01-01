@@ -1,4 +1,4 @@
-//! Who still needs a file that should go to the trash: jobs, players that show it, and renders mpv does itself.
+//! Who still needs a file that should go to the trash: jobs, also ones being made, players that show it, and renders mpv does itself.
 //! Whatever can't be read counts as needing it.
 
 const std = @import("std");
@@ -16,6 +16,7 @@ const Value = std.json.Value;
 /// Whether anything needs the file with `key`. `state_dir` is Tachytome's, `clients_dir` the one of client files.
 pub fn isNeeded(arena: Allocator, io: Io, hub: *const Hub, state_dir: Io.Dir, clients_dir: Io.Dir, key: []const u8) !bool {
     if (try byJob(arena, &hub.queue, key)) return true;
+    if (hub.engine) |engine| if (engine.reads(key)) return true;
     for (hub.clients.alive.items) |client| if (try byClient(arena, io, clients_dir, client, key)) return true;
     return byPlayerQueue(arena, io, state_dir, key);
 }

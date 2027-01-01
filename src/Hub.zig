@@ -5,6 +5,7 @@ const std = @import("std");
 const Clients = @import("Clients.zig");
 const constants = @import("constants.zig");
 const Devices = @import("Devices.zig");
+const Engine = @import("Engine.zig");
 const fields = @import("fields.zig");
 const Guests = @import("Guests.zig");
 const Idle = @import("Idle.zig");
@@ -60,6 +61,8 @@ pairing: ?*Pairing = null,
 links: ?*Links = null,
 /// Set by the daemon, without it no host can keep `local` from rendering.
 guests: ?*Guests = null,
+/// Set by the daemon, nothing is made without it.
+engine: ?*Engine = null,
 
 /// An empty hub. `exit_when_idle` is what the command line said.
 pub fn init(gpa: Allocator, exit_when_idle: bool) Hub {
@@ -95,6 +98,17 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             break :blk false;
         },
         .submit => |s| try q.submit(gpa, &s.job, s.at),
+        .make => |make| blk: {
+            // Handled before a crash, which only its file outlived.
+            if (q.find(make.id) != null) {
+                log.warn("make: job {s} is already queued", .{make.id});
+            } else if (hub.engine) |engine| {
+                try engine.add(make);
+            } else {
+                log.info("make needs the running daemon", .{});
+            }
+            break :blk false;
+        },
         .replace => |job| blk: {
             try hub.noteLeftover(job.id);
             break :blk try q.replace(gpa, &job);
@@ -107,6 +121,7 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .cancel => |id| blk: {
             try hub.noteLeftover(id);
             hub.noteFreed(id);
+            if (hub.engine) |engine| if (engine.cancel(id)) break :blk false;
             break :blk q.cancel(gpa, id);
         },
         .move => |m| q.move(m.id, m.at),
@@ -317,12 +332,13 @@ pub fn hasGuest(hub: *const Hub) bool {
     return if (hub.guests) |guests| guests.isBusy() else false;
 }
 
-/// True while a client is alive, a job is left, also one of a host, a pairing window is open or a pairing runs, which keeps
+/// True while a client is alive, a job is left or being made, also one of a host, a pairing window is open or a pairing runs, which keeps
 /// an idle-exit daemon running.
 pub fn isBusy(hub: *const Hub) bool {
     const pairing_busy = if (hub.pairing) |p| p.isBusy() else false;
     const guests_busy = if (hub.guests) |guests| guests.needsDaemon() else false;
-    return hub.clients.alive.items.len > 0 or !hub.queue.isEmpty() or pairing_busy or guests_busy;
+    const engine_busy = if (hub.engine) |engine| engine.isBusy() else false;
+    return hub.clients.alive.items.len > 0 or !hub.queue.isEmpty() or pairing_busy or guests_busy or engine_busy;
 }
 
 fn pairingFor(hub: *const Hub, req: *const request.Request) ?*Pairing {

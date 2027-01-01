@@ -1,0 +1,21 @@
+# Track presets that come with Tachytome
+# Yours go in `.trk` files in `~~/script-opts/tachytome/`, e.g. `user.trk`, `m` in the Presets list manages them
+# `<name> = <chain>`, `disabled` in front turns one off, the `#` lines above are its description
+# See Track Presets in the wiki for the details
+
+# @desc_trk_first_only Only the first audio track
+first_only = keep 1
+
+# @desc_trk_audio_only Just the audio, no video
+audio_only = video none
+
+# @desc_trk_combined Adds a mix of every track first, named Combined
+combined = mix "Combined" at 1
+
+# @desc_trk_combined_only Only a mix of every track, named Combined
+combined_only = mix "Combined" keep @mixes
+
+# Examples, turn them on in the Preset Manager
+
+# @desc_trk_voice_mix Mixes tracks 2 and 3 into Voices, first
+disabled voice_mix = mix 2,3 "Voices" at 1

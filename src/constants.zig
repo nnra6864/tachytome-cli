@@ -27,6 +27,21 @@ pub const daemon_dir_name = "daemon";
 /// File held locked while a daemon runs.
 pub const lock_name = "lock";
 
+/// Requests jobs are being made of, until those are in the saved queue.
+pub const making_dir_name = "making";
+
+/// What became of them.
+pub const answers_dir_name = "answers";
+
+/// Jobs made at once, each runs a few ffprobes.
+pub const makings_max: usize = 4;
+
+/// How often old answers are looked for.
+pub const answers_sweep_ms: i64 = 60 * 1000;
+
+/// An answer is deleted after this long.
+pub const answer_keep_s: i64 = 10 * 60;
+
 /// Status file read by Tachytome.
 pub const status_name = "daemon.json";
 
@@ -240,6 +255,9 @@ pub const orphan_check_ms: i64 = 50;
 
 /// How often a probe command checks whether the daemon is stopping.
 pub const probe_stop_check_ms: i64 = 100;
+
+/// More than this of a program Tachytome's Lua runs is an error. Listing the packets of a long file takes some.
+pub const script_output_max_bytes: usize = 64 * 1024 * 1024;
 
 /// Newest wire protocol this version speaks. Two daemons use the older one of theirs, new fields and message types
 /// need no new version, only what an older one would get wrong.

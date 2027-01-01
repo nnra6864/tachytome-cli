@@ -53,6 +53,20 @@ pub fn build(b: *std.Build) void {
     }
 }
 
+fn addLua(b: *std.Build, module: *std.Build.Module, os_tag: std.Target.Os.Tag) void {
+    module.addCSourceFiles(.{
+        .root = b.path("vendor/lua"),
+        .files = &.{
+            "lapi.c",     "lauxlib.c", "lbaselib.c", "lbitlib.c", "lcode.c",    "lcorolib.c", "lctype.c",  "ldblib.c",
+            "ldebug.c",   "ldo.c",     "ldump.c",    "lfunc.c",   "lgc.c",      "linit.c",    "liolib.c",  "llex.c",
+            "lmathlib.c", "lmem.c",    "loadlib.c",  "lobject.c", "lopcodes.c", "loslib.c",   "lparser.c", "lstate.c",
+            "lstring.c",  "lstrlib.c", "ltable.c",   "ltablib.c", "ltm.c",      "lundump.c",  "lvm.c",     "lzio.c",
+        },
+        // Its C relies on things the sanitizer stops at.
+        .flags = if (os_tag == .windows) &.{ "-DLUA_COMPAT_ALL", "-fno-sanitize=undefined" } else &.{ "-DLUA_COMPAT_ALL", "-DLUA_USE_POSIX", "-fno-sanitize=undefined" },
+    });
+}
+
 fn addDaemon(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: ?bool) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = "tachytome",
@@ -61,8 +75,13 @@ fn addDaemon(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             .target = target,
             .optimize = optimize,
             .strip = strip,
+            .link_libc = true,
         }),
+        // Lets Lua open files with any name on Windows.
+        .win32_manifest = b.path("tachytome.manifest"),
     });
+    exe.root_module.addImport("lua_files", b.createModule(.{ .root_source_file = b.path("lua/files.zig") }));
+    addLua(b, exe.root_module, target.result.os.tag);
     const options = b.addOptions();
     options.addOption([]const u8, "version", zon.version);
     exe.root_module.addOptions("build_options", options);

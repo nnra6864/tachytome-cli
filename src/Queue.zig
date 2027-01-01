@@ -354,6 +354,16 @@ pub fn isBlocked(q: *const Queue, index: usize) bool {
     return false;
 }
 
+/// Whether an unfinished job's output goes to `writes`, spelled like that field.
+pub fn willWrite(q: *const Queue, writes: ?[]const u8) bool {
+    const wanted = writes orelse return false;
+    for (q.jobs.items) |*job| {
+        if (job.finished != null or job.state == .failed) continue;
+        if (job.writes) |path| if (std.mem.eql(u8, path, wanted)) return true;
+    }
+    return false;
+}
+
 /// Whether a job has `path` as its temp output.
 pub fn writesTo(q: *const Queue, path: []const u8) bool {
     for (q.jobs.items) |job| {

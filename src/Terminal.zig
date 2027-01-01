@@ -192,10 +192,7 @@ fn askSize(io: Io) !Size {
 
 // Also false when stdin isn't this process's terminal.
 fn isInForeground() bool {
-    // std has no `tcgetpgrp` for macOS, and Linux builds have no libc.
-    if (builtin.os.tag != .linux) return tcgetpgrp(posix.STDIN_FILENO) == getpgrp();
-    const group = posix.tcgetpgrp(posix.STDIN_FILENO) catch return false;
-    return group == std.os.linux.getpgid(0);
+    return tcgetpgrp(posix.STDIN_FILENO) == getpgrp();
 }
 
 test "arrows, Enter and Tab are special keys" {

@@ -5,6 +5,7 @@ const constants = @import("constants.zig");
 const Devices = @import("Devices.zig");
 const fields = @import("fields.zig");
 const Job = @import("Job.zig");
+const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
 const ObjectMap = std.json.ObjectMap;
@@ -14,6 +15,7 @@ const Value = std.json.Value;
 pub const Type = enum {
     hello,
     submit,
+    make,
     replace,
     settings,
     keep,
@@ -53,6 +55,19 @@ pub const Type = enum {
 pub const Submit = struct {
     job: Job,
     at: ?usize,
+};
+
+/// A job for the daemon to make.
+pub const Make = struct {
+    id: []const u8,
+    file: []const u8,
+    at: ?usize,
+    /// The whole request as JSON text, Tachytome's Lua reads the rest.
+    text: []const u8,
+    /// What may be saved of it: no URL headers, `had_headers` in their place.
+    saved: []const u8,
+    /// It was read back from `saved` and misses its headers.
+    lost_headers: bool,
 };
 
 /// Moves a job to an index, 0 is the front.
@@ -106,6 +121,7 @@ pub const Rename = struct {
 pub const Body = union(Type) {
     hello: []const u8,
     submit: Submit,
+    make: Make,
     replace: Job,
     settings: Settings,
     /// The path of a source that isn't trashed after all.
@@ -194,6 +210,7 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .job = try Job.fromObject(arena, obj, diag),
             .at = try fields.optionalInt(usize, obj, "at", diag),
         } },
+        .make => .{ .make = try parseMake(arena, obj, diag) },
         .replace => .{ .replace = try Job.fromObject(arena, obj, diag) },
         .settings => .{ .settings = .{
             .id = try fields.string(obj, "id", diag),
@@ -253,6 +270,31 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         .stay => .stay,
         .stop => .{ .stop = try fields.int(u32, obj, "pid", diag) },
     };
+}
+
+fn parseMake(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Make {
+    const text = try std.json.Stringify.valueAlloc(arena, Value{ .object = obj }, .{});
+    var saved = text;
+    if (fields.optional(obj, "headers")) |_| {
+        var copy = try obj.clone(arena);
+        _ = copy.orderedRemove("headers");
+        try copy.put(arena, "had_headers", .{ .bool = true });
+        saved = try std.json.Stringify.valueAlloc(arena, Value{ .object = copy }, .{});
+    }
+    return .{
+        .id = try fileId(obj, diag),
+        .file = try fields.string(obj, "file", diag),
+        .at = try fields.optionalInt(usize, obj, "at", diag),
+        .text = text,
+        .saved = saved,
+        .lost_headers = try fields.optionalBoolean(obj, "had_headers", diag) orelse false,
+    };
+}
+
+/// An id that names files.
+fn fileId(obj: ObjectMap, diag: *fields.Diagnostic) fields.Error![]const u8 {
+    const id = try fields.string(obj, "id", diag);
+    return if (wire.validId(id)) id else fields.fail(diag, "id", error.WrongType);
 }
 
 fn parseAddresses(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error![]const []const u8 {
