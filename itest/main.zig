@@ -29,6 +29,68 @@ test "an h264 job renders, is claimed and acked, and the temp is left alone" {
     try h.stop();
 }
 
+const fast = [_][]const u8{ "ffmpeg", "-y", "-i", "{input}", "-c:v", "libx264", "-preset", "ultrafast", "{output}" };
+
+test "with no player open a render is moved, counted and its source trashed, also by the next daemon" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const input = try h.makeInput("in.mkv");
+    defer h.gpa.free(input);
+    const late = try h.makeInput("late.mkv");
+    defer h.gpa.free(late);
+    const output = try h.path("out.mkv");
+    defer h.gpa.free(output);
+    const late_output = try h.path("late out.mkv");
+    defer h.gpa.free(late_output);
+    const temp = try h.path("temp.mkv");
+    defer h.gpa.free(temp);
+    const late_temp = try h.path("late temp.mkv");
+    defer h.gpa.free(late_temp);
+    const stats = try h.path("state/tachytome/stats.json");
+    defer h.gpa.free(stats);
+
+    try h.submitFinished("f1", &fast, input, temp, output);
+    try h.leaveClient();
+    try h.waitFile(output, true);
+    try h.waitFile(input, false);
+    try h.waitFor("f1", .gone);
+    try expectDeleted(&h, temp);
+    try std.testing.expectEqual(frames, try h.countFrames(output));
+    try h.expectExists(stats);
+
+    // Killed while it renders, the next one renders it again and finishes it.
+    try h.submitFinished("f2", &slow, late, late_temp, late_output);
+    try h.waitFor("f2", .running_pid);
+    try h.restart();
+    try h.waitFile(late_output, true);
+    try h.waitFile(late, false);
+    try h.stop();
+}
+
+test "the owner sees a finished render, its source stays as long as a player uses it" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const input = try h.makeInput("in.mkv");
+    defer h.gpa.free(input);
+    const output = try h.path("out.mkv");
+    defer h.gpa.free(output);
+    const temp = try h.path("temp.mkv");
+    defer h.gpa.free(temp);
+
+    try h.useFile(input);
+    try h.submitFinished("f1", &fast, input, temp, output);
+    try h.waitFile(output, true);
+    try h.waitFor("f1", .{ .state = "done" });
+    try h.waitFinished("f1");
+    try h.send("ack", "\"id\":\"f1\"");
+    try h.waitFor("f1", .gone);
+    try h.sleep(1500);
+    try h.expectExists(input);
+    try h.touchClient();
+    try h.waitFile(input, false);
+    try h.stop();
+}
+
 test "the daemon folder is closed to other users, also when it was there before" {
     var h = try Harness.start();
     defer h.deinit();

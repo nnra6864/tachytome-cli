@@ -6,6 +6,10 @@ The same binary runs on every machine: on the host it queues and sends jobs, on 
 
 Tachytome works without it and keeps its own renderer, the daemon is a layer on top.
 Tachytome still builds every ffmpeg command, the daemon runs them and knows nothing about render settings, so features added to Tachytome need no daemon change.
+It finishes the renders too, so they're done also when no player is open.
+
+Later it becomes an engine any player can use, step by step, see `TODO.md`: a player only sends the file, the marks and the options, the daemon makes the render out of them.
+Marks and everything else about playing stay in the player. Tachytome in mpv keeps all it has and needs no daemon.
 
 ## Words
 
@@ -93,7 +97,9 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `device_list.json`      | Lua    | In the state dir itself: `version`, `list` as in the `devices` request. `tachytome add` and `remove` write it too.    |
 | `daemon/lock`           | daemon | Held while a daemon runs, a second one exits.                                                                         |
 | `daemon/daemon.json`    | daemon | `version`, `pid`, `port`, `beat` (unix seconds, every 2 s), `rendering`, `guest`, `pause`, `queue_paused`, `release`. |
-| `daemon/clients/<n>`    | Lua    | Touched every 5 s while that mpv runs, deleted on quit, see Requests.                                                 |
+| `daemon/clients/<n>`    | Lua    | Rewritten every 5 s while that mpv runs, deleted on quit, see Clients.                                                |
+| `stats.json`            | both   | In the state dir itself: Tachytome's totals, see Finishing.                                                           |
+| `daemon/trash.json`     | daemon | The sources that wait to be trashed, and the last ones that were, see Finishing.                                      |
 | `daemon/in/*.json`      | Lua    | Requests, one per file, written to a temp name and renamed. Daemon deletes.                                           |
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                                            |
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                                                                     |
@@ -118,45 +124,51 @@ Lua reads `queue.json` and status files on its existing 0.5 s timer, only when t
 `rendering` is whether this machine renders, for itself or for a host, `guest` whether it's for a host. `pause` is `off`, `when_done` or `on`, `queue_paused` whether the queue is.
 A daemon whose `beat` is older than 10 s counts as not running, a client whose file is older than 15 s as gone.
 
+### Clients
+
+`{"uses": [...]}` in `clients/<n>` is what that player needs, each in the spelling of `reads`: the file it plays, and the files that renders of its own read. None of them is trashed.
+With any other content, e.g. that of an older Tachytome, nothing is trashed while it runs.
+
 ### Requests
 
 Every request has `type`, `version` (1) and `client`. Lua creates `clients/<client>` before its `hello`.
 `client` is a number below 2^32 of its own for every player, also for two in one process: `pid * 1000` plus a number below 1000. Where this file says pid of a client, it's that.
 `at` is 0-based, 0 the front, past the end clamps to the end. `submit` refuses an id already queued, `move` moves only `waiting` jobs, `replace` keeps `held`, `retry` refuses a job that failed with `headers`.
 
-| `type`                        | Fields                                                  | Does                                                                        |
-|-------------------------------|---------------------------------------------------------|-----------------------------------------------------------------------------|
-| `hello`                       | `ffmpeg`                                                | A client started, `ffmpeg` is the program it builds commands for.           |
-| `submit`                      | a Job, `at` (index, end if missing)                     | Queues a job.                                                               |
-| `replace`                     | a Job                                                   | Swaps a job for an edited one with the same `id`, restarting it if it runs. |
-| `settings`                    | `id`, `settings`, `writes`                              | Swaps only `settings`, and `writes` if given, a running job keeps going.    |
-| `cancel`                      | `id`                                                    | Stops the job wherever it is, deletes its temp output, drops it.            |
-| `move`                        | `id`, `at`                                              | Moves a waiting job.                                                        |
-| `hold`, `unhold`              | `id`                                                    | Never started while held, until `unhold` or its client goes away.           |
-| `pause`, `resume`             | `id`                                                    | Pauses or resumes a running job's ffmpeg.                                   |
-| `queue_pause`, `queue_resume` |                                                         | Stops or starts handing out new jobs, running ones go on.                   |
-| `machine_pause`               | `when_done`                                             | Pauses this machine, see Pausing.                                           |
-| `machine_resume`              |                                                         | Resumes it.                                                                 |
-| `retry`                       | `id`                                                    | A `failed` job goes back to the end of the queue.                           |
-| `claim`                       | `id`                                                    | This client finishes a `done` job, see Finishing.                           |
-| `ack`                         | `id`                                                    | The client finished the job, the daemon drops it.                           |
-| `cut_claim`                   | `id`, `path`                                            | This client makes the cut of a `cutting` job, see Cutting.                  |
-| `cut`                         | `id`, `path`, `ok`, `reason`                            | That cut is finished, or can't be made, the log says the optional `reason`. |
-| `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | Tachytome's device list, in order, `local` included.                        |
-| `pair`                        | `address`, `code`                                       | Pairs with the device at `address`.                                         |
-| `pair_code`                   |                                                         | Opens pairing on this machine for 2 minutes, see Pairing.                   |
-| `ask`                         | `address`                                               | Asks the device at `address` to pair, see Pairing by request.               |
-| `ask_answer`                  | `id`, `yes`                                             | The user's answer to the request `id`.                                      |
-| `pair_keep`                   | `to`                                                    | Stores the key of a device whose name was taken, see pairing.json.          |
-| `pair_drop`                   |                                                         | Gives that key up, the device is told to forget it.                         |
-| `unpair`                      | `name`                                                  | Forgets the device's key on both ends if reachable.                         |
-| `rename`                      | `name`, `to`                                            | Calls a device, or a host paired with this one, `to`, see Keys.             |
-| `remote`                      | `on`                                                    | Turns remote on or off, see Remote.                                         |
-| `farm`                        | `on`                                                    | Turns the farm on or off, see Farms.                                        |
-| `list`                        |                                                         | `device_list.json` changed, read it. Clients send `devices` instead.        |
-| `options`                     |                                                         | `options.json` changed, read it.                                            |
-| `stay`                        |                                                         | Stop exiting when idle.                                                     |
-| `stop`                        | `pid`                                                   | Stops the daemon with that `pid`, another one ignores it.                   |
+| `type`                        | Fields                                                  | Does                                                                             |
+|-------------------------------|---------------------------------------------------------|----------------------------------------------------------------------------------|
+| `hello`                       | `ffmpeg`                                                | A client started, `ffmpeg` is the program it builds commands for.                |
+| `submit`                      | a Job, `at` (index, end if missing)                     | Queues a job.                                                                    |
+| `replace`                     | a Job                                                   | Swaps a job for an edited one with the same `id`, restarting it if it runs.      |
+| `settings`                    | `id`, `settings`, `writes`, `finish`                    | Swaps only `settings`, and the other two if given, a running job keeps going.    |
+| `keep`                        | `path`                                                  | That source isn't trashed after all, see Finishing.                              |
+| `cancel`                      | `id`                                                    | Stops the job wherever it is, deletes its temp output, drops it.                 |
+| `move`                        | `id`, `at`                                              | Moves a waiting job.                                                             |
+| `hold`, `unhold`              | `id`                                                    | Never started while held, until `unhold` or its client goes away.                |
+| `pause`, `resume`             | `id`                                                    | Pauses or resumes a running job's ffmpeg.                                        |
+| `queue_pause`, `queue_resume` |                                                         | Stops or starts handing out new jobs, running ones go on.                        |
+| `machine_pause`               | `when_done`                                             | Pauses this machine, see Pausing.                                                |
+| `machine_resume`              |                                                         | Resumes it.                                                                      |
+| `retry`                       | `id`                                                    | A `failed` job goes back to the end of the queue, one with `move` is only moved. |
+| `claim`                       | `id`                                                    | This client finishes a `done` job without `finish`, see Finishing.               |
+| `ack`                         | `id`                                                    | The client finished the job or showed a finished one, it's dropped.              |
+| `cut_claim`                   | `id`, `path`                                            | This client makes the cut of a `cutting` job, see Cutting.                       |
+| `cut`                         | `id`, `path`, `ok`, `reason`                            | That cut is finished, or can't be made, the log says the optional `reason`.      |
+| `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | Tachytome's device list, in order, `local` included.                             |
+| `pair`                        | `address`, `code`                                       | Pairs with the device at `address`.                                              |
+| `pair_code`                   |                                                         | Opens pairing on this machine for 2 minutes, see Pairing.                        |
+| `ask`                         | `address`                                               | Asks the device at `address` to pair, see Pairing by request.                    |
+| `ask_answer`                  | `id`, `yes`                                             | The user's answer to the request `id`.                                           |
+| `pair_keep`                   | `to`                                                    | Stores the key of a device whose name was taken, see pairing.json.               |
+| `pair_drop`                   |                                                         | Gives that key up, the device is told to forget it.                              |
+| `unpair`                      | `name`                                                  | Forgets the device's key on both ends if reachable.                              |
+| `rename`                      | `name`, `to`                                            | Calls a device, or a host paired with this one, `to`, see Keys.                  |
+| `remote`                      | `on`                                                    | Turns remote on or off, see Remote.                                              |
+| `farm`                        | `on`                                                    | Turns the farm on or off, see Farms.                                             |
+| `list`                        |                                                         | `device_list.json` changed, read it. Clients send `devices` instead.             |
+| `options`                     |                                                         | `options.json` changed, read it.                                                 |
+| `stay`                        |                                                         | Stop exiting when idle.                                                          |
+| `stop`                        | `pid`                                                   | Stops the daemon with that `pid`, another one ignores it.                        |
 
 ### Job
 
@@ -166,33 +178,34 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `owner`    | Pid of the client that queued it.                                                                                                                          |
 | `args`     | The ffmpeg command, `args[1]` the program, `{input}`, `{output}` and `{headers}` where those go.                                                           |
 | `input`    | `{path}`, or `{url, headers}`, headers as `"Name: value"` strings, joined with CRLF into `{headers}`. They stay in memory, never in `queue.json` or a log. |
-| `temp`     | Host path the output is written to, Tachytome renames it when finishing.                                                                                   |
-| `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, `drop`) `args` rely on.                                                                      |
+| `temp`     | Host path the output is written to, next to the final one, so finishing only renames it.                                                                   |
+| `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, `drop`) `args` rely on.                                                                   |
 | `device`   | Pinned device name, or missing for any.                                                                                                                    |
 | `can_cut`  | True when a client can make a smaller input of just the cut, see Cutting. Missing is false.                                                                |
 | `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                                                                           |
 | `reads`    | Its source, missing for a URL. Only compared byte by byte, so Tachytome sends one spelling per file.                                                       |
 | `writes`   | The final output, same spelling, see Shared files.                                                                                                         |
+| `finish`   | What the daemon does once it's `done`, see Finishing. Missing leaves that to a client.                                                                     |
 
 A job with URL headers can't survive a daemon restart, it comes back `failed` with `error: "headers"`, Tachytome queues it again.
 
 ### queue.json
 
-`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `held_by` (pid of the client that holds it or null), `claimed` (pid or null, who finishes it or makes its cut), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, and `cut`: `{path, ready}` once a client makes one.
+`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `held_by` (pid of the client that holds it or null), `claimed` (pid or null, who finishes it or makes its cut), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, `cut`: `{path, ready}` once a client makes one, and `finished`: `{output_size, render_s}` once the daemon finished it.
 A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty. If only some of its jobs can't be read, a copy is kept there and the others load. If it can't be kept either, the daemon doesn't start.
 
-| `state`       | Means                                                                |
-|---------------|----------------------------------------------------------------------|
-| `waiting`     | In line.                                                             |
-| `cutting`     | A device has it, a client makes the cut to send it.                  |
-| `uploading`   | Sending the input to a device.                                       |
-| `rendering`   | ffmpeg runs.                                                         |
-| `paused`      | ffmpeg is paused.                                                    |
-| `downloading` | Fetching the output from a device.                                   |
-| `done`        | `temp` holds the finished output, waiting for a client to finish it. |
-| `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file.   |
+| `state`       | Means                                                              |
+|---------------|--------------------------------------------------------------------|
+| `waiting`     | In line.                                                           |
+| `cutting`     | A device has it, a client makes the cut to send it.                |
+| `uploading`   | Sending the input to a device.                                     |
+| `rendering`   | ffmpeg runs.                                                       |
+| `paused`      | ffmpeg is paused.                                                  |
+| `downloading` | Fetching the output from a device.                                 |
+| `done`        | `temp` holds the finished output, waiting to be finished.          |
+| `failed`      | `error`, and `log` (the tail of ffmpeg's stderr) in its jobs file. |
 
-A failed job leaves no temp output.
+A failed job leaves no temp output, except with `move`.
 
 | `error`       | Means                                                                     |
 |---------------|---------------------------------------------------------------------------|
@@ -203,6 +216,8 @@ A failed job leaves no temp output.
 | `transfer`    | The input or the output couldn't be moved, `log` says why.                |
 | `unreachable` | The devices that could render it stayed out of reach for `grace`.         |
 | `headers`     | A restart lost its URL headers.                                           |
+| `move`        | The output can't be moved to its place, `log` says why. `temp` stays.     |
+| `gone`        | `temp` was gone before it was moved.                                      |
 
 ### jobs/<id>.json
 
@@ -304,17 +319,48 @@ A paused machine renders nothing, for itself or for a host, until it's resumed. 
 ### Shared files
 
 A job waits for every one before it that reads the file it writes, writes the file it reads, or writes the same file, by `reads` and `writes`. Jobs that only read the same file don't.
-- It waits until that one is gone from the queue, so also while it's held, paused, or `done` and not finished by a client.
+- It waits until that one is gone from the queue, so also while it's held, paused, or `done` and not finished yet.
 - A `failed` one isn't waited for.
 - Only jobs earlier in the queue count, so two never wait for each other. The other jobs go on past it.
 - Its `unreachable` clock doesn't run meanwhile.
 
 ## Finishing
 
-The daemon never trashes, renames or counts stats, Tachytome does when it finishes a `done` job:
+The daemon finishes a `done` job that has a `finish`, whether a player is open or not:
+
+| Field           | What                                                                                   |
+|-----------------|----------------------------------------------------------------------------------------|
+| `output`        | Absolute path `temp` is moved to.                                                      |
+| `trash`         | Program that trashes a file, as in Tachytome's `trash_path`. Missing trashes nothing.  |
+| `trash_sources` | Whether the sources are trashed once nothing needs them.                               |
+| `sources`       | `[{path, size, mtime, duration}]`, several for a join. A download's `path` is its URL. |
+| `duration`      | Seconds of the output, for the stats.                                                  |
+
+1. What is at `output` is trashed, then `temp` is moved there. Without `trash` it's only overwritten.
+2. The render is added to `stats.json`, as `src/stats.lua` in Tachytome does. One in another `version` is left alone.
+3. With `trash_sources` the sources go to `trash.json`.
+4. `finished` is set. The job stays until its owner showed it and sends `ack`, or until the owner goes away.
+
+- A held job isn't finished until `unhold`. A changed `output` is followed, also while it's being moved.
+- One whose `temp` can't be moved is `failed` with `move`, and nothing is lost: `cancel` leaves `temp` there, `retry` moves it again.
+- When only `output` is there, a daemon that died had moved it. Its sources stay and it isn't counted, as something else may have made it.
+
+A job without `finish`, from an older Tachytome, is finished by a client:
 1. The owner claims it if it's alive, otherwise the first client to see it.
 2. A claimed job whose client goes away before `ack` is unclaimed.
-3. `ack` drops it from the queue, and on a device deletes its files.
+3. `ack` drops it from the queue.
+
+### trash.json
+
+`version`, `items`: `[{path, tool, size, mtime_s, owner}]`, the sources that wait, and `trashed`: `[{n, path, ok, owner}]`, the last 32 that were trashed or couldn't be, `n` only goes up.
+
+A source waits as long as any of these needs it, which is checked every second:
+- A job reads it, also a `failed` one, or is going to write it.
+- A player uses it, see Clients.
+- A `queue-*.json` in the state dir reads it, the renders mpv does itself, also of one that crashed.
+
+Nothing is trashed in the first 10 s after the daemon started, so players that run already get to say what they use.
+One that changed or is gone is dropped. One whose folder is gone waits, its drive may come back. One that couldn't be trashed isn't tried again.
 
 ## Cutting
 

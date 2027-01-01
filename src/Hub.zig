@@ -18,6 +18,7 @@ const pausing = @import("pausing.zig");
 const Queue = @import("Queue.zig");
 const recovery = @import("recovery.zig");
 const request = @import("request.zig");
+const Trash = @import("Trash.zig");
 
 const Hub = @This();
 const Allocator = std.mem.Allocator;
@@ -27,6 +28,8 @@ queue: Queue = .{},
 clients: Clients = .{},
 devices: Devices = .{},
 idle: Idle,
+/// The sources finished renders want trashed.
+trash: Trash = .{},
 queue_dirty: bool = false,
 devices_dirty: bool = false,
 /// The device list is new, the main loop syncs the connections with it.
@@ -49,7 +52,7 @@ pause_dirty: bool = false,
 frozen: ?[]u8 = null,
 /// The pid a `stop` request named, the main loop stops if it is its own.
 stop_pid: ?u32 = null,
-/// Temp outputs of failed jobs that were cancelled, `deleteLeftovers` deletes them.
+/// Temp outputs of jobs that were cancelled or replaced, `deleteLeftovers` deletes them.
 leftovers: std.ArrayList([]u8) = .empty,
 /// Set by the daemon, pairing requests are only logged without it.
 pairing: ?*Pairing = null,
@@ -71,6 +74,7 @@ pub fn deinit(hub: *Hub) void {
     hub.queue.deinit(hub.gpa);
     hub.clients.deinit(hub.gpa);
     hub.devices.deinit(hub.gpa);
+    hub.trash.deinit(hub.gpa);
     hub.* = undefined;
 }
 
@@ -91,8 +95,15 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             break :blk false;
         },
         .submit => |s| try q.submit(gpa, &s.job, s.at),
-        .replace => |job| try q.replace(gpa, &job),
-        .settings => |set| try q.setSettings(gpa, set.id, set.text, set.writes),
+        .replace => |job| blk: {
+            try hub.noteLeftover(job.id);
+            break :blk try q.replace(gpa, &job);
+        },
+        .settings => |set| try q.setSettings(gpa, set.id, set.text, set.writes, set.finish),
+        .keep => |path| blk: {
+            try hub.trash.keep(gpa, path);
+            break :blk false;
+        },
         .cancel => |id| blk: {
             try hub.noteLeftover(id);
             hub.noteFreed(id);
@@ -208,10 +219,11 @@ fn noteFreed(hub: *Hub, id: []const u8) void {
     hub.list_changed = true;
 }
 
-/// A running job's temp output is deleted by whoever renders it, a `done` one's belongs to the client.
+/// A running job's temp output is deleted by whoever renders it. That of a `done` one belongs to the client that
+/// finishes it, or is deleted here when the daemon would have. One that couldn't be moved stays.
 fn noteLeftover(hub: *Hub, id: []const u8) Allocator.Error!void {
     const job = hub.queue.jobs.items[hub.queue.find(id) orelse return];
-    if (job.state != .failed) return;
+    if (job.isStuck() or (job.state != .failed and !job.needsFinishing())) return;
     try hub.leftovers.ensureUnusedCapacity(hub.gpa, 1);
     hub.leftovers.appendAssumeCapacity(try hub.gpa.dupe(u8, job.temp));
 }
@@ -390,6 +402,27 @@ test "cancelling a failed job deletes its temp output, but not a finished one or
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "failed", .{}));
     for ([_][]const u8{ "done", "shared" }) |name| _ = try tmp.dir.statFile(io, name, .{});
     try std.testing.expectEqual(@as(usize, 1), hub.queue.jobs.items.len);
+}
+
+test "replacing a render the daemon was about to finish deletes its old output" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    var hub = init(gpa, false);
+    defer hub.deinit();
+    for ([_][2][]const u8{ .{ "submit", "old" }, .{ "replace", "new" } }) |step| {
+        const text = try std.fmt.allocPrint(gpa, "{{\"type\":\"{s}\",\"version\":1,\"client\":7,\"id\":\"a\",\"owner\":1,\"args\":[],\"input\":{{\"path\":\"p\"}},\"temp\":\"{s}/{s}\",\"finish\":{{\"output\":\"/o\",\"sources\":[]}}}}", .{ step[0], dir, step[1] });
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = step[1], .data = "x" });
+        try hub.handleText(text);
+        hub.queue.jobs.items[0].state = .done;
+    }
+    hub.deleteLeftovers(io);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "old", .{}));
+    _ = try tmp.dir.statFile(io, "new", .{});
 }
 
 test "cancelling a job that is being cut says its device is free" {

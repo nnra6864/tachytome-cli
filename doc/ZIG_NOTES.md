@@ -108,3 +108,5 @@ Zig is pre-1.0 and its std changes between releases, so training data is often s
 - **`std.posix.tcgetpgrp` doesn't compile for macOS:** `std.c` has no `tcgetpgrp`, declare `extern "c" fn tcgetpgrp(fd: c_int) c_int`.
 - **Array repetition `**` is gone:** use `@splat` and a loop.
 - **Wine runs the console code but not the daemon** (a file call it lacks). It needs the null driver without a display: `wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d null`.
+- **A struct passed by value is copied before later arguments run:** `start(arena, .{ .path = try arena.allocator().dupe(...) })` hands over an `ArenaAllocator` that misses what the second argument allocated. Build the other values first.
+- **`zig build itest` and `test` don't run again when nothing changed:** the result is cached, so a loop around them measures nothing. To repeat a test, run its binary in `.zig-cache/o/*/test` from the repo root.

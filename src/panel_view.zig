@@ -234,7 +234,7 @@ fn deviceOf(render: *const Overview.Render) []const u8 {
 
 /// What an `error` of `queue.json` means.
 fn describe(reason: []const u8) []const u8 {
-    const Reason = enum { ffmpeg, spawn, encoder, args, transfer, @"unreachable", headers };
+    const Reason = enum { ffmpeg, spawn, encoder, args, transfer, @"unreachable", headers, move, gone };
     return switch (std.meta.stringToEnum(Reason, reason) orelse return reason) {
         .ffmpeg => "ffmpeg failed",
         .spawn => "ffmpeg couldn't be started",
@@ -243,6 +243,8 @@ fn describe(reason: []const u8) []const u8 {
         .transfer => "its file couldn't be sent or fetched",
         .@"unreachable" => "no device was in reach",
         .headers => "queue it again in Tachytome",
+        .move => "couldn't be moved to its folder",
+        .gone => "its output is gone",
     };
 }
 

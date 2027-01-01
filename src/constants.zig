@@ -406,3 +406,46 @@ pub const unreachable_error = "unreachable";
 
 /// `error` of a device that took another job in the meantime, the host puts the job back in line.
 pub const busy_error = "busy";
+
+/// In the state dir itself, the totals Tachytome shows.
+pub const stats_name = "stats.json";
+
+/// Version of it this daemon can add to.
+pub const stats_version: u32 = 2;
+
+/// The stats file is not trusted past this size.
+pub const stats_max_bytes: usize = 64 * 1024 * 1024;
+
+/// The sources that wait to be trashed, and the last ones that were.
+pub const trash_name = "trash.json";
+
+/// Version written to `trash.json`.
+pub const trash_version: u32 = 1;
+
+/// The trash file is not trusted past this size.
+pub const trash_max_bytes: usize = 16 * 1024 * 1024;
+
+/// How many of the last trashed files `trash.json` keeps, so every client sees them.
+pub const trash_past_max: usize = 32;
+
+/// How often it is checked whether a source is still needed.
+pub const trash_check_ms: i64 = 1000;
+
+/// Nothing is trashed for this long after the start, a player that runs already finds the daemon within 5 s.
+pub const trash_start_ms: i64 = 10 * 1000;
+
+/// The program that trashes a file is killed after this long, it may copy to another drive.
+pub const trash_timeout_s: i64 = 30 * 60;
+
+/// A client file is not trusted past this size.
+pub const client_max_bytes: usize = 4 * 1024 * 1024;
+
+/// Queue files of the mpvs themselves in the state dir start and end with these.
+pub const mpv_queue_prefix = "queue-";
+pub const mpv_queue_ext = ".json";
+
+/// `error` of a job whose output could not be moved, its temp output stays and `retry` tries only that again.
+pub const move_error = "move";
+
+/// `error` of a job whose temp output is gone before it was moved.
+pub const gone_error = "gone";

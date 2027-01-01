@@ -92,32 +92,35 @@ fn attached(init: std.process.Init) ?u8 {
 }
 
 test {
-    std.testing.refAllDecls(@import("attach.zig"));
     std.testing.refAllDecls(@import("Ask.zig"));
     std.testing.refAllDecls(@import("asking.zig"));
     std.testing.refAllDecls(@import("atomic_file.zig"));
+    std.testing.refAllDecls(@import("attach.zig"));
     std.testing.refAllDecls(@import("Canvas.zig"));
     std.testing.refAllDecls(@import("Capabilities.zig"));
     std.testing.refAllDecls(@import("Channel.zig"));
     std.testing.refAllDecls(@import("cli.zig"));
     std.testing.refAllDecls(@import("Clients.zig"));
-    std.testing.refAllDecls(@import("console.zig"));
     std.testing.refAllDecls(@import("command.zig"));
+    std.testing.refAllDecls(@import("console.zig"));
     std.testing.refAllDecls(@import("constants.zig"));
     std.testing.refAllDecls(@import("CPace.zig"));
     std.testing.refAllDecls(@import("Cuts.zig"));
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("deadline.zig"));
-    std.testing.refAllDecls(@import("Devices.zig"));
     std.testing.refAllDecls(@import("device_command.zig"));
     std.testing.refAllDecls(@import("device_list.zig"));
     std.testing.refAllDecls(@import("device_status.zig"));
-    std.testing.refAllDecls(@import("farm.zig"));
+    std.testing.refAllDecls(@import("Devices.zig"));
     std.testing.refAllDecls(@import("dispatch.zig"));
     std.testing.refAllDecls(@import("Errand.zig"));
     std.testing.refAllDecls(@import("errands.zig"));
+    std.testing.refAllDecls(@import("farm.zig"));
     std.testing.refAllDecls(@import("ffmpeg_output.zig"));
     std.testing.refAllDecls(@import("fields.zig"));
+    std.testing.refAllDecls(@import("file_key.zig"));
+    std.testing.refAllDecls(@import("Finish.zig"));
+    std.testing.refAllDecls(@import("Finisher.zig"));
     std.testing.refAllDecls(@import("firewall.zig"));
     std.testing.refAllDecls(@import("Forge.zig"));
     std.testing.refAllDecls(@import("Guest.zig"));
@@ -144,9 +147,9 @@ test {
     std.testing.refAllDecls(@import("Outgoing.zig"));
     std.testing.refAllDecls(@import("Overview.zig"));
     std.testing.refAllDecls(@import("own_name.zig"));
+    std.testing.refAllDecls(@import("pair_command.zig"));
     std.testing.refAllDecls(@import("Pairer.zig"));
     std.testing.refAllDecls(@import("Pairing.zig"));
-    std.testing.refAllDecls(@import("pair_command.zig"));
     std.testing.refAllDecls(@import("pairing.zig"));
     std.testing.refAllDecls(@import("pairing_file.zig"));
     std.testing.refAllDecls(@import("Panel.zig"));
@@ -154,6 +157,7 @@ test {
     std.testing.refAllDecls(@import("pausing.zig"));
     std.testing.refAllDecls(@import("peer_id.zig"));
     std.testing.refAllDecls(@import("Pending.zig"));
+    std.testing.refAllDecls(@import("placing.zig"));
     std.testing.refAllDecls(@import("portable.zig"));
     std.testing.refAllDecls(@import("probe.zig"));
     std.testing.refAllDecls(@import("Prober.zig"));
@@ -168,6 +172,7 @@ test {
     std.testing.refAllDecls(@import("signals.zig"));
     std.testing.refAllDecls(@import("source.zig"));
     std.testing.refAllDecls(@import("state_dir.zig"));
+    std.testing.refAllDecls(@import("stats.zig"));
     std.testing.refAllDecls(@import("status.zig"));
     std.testing.refAllDecls(@import("StderrTail.zig"));
     std.testing.refAllDecls(@import("switch_command.zig"));
@@ -175,7 +180,10 @@ test {
     std.testing.refAllDecls(@import("tcp.zig"));
     std.testing.refAllDecls(@import("Terminal.zig"));
     std.testing.refAllDecls(@import("test_util.zig"));
+    std.testing.refAllDecls(@import("Trash.zig"));
+    std.testing.refAllDecls(@import("trashing.zig"));
     std.testing.refAllDecls(@import("update_command.zig"));
+    std.testing.refAllDecls(@import("usage.zig"));
     std.testing.refAllDecls(@import("version.zig"));
     std.testing.refAllDecls(@import("Window.zig"));
     std.testing.refAllDecls(@import("wire.zig"));

@@ -34,6 +34,15 @@ pub const PairingWant = union(enum) {
     error_is: []const u8,
 };
 
+/// The `finish` of a job with one source.
+pub const Finish = struct {
+    output: []const u8,
+    trash: ?[]const u8 = null,
+    trash_sources: bool = false,
+    sources: []const struct { path: []const u8, size: u64, duration: f64 },
+    duration: f64,
+};
+
 const Kind = enum { daemon, daemon_hello, pair_command, terminal, pair_terminal };
 
 gpa: std.mem.Allocator,
@@ -48,6 +57,8 @@ kind: Kind = .daemon_hello,
 sequence: u32 = 0,
 /// Whether the next job sent can be cut, see `submitCuttable`.
 can_cut: bool = false,
+/// What the daemon does with the next job sent once it's rendered, see `submitFinished`.
+finish: ?Finish = null,
 stopped: bool = false,
 
 /// Starts `tachytome --exit-when-idle` with a fresh state dir and remote on, touches this process's client file and says hello.
@@ -329,7 +340,7 @@ fn pid(h: *const Harness) std.posix.pid_t {
 pub fn touchClient(h: *Harness) !void {
     const sub = try std.fmt.allocPrint(h.gpa, "{s}/clients/{d}", .{ h.daemon_dir, h.client });
     defer h.gpa.free(sub);
-    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = sub, .data = "" });
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = sub, .data = "{\"uses\":[]}" });
 }
 
 /// Deletes this client's file, as a client that quits does.
@@ -425,6 +436,47 @@ pub fn submitCuttable(h: *Harness, id: []const u8, args: []const []const u8, inp
     try h.sendJob("submit", id, args, input, temp, null);
 }
 
+/// Like `submit`, for a job the daemon moves to `output` itself, trashing `input` with `rm`.
+pub fn submitFinished(h: *Harness, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8, output: []const u8) !void {
+    h.finish = .{ .output = output, .trash = "rm", .trash_sources = true, .sources = &.{.{ .path = input, .size = 1000, .duration = sec_per_clip }}, .duration = sec_per_clip };
+    defer h.finish = null;
+    try h.sendJob("submit", id, args, input, temp, null);
+}
+
+/// Waits up to 30 s until `file` is there, or with `there` false until it's gone.
+pub fn waitFile(h: *Harness, file: []const u8, there: bool) !void {
+    var waited: i64 = 0;
+    while (waited < timeout_ms) : (waited += poll_ms) {
+        const is_there = if (h.expectExists(file)) |_| true else |_| false;
+        if (is_there == there) return;
+        try h.sleep(poll_ms);
+    }
+    h.dumpLog();
+    return error.Timeout;
+}
+
+/// Waits up to 30 s until the daemon finished job `id`.
+pub fn waitFinished(h: *Harness, id: []const u8) !void {
+    var waited: i64 = 0;
+    while (waited < timeout_ms) : (waited += poll_ms) {
+        const text = try h.queueField(id, "finished");
+        defer h.gpa.free(text);
+        if (!std.mem.eql(u8, text, "null")) return;
+        try h.sleep(poll_ms);
+    }
+    h.dumpLog();
+    return error.Timeout;
+}
+
+/// Says that this client uses the file with `key`.
+pub fn useFile(h: *Harness, key: []const u8) !void {
+    const sub = try std.fmt.allocPrint(h.gpa, "{s}/clients/{d}", .{ h.daemon_dir, h.client });
+    defer h.gpa.free(sub);
+    const text = try std.fmt.allocPrint(h.gpa, "{{\"uses\":[\"{s}\"]}}", .{key});
+    defer h.gpa.free(text);
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = sub, .data = text });
+}
+
 /// Claims the cut of job `id` at `cut`, waits until the daemon agrees.
 pub fn claimCut(h: *Harness, id: []const u8, cut: []const u8) !void {
     const fields = try std.fmt.allocPrint(h.gpa, "\"id\":\"{s}\",\"path\":\"{s}\"", .{ id, cut });
@@ -452,6 +504,7 @@ fn sendJob(h: *Harness, kind: []const u8, id: []const u8, args: []const []const 
         .temp = temp,
         .needs = if (encoder) |name| .{ .encoder = name } else null,
         .can_cut = h.can_cut,
+        .finish = h.finish,
     };
     const body = try std.json.Stringify.valueAlloc(h.gpa, job, .{ .emit_null_optional_fields = false });
     defer h.gpa.free(body);
@@ -873,7 +926,13 @@ pub fn rename(h: *Harness, name: []const u8, to: []const u8) !void {
 pub fn waitDeviceNamed(h: *Harness, index: usize, name: []const u8, state: []const u8) !void {
     var waited: i64 = 0;
     while (waited < timeout_ms) : (waited += poll_ms) {
-        const text = try h.readDaemonFile("devices.json");
+        const text = h.readDaemonFile("devices.json") catch |e| switch (e) {
+            error.FileNotFound => {
+                try h.sleep(poll_ms);
+                continue;
+            },
+            else => return e,
+        };
         defer h.gpa.free(text);
         const parsed = try std.json.parseFromSlice(std.json.Value, h.gpa, text, .{});
         defer parsed.deinit();

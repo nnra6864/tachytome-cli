@@ -60,9 +60,7 @@ pub fn submit(q: *Queue, gpa: Allocator, job: *const Job, at: ?usize) Error!bool
     copy.state = .waiting;
     copy.held_by = null;
     copy.claimed = null;
-    copy.running_on = null;
-    copy.pid = null;
-    copy.out_of_reach_ms = null;
+    copy.forgetRun();
     copy.cut = null;
     const end = if (job.isGuest()) q.jobs.items.len else q.ownCount();
     try q.jobs.insert(gpa, @min(at orelse end, end), copy);
@@ -80,9 +78,7 @@ pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
     copy.state = .waiting;
     copy.held_by = q.jobs.items[index].held_by;
     copy.claimed = null;
-    copy.running_on = null;
-    copy.pid = null;
-    copy.out_of_reach_ms = null;
+    copy.forgetRun();
     copy.cut = null;
     q.jobs.items[index].deinit(gpa);
     q.jobs.items[index] = copy;
@@ -90,19 +86,23 @@ pub fn replace(q: *Queue, gpa: Allocator, job: *const Job) Error!bool {
 }
 
 /// Swaps only the job's `settings`, in any state, so a running render keeps going.
-/// `writes` is its new output if that changed.
-pub fn setSettings(q: *Queue, gpa: Allocator, id: []const u8, text: []const u8, writes: ?[]const u8) Error!bool {
+/// `writes` is its new output and `finish` what is done with it, if they changed.
+pub fn setSettings(q: *Queue, gpa: Allocator, id: []const u8, text: []const u8, writes: ?[]const u8, finish: ?[]const u8) Error!bool {
     const index = q.find(id) orelse return missing("settings", id);
-    try q.jobs.items[index].setSettings(gpa, text, writes);
+    try q.jobs.items[index].setSettings(gpa, text, writes, finish);
     return true;
 }
 
 /// Drops the job.
 pub fn cancel(q: *Queue, gpa: Allocator, id: []const u8) bool {
-    const index = q.find(id) orelse return missing("cancel", id);
+    q.remove(gpa, q.find(id) orelse return missing("cancel", id));
+    return true;
+}
+
+/// Drops the job at `index`.
+pub fn remove(q: *Queue, gpa: Allocator, index: usize) void {
     var job = q.jobs.orderedRemove(index);
     job.deinit(gpa);
-    return true;
 }
 
 /// Moves a waiting job to index `at`, the end when `at` is past it.
@@ -137,7 +137,7 @@ pub fn unhold(q: *Queue, id: []const u8) bool {
     return true;
 }
 
-/// Puts a failed job back at the end, waiting.
+/// Puts a failed job back at the end, waiting. One that only couldn't be moved is `done` again.
 pub fn retry(q: *Queue, id: []const u8) bool {
     const index = q.find(id) orelse return missing("retry", id);
     if (q.jobs.items[index].state != .failed) {
@@ -149,11 +149,14 @@ pub fn retry(q: *Queue, id: []const u8) bool {
         return false;
     };
     var job = q.jobs.orderedRemove(index);
-    job.state = .waiting;
+    if (job.isStuck()) {
+        job.state = .done;
+    } else {
+        job.state = .waiting;
+        job.forgetRun();
+        job.cut = null;
+    }
     job.error_text = null;
-    job.running_on = null;
-    job.pid = null;
-    job.cut = null;
     q.jobs.insertAssumeCapacity(q.ownCount(), job);
     return true;
 }
@@ -184,9 +187,7 @@ fn switchRunning(q: *Queue, what: []const u8, id: []const u8, from: Job.State, t
 pub fn requeueFront(q: *Queue, index: usize) usize {
     var job = q.jobs.orderedRemove(index);
     job.state = .waiting;
-    job.running_on = null;
-    job.pid = null;
-    job.out_of_reach_ms = null;
+    job.forgetRun();
     job.uncut_ms = null;
     job.claimed = null;
     if (job.needsCut()) job.cut = null;
@@ -239,7 +240,7 @@ pub fn setPaused(q: *Queue, paused: bool) bool {
     return true;
 }
 
-/// `client` takes a finished job to finish it, only a `done` job that nobody holds.
+/// `client` takes a rendered job to finish it, only a `done` one that nobody has and that the daemon doesn't finish.
 pub fn claim(q: *Queue, client: u32, id: []const u8) bool {
     const index = q.find(id) orelse return missing("claim", id);
     const job = &q.jobs.items[index];
@@ -247,7 +248,7 @@ pub fn claim(q: *Queue, client: u32, id: []const u8) bool {
         log.warn("claim: job {s} is not done", .{id});
         return false;
     }
-    if (job.claimed != null) {
+    if (job.claimed != null or job.finish != null) {
         log.info("claim: job {s} is already claimed", .{id});
         return false;
     }
@@ -288,15 +289,14 @@ pub fn finishCut(q: *Queue, client: u32, id: []const u8, path: []const u8, ok: b
     return true;
 }
 
-/// Drops a job that `client` has claimed.
+/// Drops a job that `client` has claimed, or one the daemon finished.
 pub fn ack(q: *Queue, gpa: Allocator, client: u32, id: []const u8) bool {
     const index = q.find(id) orelse return missing("ack", id);
-    if (q.jobs.items[index].claimed != client) {
+    if (q.jobs.items[index].finished == null and q.jobs.items[index].claimed != client) {
         log.warn("ack: job {s} is not claimed by {d}", .{ id, client });
         return false;
     }
-    var job = q.jobs.orderedRemove(index);
-    job.deinit(gpa);
+    q.remove(gpa, index);
     return true;
 }
 
@@ -345,11 +345,11 @@ pub fn failLostHeaders(q: *Queue, gpa: Allocator) Error!bool {
 }
 
 /// Whether the job at `index` has to wait for one before it that shares a file with it. A `done` one still
-/// counts, its client hasn't moved the output yet, a failed one doesn't.
+/// counts until its output is moved, a failed one doesn't.
 pub fn isBlocked(q: *const Queue, index: usize) bool {
     const job = &q.jobs.items[index];
     for (q.jobs.items[0..index]) |*earlier| {
-        if (earlier.state != .failed and job.sharesFile(earlier)) return true;
+        if (earlier.state != .failed and earlier.finished == null and job.sharesFile(earlier)) return true;
     }
     return false;
 }
@@ -599,11 +599,11 @@ test "setSettings swaps the settings and leaves a running job running" {
     var q = try testQueue(gpa, &.{"a"});
     defer q.deinit(gpa);
     q.jobs.items[0].state = .rendering;
-    try std.testing.expect(try q.setSettings(gpa, "a", "{\"output_file\":\"/o/b.mkv\"}", "/o/b.mkv"));
+    try std.testing.expect(try q.setSettings(gpa, "a", "{\"output_file\":\"/o/b.mkv\"}", "/o/b.mkv", null));
     try std.testing.expectEqualStrings("/o/b.mkv", q.jobs.items[0].writes.?);
     try std.testing.expectEqualStrings("{\"output_file\":\"/o/b.mkv\"}", q.jobs.items[0].settings.?);
     try std.testing.expectEqual(.rendering, q.jobs.items[0].state);
-    try std.testing.expect(!try q.setSettings(gpa, "nope", "{}", null));
+    try std.testing.expect(!try q.setSettings(gpa, "nope", "{}", null, null));
 }
 
 test "retry sends a failed job to the end, waiting, without its error" {
@@ -950,4 +950,25 @@ test "a cut that isn't finished is forgotten when the job goes back in line or i
     defer next.deinit(gpa);
     try std.testing.expect(try q.replace(gpa, &next));
     try std.testing.expect(!q.finishCut(7, "a", "/t/cut.mkv", true));
+}
+
+test "a job the daemon finishes can't be claimed, blocks others until it's moved and anybody can ack it" {
+    const gpa = std.testing.allocator;
+    var q: Queue = .{};
+    defer q.deinit(gpa);
+    const text =
+        \\{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"t","reads":"/v/a","writes":"/o/a","finish":{"output":"/o/a","sources":[]}}
+    ;
+    var a = try test_util.job(gpa, text);
+    defer a.deinit(gpa);
+    var b = try test_util.job(gpa, "{\"id\":\"b\",\"owner\":1,\"args\":[],\"input\":{\"path\":\"p\"},\"temp\":\"u\",\"reads\":\"/o/a\"}");
+    defer b.deinit(gpa);
+    _ = try q.submit(gpa, &a, null);
+    _ = try q.submit(gpa, &b, null);
+    q.jobs.items[0].state = .done;
+    try std.testing.expect(!q.claim(1, "a") and !q.ack(gpa, 1, "a"));
+    try std.testing.expect(q.isBlocked(1));
+    q.jobs.items[0].finished = .{ .output_size = 1, .render_s = 1 };
+    try std.testing.expect(!q.isBlocked(1));
+    try std.testing.expect(q.ack(gpa, 2, "a"));
 }

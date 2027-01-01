@@ -103,6 +103,19 @@ Tachytome only offers what the devices that are on can render, and says which de
 - [x] What a device can do is kept over a restart of the daemon, from the last `devices.json`.
 - [x] `drop`, the feature cut-outs need, so they only go to devices with FFmpeg 5.0 or newer.
 
+## The engine
+The daemon does everything a render needs, so any player can use it, e.g. VLC: it sends a file, the marks and the options and has its own UI.
+Marks stay in the player, it knows the current time. Tachytome in mpv works fully without the daemon and always comes with all it needs.
+In this order, each is its own step. `doc/DESIGN.md` changes with each, Tachytome's `TODO.md` has the Lua side.
+- [x] Finishing renders: moving the output, trashing the source, counting the stats.
+- [ ] A small Lua inside the daemon runs Tachytome's own files, so nothing is written twice. A test builds the same ffmpeg command in both.
+- [ ] A request with a file, marks and options, the daemon makes the job. Options, presets and effects come from Tachytome's configs.
+- [ ] Cutting what's sent to devices, with no player open.
+- [ ] Cut-outs and joining.
+- [ ] Downloads.
+- [ ] The text a UI needs: names, descriptions and values of options, estimates, why something can't be rendered.
+- [ ] `tachytome render` and a page in the wiki on making your own UI.
+
 ## Status in a terminal
 - [ ] `tachytome status` or something like that shows the progress of renders etc., without opening the panel.
 

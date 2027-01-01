@@ -10,6 +10,7 @@ const dispatch = @import("dispatch.zig");
 const device_list = @import("device_list.zig");
 const errands = @import("errands.zig");
 const farm = @import("farm.zig");
+const Finisher = @import("Finisher.zig");
 const GuestList = @import("GuestList.zig");
 const Guests = @import("Guests.zig");
 const Hub = @import("Hub.zig");
@@ -43,6 +44,7 @@ const Parts = struct {
     pairing: *Pairing,
     links: *Links,
     guests: *Guests,
+    finisher: *Finisher,
     /// In hex.
     own_id: []const u8,
 };
@@ -53,6 +55,10 @@ const Dirs = struct {
     in: Io.Dir,
     clients: Io.Dir,
     jobs: Io.Dir,
+
+    fn forFinisher(dirs: Dirs) Finisher.Dirs {
+        return .{ .state = dirs.state, .clients = dirs.clients, .jobs = dirs.jobs };
+    }
 };
 
 /// Runs the daemon until a stop is requested. Returns the exit code, 0 also when another daemon already runs.
@@ -91,8 +97,10 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     state_dir.makePrivate(io, dir) catch |e| log.warn("other users may be able to read {s}: {t}", .{ daemon_path, e });
     var hub = Hub.init(init.gpa, options.exit_when_idle);
     defer hub.deinit();
+    var finisher = Finisher.init(init.gpa);
     try loadQueue(io, dir, &hub);
     recallDevices(io, init.gpa, dir, &hub);
+    hub.trash.load(init.gpa, io, dir);
     job_file.sweep(io, jobs_dir, &hub.queue);
     const path_env = init.environ_map.get("PATH") orelse init.environ_map.get("Path");
     var prober = Prober.init(init.gpa, path_env);
@@ -132,11 +140,13 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
         .pairing = &pairing,
         .links = &links,
         .guests = &guests,
+        .finisher = &finisher,
         .own_id = &own_id,
     });
     removePairingFile(io, dir);
     guests.stop();
     local.stop(io, &hub, jobs_dir);
+    finisher.stop(io, &hub, dirs.forFinisher());
     job_file.sweep(io, jobs_dir, &hub.queue);
     saveChanged(io, dir, &hub);
     status.remove(io, dir) catch |e| log.warn("could not remove {s}: {t}", .{ constants.status_name, e });
@@ -199,6 +209,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         pausing.poll(hub);
         // Which machines of a farm are free changes with every job.
         if (first or hub.devices_dirty or hub.farm) publish(gpa, hub, parts);
+        parts.finisher.poll(io, hub, dirs.forFinisher(), now_ms);
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
@@ -355,12 +366,13 @@ fn takeRequests(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub) void {
     inbox.delete(io, dirs.in, names);
 }
 
-/// Writes `queue.json`, `devices.json`, `remote.json`, `farm.json` and `pause.json` when they changed, each once. A failed write is logged, the next change retries.
+/// Writes `queue.json`, `trash.json`, `devices.json`, `remote.json`, `farm.json` and `pause.json` when they changed, each once. A failed write is logged, the next change retries.
 pub fn saveChanged(io: Io, dir: Io.Dir, hub: *Hub) void {
     if (hub.queue_dirty) {
         hub.queue_dirty = false;
         saveFile(io, dir, hub.gpa, constants.queue_name, hub.queue.render(hub.gpa));
     }
+    hub.trash.save(hub.gpa, io, dir);
     if (hub.remote_dirty) {
         hub.remote_dirty = false;
         saveSwitch(io, dir, constants.remote_name, hub.remote);

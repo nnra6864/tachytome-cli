@@ -16,6 +16,7 @@ pub const Type = enum {
     submit,
     replace,
     settings,
+    keep,
     cancel,
     move,
     hold,
@@ -60,11 +61,12 @@ pub const Move = struct {
     at: usize,
 };
 
-/// New `settings` for a job, as JSON text, and its new output if that changed.
+/// New `settings` for a job, as JSON text, and its new output and `finish` if they changed.
 pub const Settings = struct {
     id: []const u8,
     text: []const u8,
     writes: ?[]const u8,
+    finish: ?[]const u8 = null,
 };
 
 /// The client makes the cut of a job at `path`.
@@ -106,6 +108,8 @@ pub const Body = union(Type) {
     submit: Submit,
     replace: Job,
     settings: Settings,
+    /// The path of a source that isn't trashed after all.
+    keep: []const u8,
     cancel: []const u8,
     move: Move,
     hold: []const u8,
@@ -195,7 +199,9 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .id = try fields.string(obj, "id", diag),
             .text = try std.json.Stringify.valueAlloc(arena, try fields.required(obj, "settings", diag), .{}),
             .writes = try fields.optionalString(obj, "writes", diag),
+            .finish = try Job.readFinish(arena, obj, diag),
         } },
+        .keep => .{ .keep = try fields.string(obj, "path", diag) },
         .cancel => .{ .cancel = try fields.string(obj, "id", diag) },
         .move => .{ .move = .{
             .id = try fields.string(obj, "id", diag),
@@ -321,6 +327,8 @@ test "settings carries an id and the settings as text" {
     var moved = try expectParsed("{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\",\"settings\":{},\"writes\":\"/o/c.mkv\"}");
     defer moved.deinit();
     try std.testing.expectEqualStrings("/o/c.mkv", moved.body.settings.writes.?);
+    try std.testing.expect(moved.body.settings.finish == null);
+    try expectFailure(error.MissingField, "output", "{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\",\"settings\":{},\"finish\":{}}");
     try expectFailure(error.MissingField, "settings", "{\"type\":\"settings\",\"version\":1,\"client\":7,\"id\":\"j1\"}");
 }
 

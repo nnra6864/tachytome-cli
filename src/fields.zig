@@ -89,6 +89,23 @@ pub fn asInt(comptime T: type, value: Value) ?T {
     };
 }
 
+/// An optional number, whole or not.
+pub fn optionalNumber(obj: ObjectMap, key: []const u8, diag: *Diagnostic) Error!?f64 {
+    const value = optional(obj, key) orelse return null;
+    return asNumber(value) orelse fail(diag, key, error.WrongType);
+}
+
+/// `value` as a finite number, or null.
+pub fn asNumber(value: Value) ?f64 {
+    const number = switch (value) {
+        .number_string => |text| std.fmt.parseFloat(f64, text) catch return null,
+        .integer => |n| @as(f64, @floatFromInt(n)),
+        .float => |n| n,
+        else => return null,
+    };
+    return if (std.math.isFinite(number)) number else null;
+}
+
 /// Marks `key` as the failing field and returns `err`.
 pub fn fail(diag: *Diagnostic, key: []const u8, err: Error) Error {
     diag.field = key;

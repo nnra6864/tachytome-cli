@@ -2,7 +2,9 @@
 //! `settings` and `needs` are opaque JSON text, written back as they came.
 
 const std = @import("std");
+const constants = @import("constants.zig");
 const fields = @import("fields.zig");
+const Finish = @import("Finish.zig");
 const test_util = @import("test_util.zig");
 
 const Job = @This();
@@ -35,6 +37,13 @@ pub const Cut = struct {
     ready: bool,
 };
 
+/// What the daemon did with a render, for its owner to show.
+pub const Finished = struct {
+    output_size: u64,
+    /// How long it rendered.
+    render_s: f64,
+};
+
 id: []const u8,
 owner: u32,
 args: []const []const u8,
@@ -46,6 +55,9 @@ settings: ?[]const u8,
 /// The file it reads and the one its finished output replaces, only compared with those of other jobs.
 reads: ?[]const u8 = null,
 writes: ?[]const u8 = null,
+/// JSON text `Finish.parse` can read, what the daemon does once it's done. Null leaves that to a client.
+finish: ?[]const u8 = null,
+finished: ?Finished = null,
 /// The host it came from, on a farm. Never in `queue.json`.
 guest_of: ?[]const u8 = null,
 /// Ids of that host and the farms it came through before, the first is where it was queued.
@@ -65,6 +77,11 @@ error_text: ?[]const u8 = null,
 out_of_reach_ms: ?i64 = null,
 /// Since when no client makes the cut it needs. Not saved.
 uncut_ms: ?i64 = null,
+/// When it started and stopped rendering. Not saved.
+started_ms: ?i64 = null,
+ended_ms: ?i64 = null,
+/// It's in the stats, its output only has to move again. Not saved.
+is_counted: bool = false,
 memory: ArenaAllocator.State = .init,
 
 /// Reads the Job fields of a request. Everything points into `arena`, such a job is never passed to `deinit`.
@@ -81,7 +98,15 @@ pub fn fromObject(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fi
         .reads = try fields.optionalString(obj, "reads", diag),
         .writes = try fields.optionalString(obj, "writes", diag),
         .can_cut = try fields.optionalBoolean(obj, "can_cut", diag) orelse false,
+        .finish = try readFinish(arena, obj, diag),
     };
+}
+
+/// The `finish` of a request as text. One that can't be used is refused here, so it never fails later.
+pub fn readFinish(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!?[]const u8 {
+    const text = try readRaw(arena, obj, "finish") orelse return null;
+    _ = try Finish.parse(arena, text, diag);
+    return text;
 }
 
 /// Reads a job as `write` saved it. Everything points into `arena`, such a job is never passed to `deinit`.
@@ -98,6 +123,13 @@ pub fn fromSaved(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fie
     if (fields.optional(obj, "cut") != null) {
         const cut = try fields.object(obj, "cut", diag);
         job.cut = .{ .path = try fields.string(cut, "path", diag), .ready = try fields.boolean(cut, "ready", diag) };
+    }
+    if (fields.optional(obj, "finished") != null) {
+        const finished = try fields.object(obj, "finished", diag);
+        job.finished = .{
+            .output_size = try fields.int(u64, finished, "output_size", diag),
+            .render_s = try fields.optionalNumber(finished, "render_s", diag) orelse 0,
+        };
     }
     if (job.input == .url) {
         const input_obj = try fields.object(obj, "input", diag);
@@ -128,6 +160,7 @@ pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
     job.settings = try dupeOptional(a, src.settings);
     job.reads = try dupeOptional(a, src.reads);
     job.writes = try dupeOptional(a, src.writes);
+    job.finish = try dupeOptional(a, src.finish);
     job.running_on = try dupeOptional(a, src.running_on);
     job.error_text = try dupeOptional(a, src.error_text);
     job.guest_of = try dupeOptional(a, src.guest_of);
@@ -148,6 +181,27 @@ pub fn isUnderway(job: *const Job) bool {
         .cutting, .uploading, .rendering, .paused, .downloading => true,
         .waiting, .done, .failed => false,
     };
+}
+
+/// Whether the daemon still has to move it to its output.
+pub fn needsFinishing(job: *const Job) bool {
+    return job.state == .done and job.finish != null and job.finished == null;
+}
+
+/// Whether its output is rendered but can't be moved, so the temp output is all there is.
+pub fn isStuck(job: *const Job) bool {
+    return job.state == .failed and std.mem.eql(u8, job.error_text orelse "", constants.move_error);
+}
+
+/// Forgets what an older run left, for one that runs again.
+pub fn forgetRun(job: *Job) void {
+    job.running_on = null;
+    job.pid = null;
+    job.out_of_reach_ms = null;
+    job.finished = null;
+    job.started_ms = null;
+    job.ended_ms = null;
+    job.is_counted = false;
 }
 
 /// Whether it is, or was when it got `done`, on the device `name`.
@@ -233,12 +287,21 @@ pub fn setError(job: *Job, gpa: Allocator, text: []const u8) Allocator.Error!voi
     job.error_text = try arena.allocator().dupe(u8, text);
 }
 
-/// Sets `settings` to a copy of `text` and `writes` to one of `path` if there is one, on a job made by `clone`.
-pub fn setSettings(job: *Job, gpa: Allocator, text: []const u8, path: ?[]const u8) Allocator.Error!void {
+/// Sets `temp` to a copy of `path`, on a job made by `clone`.
+pub fn setTemp(job: *Job, gpa: Allocator, path: []const u8) Allocator.Error!void {
+    var arena = job.memory.promote(gpa);
+    defer job.memory = arena.state;
+    job.temp = try arena.allocator().dupe(u8, path);
+}
+
+/// Sets `settings` to a copy of `text`, and `writes` and `finish` to ones of `path` and `finish` if there are any,
+/// on a job made by `clone`.
+pub fn setSettings(job: *Job, gpa: Allocator, text: []const u8, path: ?[]const u8, finish: ?[]const u8) Allocator.Error!void {
     var arena = job.memory.promote(gpa);
     defer job.memory = arena.state;
     job.settings = try arena.allocator().dupe(u8, text);
     if (path) |new| job.writes = try arena.allocator().dupe(u8, new);
+    if (finish) |new| job.finish = try arena.allocator().dupe(u8, new);
 }
 
 /// Writes the job as an object in `queue.json`, without its headers.
@@ -271,6 +334,11 @@ pub fn write(job: *const Job, jw: *Stringify) Stringify.Error!void {
     if (job.can_cut) {
         try jw.objectField("can_cut");
         try jw.write(true);
+    }
+    if (job.finish) |finish| try writeRawField(jw, "finish", finish);
+    if (job.finished) |finished| {
+        try jw.objectField("finished");
+        try jw.write(finished);
     }
     if (job.cut) |cut| {
         try jw.objectField("cut");
@@ -392,6 +460,29 @@ test "the files a job reads and writes are saved and read back" {
     defer again.deinit(gpa);
     try std.testing.expectEqualStrings("/v/a.mkv", again.reads.?);
     try std.testing.expectEqualStrings("/v/b.mkv", again.writes.?);
+}
+
+test "what is left to finish is saved as it came, one that can't be read is refused" {
+    const gpa = std.testing.allocator;
+    const finish = "{\"output\":\"/o/b.mkv\",\"sources\":[{\"path\":\"/v/a.mkv\",\"size\":5,\"duration\":2.50}]}";
+    var job = try test_util.job(gpa, "{\"id\":\"a\",\"owner\":7,\"args\":[],\"input\":{\"path\":\"p\"},\"temp\":\"t\",\"finish\":" ++ finish ++ "}");
+    defer job.deinit(gpa);
+    try std.testing.expect(!job.needsFinishing());
+    job.state = .done;
+    try std.testing.expect(job.needsFinishing());
+    job.finished = .{ .output_size = 12, .render_s = 1.5 };
+    try std.testing.expect(!job.needsFinishing());
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: Stringify = .{ .writer = &aw.writer };
+    try job.write(&jw);
+    var parsed = try std.json.parseFromSlice(Value, gpa, aw.written(), fields.parse_options);
+    defer parsed.deinit();
+    var diag: fields.Diagnostic = .{};
+    const again = try fromSaved(parsed.arena.allocator(), parsed.value.object, &diag);
+    try std.testing.expectEqualStrings(finish, again.finish.?);
+    try std.testing.expectEqual(job.finished, again.finished);
+    try std.testing.expectError(error.WrongType, test_util.job(gpa, "{\"id\":\"a\",\"owner\":7,\"args\":[],\"input\":{\"path\":\"p\"},\"temp\":\"t\",\"finish\":{\"output\":\"b.mkv\",\"sources\":[]}}"));
 }
 
 test "settings and needs keep their text, numbers included" {
