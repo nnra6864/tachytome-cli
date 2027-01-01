@@ -705,6 +705,7 @@ Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Wind
 1. The address is the argument, else `url` of `source.json`, else GitHub. `source.json` is `version` 1 and `url`, the web address of this repo there.
    An address is stored once it has a release, so it's only needed to switch. Tachytome stores it when it downloads the daemon, and its installers do.
 2. The tags come from the forge's API, GitHub, Forgejo or Gitea, or GitLab. The newest one with the same major version or 0 wins, a 0.0.x build takes 3.x.y.
+   A tag without `SHA256SUMS` is still being built, it says so and takes the next older one that is newer than itself.
 3. It asks at a terminal, Enter alone is yes, in a script and on Windows it goes on, there the shell keeps the keyboard.
 4. curl downloads the file for this machine to `update.new`, which has to match `SHA256SUMS`. curl brings the system's certificates and proxy settings.
 5. The new file replaces the old one in one step, through `sudo` when the folder needs root. Windows keeps the old one as `.exe.old`, a program that runs can't be deleted there.
@@ -717,5 +718,5 @@ A running daemon goes on as the old version until it restarts, so renders aren't
   A change that breaks an older Tachytome 3 waits for 4.0.0. The wire and file format versions are separate and only move when the format does.
 - Until Tachytome 3.0.0 is out it is 0.0.x, test builds that promise nothing. Its 3.0.0 is released right before Tachytome's.
 - `version` in `build.zig.zon` is the one place it is set. Pushing a tag with that exact version, e.g. `0.0.1`, runs `.forgejo/workflows/release.yaml`, any other tag fails.
-- `zig build release` makes `zig-out/release/tachytome-<os>-<arch>` for every target above, `.exe` on Windows. The workflow attaches them and `SHA256SUMS` to the tag's release on Forgejo and on GitHub, one made by hand keeps its text.
+- `zig build release` makes `zig-out/release/tachytome-<os>-<arch>` for every target above, `.exe` on Windows. The workflow attaches them, and `SHA256SUMS` last so a release that has it is whole, to the tag's release on Forgejo and on GitHub, one made by hand keeps its text.
 - Tachytome downloads it from the server it was installed from, GitHub by default. Releasing there needs the `GH_TOKEN` secret on Forgejo, a fine-grained token with Contents read and write on this repo only.

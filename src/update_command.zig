@@ -45,12 +45,13 @@ pub fn run(init: std.process.Init, address: ?[]const u8) !u8 {
         return failed_exit_code;
     };
     var web: Web = .{ .io = io, .arena = arena };
-    const release = (try findRelease(&web, forge)) orelse {
+    const found = try findTags(&web, forge);
+    const newest = (if (found) |f| version.pick(version.current, f.tags, null) else null) orelse {
         try say(io, arena, "No release at {s}{s}{s}\n", .{ forge.url, if (web.problem.len > 0) ", " else "", web.problem });
         return failed_exit_code;
     };
     if (stored == null or !std.mem.eql(u8, stored.?, forge.url)) try source.write(io, dir, forge.url);
-    if (!version.isNewer(release.tag, version.current)) {
+    if (!version.isNewer(newest, version.current)) {
         try say(io, arena, "Up to date, {s} is the newest at {s}\n", .{ version.current, forge.url });
         return 0;
     }
@@ -58,17 +59,25 @@ pub fn run(init: std.process.Init, address: ?[]const u8) !u8 {
         try say(io, arena, "There are no builds for this machine\n", .{});
         return failed_exit_code;
     };
+    const release = (try findBuilt(&web, forge, found.?)) orelse {
+        if (web.is_missing) {
+            try say(io, arena, "{s} has no files yet, they're probably still being built, try again in a few minutes\n", .{newest});
+        } else {
+            try say(io, arena, "Couldn't download it, {s}\n", .{web.problem});
+        }
+        return failed_exit_code;
+    };
+    if (!std.mem.eql(u8, release.tag, newest)) try say(io, arena, "{s} has no files yet, {s} is the newest that does\n", .{ newest, release.tag });
     try say(io, arena, "{s} -> {s} from {s}\n", .{ version.current, release.tag, forge.url });
     if (!try isWanted(io, arena)) return 0;
 
     defer dir.deleteFile(io, constants.update_name) catch {}; // never downloaded
     const new_path = try Io.Dir.path.join(arena, &.{ daemon_path, constants.update_name });
-    const sums = try web.text(try forge.fileUrl(arena, release.kind, release.tag, "SHA256SUMS"));
-    if (sums == null or !try web.file(try forge.fileUrl(arena, release.kind, release.tag, name), new_path)) {
+    if (!try web.file(try forge.fileUrl(arena, found.?.kind, release.tag, name), new_path)) {
         try say(io, arena, "Couldn't download it, {s}\n", .{web.problem});
         return failed_exit_code;
     }
-    const expected = hashOf(sums.?, name);
+    const expected = hashOf(release.sums, name);
     if (expected == null or !std.mem.eql(u8, &expected.?, &try hashFile(io, dir, constants.update_name))) {
         try say(io, arena, "It doesn't match SHA256SUMS, not updated\n", .{});
         return failed_exit_code;
@@ -84,19 +93,34 @@ pub fn run(init: std.process.Init, address: ?[]const u8) !u8 {
     return 0;
 }
 
-const Release = struct { kind: Forge.Kind, tag: []const u8 };
+const Tags = struct { kind: Forge.Kind, tags: []const []const u8 };
 
-fn findRelease(web: *Web, forge: Forge) !?Release {
+fn findTags(web: *Web, forge: Forge) !?Tags {
     var first_problem: []const u8 = "";
     for (forge.kinds()) |kind| {
         web.problem = "";
         if (try web.text(try forge.tagsUrl(web.arena, kind))) |text| if (parseTags(web.arena, text)) |tags| {
-            return .{ .kind = kind, .tag = version.pick(version.current, tags) orelse return null };
+            return .{ .kind = kind, .tags = tags };
         };
         // The likeliest kind is tried first, the others mostly fail because it isn't one.
         if (first_problem.len == 0) first_problem = web.problem;
     }
     web.problem = first_problem;
+    return null;
+}
+
+/// `sums` is the text of `SHA256SUMS`.
+const Release = struct { tag: []const u8, sums: []const u8 };
+
+/// The newest release with files that is newer than this program. A tag is there minutes before its files, and
+/// `SHA256SUMS` is the last of them. On null `web.is_missing` says whether the files were missing.
+fn findBuilt(web: *Web, forge: Forge, found: Tags) !?Release {
+    var before: ?[]const u8 = null;
+    while (version.pick(version.current, found.tags, before)) |tag| : (before = tag) {
+        if (!version.isNewer(tag, version.current)) break;
+        if (try web.text(try forge.fileUrl(web.arena, found.kind, tag, "SHA256SUMS"))) |sums| return .{ .tag = tag, .sums = sums };
+        if (!web.is_missing) break;
+    }
     return null;
 }
 
@@ -200,21 +224,32 @@ fn wantsUpdate(line: []const u8) ?bool {
     };
 }
 
-/// Runs curl. After something failed `problem` says why.
+/// Runs curl. After something failed `problem` says why, and `is_missing` whether `text` got a 404.
 const Web = struct {
     io: Io,
     arena: Allocator,
     problem: []const u8 = "",
+    is_missing: bool = false,
+
+    /// What `%{http_code}` always prints, e.g. 200, or 000 without an answer.
+    const code_len = 3;
 
     fn text(web: *Web, url: []const u8) !?[]const u8 {
-        return web.curl(&.{ "curl", "-fsSL", "--connect-timeout", "15", url });
+        web.is_missing = false;
+        const result = try web.curl(&.{ "curl", "-fsSL", "--connect-timeout", "15", "-w", "%{http_code}", url }) orelse return null;
+        const body_len = result.stdout.len -| code_len;
+        if (result.term.success()) return result.stdout[0..body_len];
+        web.is_missing = std.mem.eql(u8, result.stdout[body_len..], "404");
+        return null;
     }
 
     fn file(web: *Web, url: []const u8, path: []const u8) !bool {
-        return try web.curl(&.{ "curl", "-fsSL", "--connect-timeout", "15", "-o", path, url }) != null;
+        const result = try web.curl(&.{ "curl", "-fsSL", "--connect-timeout", "15", "-o", path, url }) orelse return false;
+        return result.term.success();
     }
 
-    fn curl(web: *Web, argv: []const []const u8) !?[]const u8 {
+    /// Null when curl didn't run.
+    fn curl(web: *Web, argv: []const []const u8) !?std.process.RunResult {
         const result = std.process.run(web.arena, web.io, .{ .argv = argv, .stdout_limit = .limited(text_max_bytes) }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound => {
@@ -226,9 +261,8 @@ const Web = struct {
                 return null;
             },
         };
-        if (result.term.success()) return result.stdout;
-        web.problem = std.mem.trim(u8, result.stderr, " \r\n");
-        return null;
+        if (!result.term.success()) web.problem = std.mem.trim(u8, result.stderr, " \r\n");
+        return result;
     }
 };
 
