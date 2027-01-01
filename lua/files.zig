@@ -29,7 +29,6 @@ pub const tachytome = [_]File{
     .{ .path = "src/conf.lua", .text = @embedFile("tachytome/src/conf.lua") },
     .{ .path = "src/config_apply.lua", .text = @embedFile("tachytome/src/config_apply.lua") },
     .{ .path = "src/cut_out.lua", .text = @embedFile("tachytome/src/cut_out.lua") },
-    .{ .path = "src/cuts.lua", .text = @embedFile("tachytome/src/cuts.lua") },
     .{ .path = "src/daemon.lua", .text = @embedFile("tachytome/src/daemon.lua") },
     .{ .path = "src/daemon_devices.lua", .text = @embedFile("tachytome/src/daemon_devices.lua") },
     .{ .path = "src/daemon_entry.lua", .text = @embedFile("tachytome/src/daemon_entry.lua") },
