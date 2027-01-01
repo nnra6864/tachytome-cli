@@ -108,6 +108,9 @@ Tachytome should only offer what can be rendered: with only the PC on, its Nvidi
 - [ ] A render that waits for a device with its encoder says so, with which one, instead of only waiting.
 - [ ] The panel shows what each device can do.
 
+## Status in a terminal
+- [ ] `tachytome status` or something like that shows the progress of renders etc., without opening the panel.
+
 ## Farms for others
 In this order, each is its own step. `doc/DESIGN.md` and Tachytome change with the first one.
 - [ ] Invites: `tachytome invite` on a farm prints one line with its address and a long key, pasted in Tachytome's Devices instead of an address. It pairs without anybody answering on the farm, works once, and is one machine at a time. It can have a name and an end date, for itself and for the access it gives.
