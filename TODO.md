@@ -102,7 +102,6 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 Tachytome only offers what the devices that are on can render, and says which device a render waits for.
 - [x] What a device can do is kept over a restart of the daemon, from the last `devices.json`.
 - [x] `drop`, the feature cut-outs need, so they only go to devices with FFmpeg 5.0 or newer.
-- [ ] The panel shows what each device can do.
 
 ## Status in a terminal
 - [ ] `tachytome status` or something like that shows the progress of renders etc., without opening the panel.
