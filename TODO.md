@@ -99,13 +99,9 @@ Done when: a loopback test renders a generated clip through two daemons, survive
 - [x] A panel in the terminal instead of only the log: devices, renders, settings and keys for all of it.
 
 ## What devices can do
-The next one. The human wants to think about it first, so talk about it before building.
-Tachytome should only offer what can be rendered: with only the PC on, its Nvidia encoders, with only the laptop on, none of them.
-- What is there: every machine tests its hardware encoders, a farm reports every machine behind it, `devices.json` has it all in `encoders` and `features`, and a render only goes where its `needs` are met.
-- What is missing is mostly in Tachytome: its encoder list and options only know this machine.
-- [ ] `[?]` Which devices count: those that are on, or only those in reach right now. Offline ones forget theirs when the daemon restarts.
-- [ ] `[?]` What a preset with an encoder nobody has right now does: hidden, shown as not available, or queued until such a device is back.
-- [ ] A render that waits for a device with its encoder says so, with which one, instead of only waiting.
+Tachytome only offers what the devices that are on can render, and says which device a render waits for.
+- [x] What a device can do is kept over a restart of the daemon, from the last `devices.json`.
+- [x] `drop`, the feature cut-outs need, so they only go to devices with FFmpeg 5.0 or newer.
 - [ ] The panel shows what each device can do.
 
 ## Status in a terminal

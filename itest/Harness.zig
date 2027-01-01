@@ -843,6 +843,25 @@ pub fn waitDevice(h: *Harness, state: []const u8, probed: bool) !void {
     }
 }
 
+/// Waits up to 30 s until `devices.json` has every one of `parts`.
+pub fn waitDevicesFile(h: *Harness, parts: []const []const u8) !void {
+    var waited: i64 = 0;
+    while (waited < timeout_ms) : (waited += poll_ms) {
+        const text = h.readDaemonFile("devices.json") catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => return e,
+        };
+        defer if (text) |t| h.gpa.free(t);
+        const has_all = for (parts) |part| {
+            if (std.mem.find(u8, text orelse break false, part) == null) break false;
+        } else true;
+        if (has_all) return;
+        try h.sleep(poll_ms);
+    }
+    h.dumpLog();
+    return error.Timeout;
+}
+
 /// Sends a `rename` of the device or host `name` to `to`.
 pub fn rename(h: *Harness, name: []const u8, to: []const u8) !void {
     const fields = try std.fmt.allocPrint(h.gpa, "\"name\":\"{s}\",\"to\":\"{s}\"", .{ name, to });

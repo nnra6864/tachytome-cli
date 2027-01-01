@@ -411,6 +411,24 @@ test "a device goes idle, offline when it's killed, idle again after a restart, 
     try pair.device.waitNoKeys();
 }
 
+test "a host that restarts still knows what an offline device can do" {
+    var pair = try pairedPair();
+    defer pair.host.deinit();
+    defer pair.device.deinit();
+    const name = try peerName(&pair.host);
+    defer pair.host.gpa.free(name);
+    try pair.host.listDevice(name, device_port);
+    try pair.host.waitDevice("idle", true);
+
+    try pair.device.stop();
+    try pair.host.stop();
+    try pair.host.restart();
+    // The second address tells the new file from the one of the daemon before.
+    try pair.host.listTwoPorts(name, .{ device_port, device_port + 1 });
+    const second = std.fmt.comptimePrint("127.0.0.1:{d}", .{device_port + 1});
+    try pair.host.waitDevicesFile(&.{ second, "\"state\":\"offline\"", "\"libx264\"", "\"features\":[\"setts\",\"drop\"]" });
+}
+
 test "a device busy with its own render says so" {
     var pair = try pairedPair();
     defer pair.host.deinit();
