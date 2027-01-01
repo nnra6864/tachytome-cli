@@ -41,6 +41,7 @@ mpv + Tachytome (Lua)  --files-->  host daemon  --> ffmpeg (local)
 |-------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `tachytome`                               | In a terminal attaches, see Attaching. Else runs the daemon until stopped.                                                                                                                |
 | `tachytome --exit-when-idle`              | Same, but exits after 60 s with no live client and no job left. What Tachytome starts.                                                                                                    |
+| `tachytome render <file> ...`             | Sends a `make` and prints its answer, see Making. Exits once it's queued, 1 if it can't be.                                                                                               |
 | `tachytome pair`                          | Shows this machine's pairing code until paired or 2 minutes pass, see Pairing.                                                                                                            |
 | `tachytome remote on\|off`                | Turns remote on or off, see Remote. For machines without mpv open.                                                                                                                        |
 | `tachytome farm on\|off`                  | Hands the renders of hosts on to this machine's devices, see Farms.                                                                                                                       |
@@ -144,6 +145,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `hello`                       | `ffmpeg`                                                | A client started, `ffmpeg` is the program it builds commands for.                |
 | `submit`                      | a Job, `at` (index, end if missing)                     | Queues a job.                                                                    |
 | `make`                        | `id`, `at`, `file`, ..., see Making                     | Makes a job out of a file, marks and options and queues it.                      |
+| `describe`                    | `id`, see Describing                                    | Answers with the options and presets there are.                                  |
 | `join`                        | `id`, `files`, `auto`, see Joining                      | Joins files into one.                                                            |
 | `replace`                     | a Job                                                   | Swaps a job for an edited one with the same `id`, restarting it if it runs.      |
 | `settings`                    | `id`, `settings`, `writes`, `finish`                    | Swaps only `settings`, and the other two if given, a running job keeps going.    |
@@ -379,11 +381,12 @@ One that changed or is gone is dropped. One whose folder is gone waits, its driv
 | `cut_outs`             | `[{"from", "to"}, ...]` in seconds, parts to leave out.                                                  |
 | `presets`              | Names of presets to load, later ones win.                                                                |
 | `options`              | `{key: value}`, any option of Tachytome, wins over presets and configs.                                  |
-| `output`               | The name or path to write to, missing is what `filename_template` makes.                                 |
+| `output`               | The name or path to write to, missing is a name like in mpv.                                            |
 | `title`, `headers`     | The title of a stream, and its `"Name: value"` headers.                                                  |
 | `device`               | The only one to render on.                                                                               |
 | `overwrite`            | The output may be there already.                                                                         |
 | `accept_losses`        | The user knows what the container drops.                                                                 |
+| `check`                | Only answers, see below.                                                                                 |
 | `config`, `cwd`        | mpv's config folder instead of the usual one, and where relative paths start instead of the home folder. |
 
 Options, presets and effects come from Tachytome's configs in mpv's config folder, and the defaults without any.
@@ -409,9 +412,20 @@ Else `{"ok": false, "code", "text"}`, `text` in the language of the `language` o
 - Up to 4 are made at once, each on its own thread with a fresh Lua. `cancel` with the `id` ends one, it gets no answer.
 - One is in `making/` until its job is in the saved `queue.json`, without its headers, so a crash or `stop` loses none. The next daemon starts it over.
 - The daemon doesn't exit when idle while one is made, and its file isn't trashed.
+- With `check` nothing is queued, the answer says what the render would be. For a page it's only `"page": true`, nothing is downloaded.
 - Two with the same output made at once: the second one queued gets `exists`.
 
 Tachytome's files are in the binary, `lua/tachytome/` is a copy `./sync-lua.sh <tachytome>` makes. `lua/host.lua` gives them the few functions of mpv they use.
+
+### Describing
+
+`describe` with `id` and optionally `presets`, `options` and `config` as in `make` answers `{"ok": true, "options", "presets"}`, all a UI needs to show them, in the language of the `language` option.
+
+- `options` has those of a render, in the order of the config: `key`, `name`, `about` (lines), `section`, `section_name`, `type` (`boolean`, `number` or `string`), `value`, `default`, and for some `choices`, `min` and `max`. Values and ranges fit the chosen encoder.
+- A choice has `value` and `name`, encoders also `about` and `note`, where it can be rendered when not here.
+- `presets` has `name` and `options`, each with `key`, `name`, `value` and `shown`, the value as text.
+- There is no estimate of the size or time, Tachytome has none either.
+- `describe` and `make` with `check` never wait for others being made, up to 4 run beside them. They aren't kept over a restart.
 
 ### Joining
 

@@ -113,8 +113,8 @@ In this order, each is its own step. `doc/DESIGN.md` changes with each, Tachytom
 - [x] Cutting what's sent to devices, with no player open.
 - [x] Cut-outs and joining.
 - [x] Downloads.
-- [ ] The text a UI needs: names, descriptions and values of options, estimates, why something can't be rendered.
-- [ ] `tachytome render` and a page in the wiki on making your own UI.
+- [x] The text a UI needs: names, descriptions and values of options, why something can't be rendered.
+- [x] `tachytome render` and a page in the wiki on making your own UI.
 
 ## Status in a terminal
 - [ ] `tachytome status` or something like that shows the progress of renders etc., without opening the panel.

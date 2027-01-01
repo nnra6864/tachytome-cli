@@ -1,4 +1,5 @@
-//! Answers the requests that need Tachytome's Lua, see `Script`: makes jobs out of files, marks and options, joins files.
+//! Answers the requests that need Tachytome's Lua, see `Script`: makes jobs out of files, marks and options, joins
+//! files, says which options there are.
 //! A request is kept in `making/` until its job is in the saved queue, so a crash loses none. The answer goes to
 //! `answers/<id>.json`.
 //!
@@ -42,7 +43,8 @@ const Making = struct {
     /// The file it's made from, spelled like `reads` of a job.
     reads: ?[]const u8,
     run: Script.Run = .{},
-    is_saved: bool = false,
+    is_quick: bool,
+    is_saved: bool,
     is_cancelled: bool = false,
     /// What `answers/<id>.json` gets once the queue is saved, null for a cancelled one.
     reply: ?[]const u8 = null,
@@ -90,6 +92,8 @@ pub fn add(engine: *Engine, task: request.Task) Allocator.Error!void {
         .text = try a.dupe(u8, task.text),
         .saved = try a.dupe(u8, task.saved),
         .reads = if (task.file) |file| try file_key.of(a, file) else null,
+        .is_quick = task.is_quick,
+        .is_saved = task.is_quick,
         .is_over = task.lost_headers,
         .reply = if (task.lost_headers) lost_headers_reply else null,
     };
@@ -163,18 +167,18 @@ pub fn save(engine: *Engine, io: Io, dirs: Dirs) void {
 
 /// Starts what waits and queues the jobs of what is done. Call every tick, then save the queue, then `settle`.
 pub fn poll(engine: *Engine, io: Io, hub: *Hub) void {
-    var running: usize = 0;
+    var running: [2]usize = .{ 0, 0 };
     for (engine.makings.items) |m| {
         if (m.is_over) continue;
         if (m.run.isDone()) engine.finish(hub, m);
         if (m.run.thread == null and m.is_cancelled) m.is_over = true;
-        if (m.run.thread != null and !m.is_over) running += 1;
+        if (m.run.thread != null and !m.is_over) running[@intFromBool(m.is_quick)] += 1;
     }
     for (engine.makings.items) |m| {
-        if (running >= constants.makings_max) return;
-        if (m.run.thread != null or m.is_over) continue;
+        const lane = &running[@intFromBool(m.is_quick)];
+        if (m.run.thread != null or m.is_over or lane.* >= constants.makings_max) continue;
         m.run.start(engine.gpa, io, m.text) catch |e| return log.err("cannot start making {s}: {t}", .{ m.id, e });
-        running += 1;
+        lane.* += 1;
     }
 }
 

@@ -17,6 +17,7 @@ pub const Type = enum {
     submit,
     make,
     join,
+    describe,
     replace,
     settings,
     keep,
@@ -68,6 +69,8 @@ pub const Task = struct {
     saved: []const u8,
     /// It was read back from `saved` and misses its headers.
     lost_headers: bool,
+    /// Only a question a UI waits for, so it never waits for the others and isn't saved.
+    is_quick: bool,
 };
 
 /// Moves a job to an index, 0 is the front.
@@ -108,6 +111,7 @@ pub const Body = union(Type) {
     submit: Submit,
     make: Task,
     join: Task,
+    describe: Task,
     replace: Job,
     settings: Settings,
     /// The path of a source that isn't trashed after all.
@@ -199,6 +203,11 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             break :blk if (task.file != null) .{ .make = task } else fields.fail(diag, "file", error.MissingField);
         },
         .join => .{ .join = try parseTask(arena, obj, diag) },
+        .describe => blk: {
+            var task = try parseTask(arena, obj, diag);
+            task.is_quick = true;
+            break :blk .{ .describe = task };
+        },
         .replace => .{ .replace = try Job.fromObject(arena, obj, diag) },
         .settings => .{ .settings = .{
             .id = try fields.string(obj, "id", diag),
@@ -266,6 +275,7 @@ fn parseTask(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.
         .text = text,
         .saved = saved,
         .lost_headers = try fields.optionalBoolean(obj, "had_headers", diag) orelse false,
+        .is_quick = try fields.optionalBoolean(obj, "check", diag) orelse false,
     };
 }
 

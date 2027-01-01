@@ -139,6 +139,10 @@ fn spawnDaemon(h: *Harness, state_home: []const u8) !std.process.Child {
     var env = try std.testing.environ.createMap(h.gpa);
     defer env.deinit();
     try env.put("XDG_STATE_HOME", state_home);
+    // So nothing depends on the configs of whoever runs the tests.
+    const config = try h.path("mpv");
+    defer h.gpa.free(config);
+    try env.put("MPV_HOME", config);
     // For programs of a test, see `fakeYtdlp`.
     const search = try std.fmt.allocPrint(h.gpa, "{s}/bin:{s}", .{ h.root, env.get("PATH") orelse "" });
     defer h.gpa.free(search);
@@ -890,7 +894,7 @@ fn hasKeyOf(h: *Harness, name: []const u8) !bool {
 
 /// Runs `tachytome` with `args` on this machine's state, fails unless it exits with `code` and prints `part`.
 pub fn command(h: *Harness, args: []const []const u8, code: u8, part: []const u8) !void {
-    var argv: [6][]const u8 = undefined;
+    var argv: [16][]const u8 = undefined;
     argv[0] = build_options.daemon_path;
     @memcpy(argv[1..][0..args.len], args);
     const state_home = try std.fmt.allocPrint(h.gpa, "{s}/state", .{h.root});
@@ -902,7 +906,7 @@ pub fn command(h: *Harness, args: []const []const u8, code: u8, part: []const u8
     defer h.gpa.free(result.stdout);
     defer h.gpa.free(result.stderr);
     errdefer std.debug.print("{s} printed: {s}{s}\n", .{ args[0], result.stdout, result.stderr });
-    try std.testing.expect(std.mem.find(u8, result.stdout, part) != null);
+    try std.testing.expect(std.mem.find(u8, if (code == 0) result.stdout else result.stderr, part) != null or std.mem.find(u8, result.stdout, part) != null);
     try std.testing.expectEqual(code, result.term.exited);
 }
 

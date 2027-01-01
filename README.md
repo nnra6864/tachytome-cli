@@ -19,6 +19,7 @@ Then add the machine in Tachytome's Devices, `s-s` `D`, and say yes on both. Whe
 | Command                          | Does                                                                                           |
 |----------------------------------|------------------------------------------------------------------------------------------------|
 | `tachytome`                      | Starts it and opens its panel: devices, renders, settings and the log. `q` leaves it running.   |
+| `tachytome render <file>`        | Queues a render, `--from 1:05 --to 1:20`, `quality=30` and others work, see below.              |
 | `tachytome remote on\|off`       | Lets paired machines connect, off by default.                                                  |
 | `tachytome pair`                 | Shows a code to pair with, or asks about a machine that wants to.                              |
 | `tachytome farm on\|off`         | Hands renders it gets on to its own devices.                                                   |
@@ -32,6 +33,14 @@ Then add the machine in Tachytome's Devices, `s-s` `D`, and say yes on both. Whe
 | `tachytome set`                  | Shows its options, `tachytome set farm-renders on` changes one.                                |
 | `tachytome update`               | Updates it, from where it was downloaded or the address you add.                               |
 | `tachytome version`              | Prints its version.                                                                            |
+
+## Without mpv
+
+```sh
+tachytome render clip.mkv --from 1:05 --to 1:20.5 --output "my cut.mkv" quality=30
+```
+
+It uses your Tachytome configs, presets and effects. Any player or program can do the same, see [Your Own UI](https://github.com/nnra6864/tachytome/blob/master/wiki/en/own-ui.md).
 
 ## Render farm
 

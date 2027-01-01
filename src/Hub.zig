@@ -98,7 +98,7 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             break :blk false;
         },
         .submit => |s| try q.submit(gpa, &s.job, s.at),
-        .make, .join => |task| blk: {
+        .make, .join, .describe => |task| blk: {
             // Handled before a crash, which only its file outlived.
             if (q.find(task.id) != null) {
                 log.warn("job {s} is already queued", .{task.id});

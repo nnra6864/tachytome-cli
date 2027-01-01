@@ -42,7 +42,7 @@ pub const made_keep_s: i64 = 10 * 60;
 /// How often an answer says how far its download is.
 pub const download_tell_ms: i64 = 1000;
 
-/// Jobs made at once, each runs a few ffprobes.
+/// Jobs made at once, each runs a few ffprobes, and as many questions of UIs beside them.
 pub const makings_max: usize = 4;
 
 /// How often old answers, joins and downloads are looked for.

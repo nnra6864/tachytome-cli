@@ -8,6 +8,7 @@ const daemon = @import("daemon.zig");
 const device_command = @import("device_command.zig");
 const log = @import("log.zig");
 const pair_command = @import("pair_command.zig");
+const render_command = @import("render_command.zig");
 const set_command = @import("set_command.zig");
 const switch_command = @import("switch_command.zig");
 const Terminal = @import("Terminal.zig");
@@ -52,6 +53,14 @@ pub fn main(init: std.process.Init) !u8 {
             log.init(init.io, true);
             return set_command.run(init, wish) catch |e| {
                 log.err("cannot do that: {t}", .{e});
+                return 1;
+            };
+        },
+        .render => |render_args| {
+            console.attachParent();
+            log.init(init.io, true);
+            return render_command.run(init, render_args) catch |e| {
+                log.err("cannot render: {t}", .{e});
                 return 1;
             };
         },
@@ -169,6 +178,7 @@ test {
     std.testing.refAllDecls(@import("Queue.zig"));
     std.testing.refAllDecls(@import("recovery.zig"));
     std.testing.refAllDecls(@import("Render.zig"));
+    std.testing.refAllDecls(@import("render_command.zig"));
     std.testing.refAllDecls(@import("request.zig"));
     std.testing.refAllDecls(@import("run_command.zig"));
     std.testing.refAllDecls(@import("schedule.zig"));

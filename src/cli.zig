@@ -12,6 +12,8 @@ pub const Command = union(enum) {
     @"switch": switch_command.Wish,
     devices: device_command.Wish,
     set: set_command.Wish,
+    /// The arguments after it, `render_command` reads them.
+    render: []const []const u8,
     /// Where to get it from, null for where it came from last.
     update: ?[]const u8,
     version,
@@ -24,7 +26,7 @@ pub const DaemonOptions = struct {
 };
 
 /// Printed for any argument that is not understood.
-pub const usage_text = "usage: tachytome [--exit-when-idle | pair | remote on|off | farm on|off | set [<option> <value>] | devices | add <address> <code> [<name>] | remove <device> | pause | pause-when-done | resume | pause-queue | resume-queue | update [address] | version]\n";
+pub const usage_text = "usage: tachytome [--exit-when-idle | render <file> ... | pair | remote on|off | farm on|off | set [<option> <value>] | devices | add <address> <code> [<name>] | remove <device> | pause | pause-when-done | resume | pause-queue | resume-queue | update [address] | version]\n";
 
 /// Exit code after `usage_text`.
 pub const usage_exit_code: u8 = 2;
@@ -32,6 +34,7 @@ pub const usage_exit_code: u8 = 2;
 /// Reads the arguments after the program name.
 pub fn parse(args: []const []const u8) Command {
     if (args.len == 0) return .{ .daemon = .{} };
+    if (std.mem.eql(u8, args[0], "render")) return .{ .render = args[1..] };
     if (args.len == 2 and std.mem.eql(u8, args[0], "remote")) {
         if (std.mem.eql(u8, args[1], "on")) return .{ .@"switch" = .{ .remote = true } };
         if (std.mem.eql(u8, args[1], "off")) return .{ .@"switch" = .{ .remote = false } };

@@ -16,7 +16,9 @@ RUN set -eu; \
     tar -xJf zig.tar.xz; \
     mv "$name" /opt/zig; \
     rm zig.tar.xz
-COPY build.zig build.zig.zon ./
+COPY build.zig build.zig.zon tachytome.manifest ./
+COPY vendor vendor
+COPY lua lua
 COPY src src
 RUN /opt/zig/zig build -Doptimize=ReleaseSafe -Dcpu=baseline
 

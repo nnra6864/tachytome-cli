@@ -180,6 +180,43 @@ test "a page is downloaded and rendered, the answer says how far it is, a cancel
     try h.stop();
 }
 
+test "tachytome render queues a file, and says why it can't" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const input = try h.makeInput("in.mkv");
+    defer h.gpa.free(input);
+    const output = try h.path("made.mkv");
+    defer h.gpa.free(output);
+    const args = [_][]const u8{ "render", input, "--from", "0.5", "--output", output, "video_encoder=h264", "preset=ultrafast", "trash_source=no", "language=en" };
+    try h.command(&args, 0, "Queued ");
+    try h.waitFile(output, true);
+    try std.testing.expectEqual(frames / 2, try h.countFrames(output));
+    try h.command(&args, 1, "Use --overwrite");
+    try h.command(&.{ "render", input, "nope=1", "language=en" }, 1, "Unknown option 'nope'");
+    try h.command(&.{"render"}, 2, "usage: tachytome render");
+    try h.stop();
+}
+
+test "a UI gets the options, and a check queues nothing" {
+    var h = try Harness.start();
+    defer h.deinit();
+    try h.send("describe", "\"id\":\"d1\",\"options\":{\"language\":\"ru\"}");
+    const described = try h.waitAnswer("d1");
+    defer h.gpa.free(described);
+    try expectPart(described, "\"key\":\"video_encoder\"");
+    const input = try h.makeInput("in.mkv");
+    defer h.gpa.free(input);
+    const output = try h.path("made.mkv");
+    defer h.gpa.free(output);
+    try h.make("c1", input, output, ",\"check\":true");
+    const checked = try h.waitAnswer("c1");
+    defer h.gpa.free(checked);
+    try expectPart(checked, "\"ok\":true");
+    try h.sleep(600);
+    try std.testing.expectError(error.FileNotFound, h.expectExists(output));
+    try h.stop();
+}
+
 test "a render that is being made survives a crash" {
     var h = try Harness.start();
     defer h.deinit();
