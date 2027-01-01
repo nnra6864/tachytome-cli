@@ -184,14 +184,20 @@ fn isWanted(io: Io, arena: Allocator) !bool {
     var buffer: [128]u8 = undefined;
     var reader = Io.File.stdin().readerStreaming(io, &buffer);
     while (true) {
-        try say(io, arena, "Update? (y/n)\n", .{});
+        try say(io, arena, "Update? (Y/n)\n", .{});
         const line = (reader.interface.takeDelimiter('\n') catch return false) orelse return false;
-        switch (pair_command.parseAnswer(line)) {
-            .yes => return true,
-            .no => return false,
-            .none => {},
-        }
+        if (wantsUpdate(line)) |is_wanted| return is_wanted;
     }
+}
+
+/// What a typed line answers, Enter alone is yes. Null asks again.
+fn wantsUpdate(line: []const u8) ?bool {
+    if (std.mem.trim(u8, line, " \t\r").len == 0) return true;
+    return switch (pair_command.parseAnswer(line)) {
+        .yes => true,
+        .no => false,
+        .none => null,
+    };
 }
 
 /// Runs curl. After something failed `problem` says why.
@@ -238,6 +244,14 @@ test "a file's hash is read from SHA256SUMS, with and without the binary mark" {
     try std.testing.expectEqual(expected, hashOf(sums, "win.exe").?);
     try std.testing.expectEqual(null, hashOf(sums, "short"));
     try std.testing.expectEqual(null, hashOf(sums, "tachytome-linux"));
+}
+
+test "Enter alone updates, anything unclear asks again" {
+    try std.testing.expectEqual(true, wantsUpdate(""));
+    try std.testing.expectEqual(true, wantsUpdate("\r"));
+    try std.testing.expectEqual(true, wantsUpdate("y"));
+    try std.testing.expectEqual(false, wantsUpdate("n"));
+    try std.testing.expectEqual(null, wantsUpdate("what"));
 }
 
 test "tags are read from a forge's list, an error page has none" {

@@ -705,7 +705,7 @@ Pause uses `SIGSTOP`/`SIGCONT`, and `NtSuspendProcess`/`NtResumeProcess` on Wind
 1. The address is the argument, else `url` of `source.json`, else GitHub. `source.json` is `version` 1 and `url`, the web address of this repo there.
    An address is stored once it has a release, so it's only needed to switch. Tachytome stores it when it downloads the daemon, and its installers do.
 2. The tags come from the forge's API, GitHub, Forgejo or Gitea, or GitLab. The newest one with the same major version or 0 wins, a 0.0.x build takes 3.x.y.
-3. It asks at a terminal, in a script and on Windows it goes on, there the shell keeps the keyboard.
+3. It asks at a terminal, Enter alone is yes, in a script and on Windows it goes on, there the shell keeps the keyboard.
 4. curl downloads the file for this machine to `update.new`, which has to match `SHA256SUMS`. curl brings the system's certificates and proxy settings.
 5. The new file replaces the old one in one step, through `sudo` when the folder needs root. Windows keeps the old one as `.exe.old`, a program that runs can't be deleted there.
 
