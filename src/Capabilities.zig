@@ -8,11 +8,14 @@ const Capabilities = @This();
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 
-/// What ffmpeg printed for the three commands.
+/// What ffmpeg printed for each command.
 pub const Outputs = struct {
     version: []const u8,
     encoders: []const u8,
     bsfs: []const u8,
+    /// `-h bsf=noise` and `-h bsf=setts`, empty when ffmpeg doesn't know the filter.
+    noise_help: []const u8 = "",
+    setts_help: []const u8 = "",
 };
 
 ffmpeg: ?[]const u8 = null,
@@ -44,6 +47,7 @@ pub fn build(gpa: Allocator, outputs: Outputs, tester: anytype) (Allocator.Error
     for (ffmpeg_output.features) |feature| {
         if (ffmpeg_output.hasBsf(outputs.bsfs, feature.bsf)) try found.append(a, feature.name);
     }
+    if (ffmpeg_output.drop_packets.isIn(outputs.noise_help) and ffmpeg_output.set_duration.isIn(outputs.setts_help)) try found.append(a, ffmpeg_output.drop_feature);
     return .{ .ffmpeg = text, .encoders = encoders.items, .features = found.items, .memory = arena.state };
 }
 
@@ -153,6 +157,18 @@ test "setts is a feature when the bsf exists and missing when it does not" {
     var without = try build(gpa, .{ .version = sample_version, .encoders = sample_encoders, .bsfs = "Bitstream filters:\nnull\n" }, test_util.AllowHardware{ .allowed = &.{} });
     defer without.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), without.features.len);
+}
+
+test "drop is a feature only when both filters have the option" {
+    const gpa = std.testing.allocator;
+    const noise = "  -drop  <string>\n";
+    const setts = "  -duration  <string>\n";
+    for ([_][2][]const u8{ .{ noise, setts }, .{ noise, "" }, .{ "  -dropamount  <int>\n", setts } }, [_]bool{ true, false, false }) |help, expected| {
+        var caps = try build(gpa, .{ .version = sample_version, .encoders = sample_encoders, .bsfs = sample_bsfs, .noise_help = help[0], .setts_help = help[1] }, test_util.AllowHardware{ .allowed = &.{} });
+        defer caps.deinit(gpa);
+        try std.testing.expect(contains(caps.features, "setts"));
+        try std.testing.expectEqual(expected, contains(caps.features, "drop"));
+    }
 }
 
 test "output that is not ffmpeg's fails" {

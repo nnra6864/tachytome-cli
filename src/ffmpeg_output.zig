@@ -24,6 +24,33 @@ pub const features = [_]Feature{
     .{ .name = "setts", .bsf = "setts" },
 };
 
+/// The feature of an ffmpeg that can leave packets out, as `args` with cut-outs do. It is in the options of two
+/// bitstream filters that FFmpeg 4.4 has without them, so their names don't tell.
+pub const drop_feature = "drop";
+
+/// The bitstream filter and option that leaves packets out.
+pub const drop_packets: BsfOption = .{ .bsf = "noise", .option = "drop" };
+
+/// The one that shortens a subtitle at a cut-out.
+pub const set_duration: BsfOption = .{ .bsf = "setts", .option = "duration" };
+
+/// An option of a bitstream filter, looked for in the output of `-h bsf=<bsf>`.
+pub const BsfOption = struct {
+    bsf: []const u8,
+    option: []const u8,
+
+    /// True when `help` lists the option.
+    pub fn isIn(wanted: BsfOption, help: []const u8) bool {
+        var lines = std.mem.splitScalar(u8, help, '\n');
+        while (lines.next()) |line| {
+            var tokens = std.mem.tokenizeAny(u8, line, " \t\r");
+            const flag = std.mem.cutPrefix(u8, tokens.next() orelse continue, "-") orelse continue;
+            if (std.mem.eql(u8, flag, wanted.option)) return true;
+        }
+        return false;
+    }
+};
+
 /// Encoders with these endings need hardware, so they are listed even where it is missing.
 pub const hardware_suffixes = [_][]const u8{ "_nvenc", "_qsv", "_vaapi", "_amf", "_videotoolbox", "_mediacodec" };
 
@@ -245,6 +272,14 @@ test "a list without setts, or without the header, has no setts" {
     try std.testing.expect(!hasBsf("Bitstream filters:\naac_adtstoasc\nnull\n", "setts"));
     try std.testing.expect(!hasBsf("setts\n", "setts"));
     try std.testing.expect(!hasBsf("", "setts"));
+}
+
+test "an option is found by its whole name in a bsf's help" {
+    const help = "Bit stream filter noise\nnoise AVOptions:\n  -amount            <string>     ...VA...B..\r\n  -drop              <string>     ...VA...B..\r\n";
+    try std.testing.expect(drop_packets.isIn(help));
+    try std.testing.expect(!set_duration.isIn(help));
+    try std.testing.expect(!drop_packets.isIn("noise AVOptions:\n  -amount  <string>\n  -dropamount  <int>  drop\n"));
+    try std.testing.expect(!drop_packets.isIn(""));
 }
 
 test "every feature names a bsf the real 9.1 build has" {

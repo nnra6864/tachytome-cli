@@ -36,13 +36,30 @@ fn probe(gpa: Allocator, io: Io, program: []const u8, hardware: *HardwareTester)
     defer gpa.free(encoders);
     const bsfs = try runText(gpa, io, &.{ program, "-hide_banner", "-bsfs" }, constants.probe_timeout_s, stop);
     defer gpa.free(bsfs);
-    var caps = try Capabilities.build(gpa, .{ .version = version, .encoders = encoders, .bsfs = bsfs }, hardware);
+    const noise_help = try helpText(gpa, io, program, ffmpeg_output.drop_packets.bsf, stop);
+    defer gpa.free(noise_help);
+    const setts_help = try helpText(gpa, io, program, ffmpeg_output.set_duration.bsf, stop);
+    defer gpa.free(setts_help);
+    var caps = try Capabilities.build(gpa, .{ .version = version, .encoders = encoders, .bsfs = bsfs, .noise_help = noise_help, .setts_help = setts_help }, hardware);
     if (stop.load(.monotonic)) {
         caps.deinit(gpa);
         return error.Stopped;
     }
     hardware.logSummary(caps, encoders);
     return caps;
+}
+
+/// The options of a bitstream filter, empty when ffmpeg can't tell, which is no reason to fail the probe.
+fn helpText(gpa: Allocator, io: Io, program: []const u8, bsf: []const u8, stop: *const std.atomic.Value(bool)) ![]u8 {
+    const topic = try std.fmt.allocPrint(gpa, "bsf={s}", .{bsf});
+    defer gpa.free(topic);
+    return runText(gpa, io, &.{ program, "-hide_banner", "-h", topic }, constants.probe_timeout_s, stop) catch |e| switch (e) {
+        error.Stopped, error.OutOfMemory => return e,
+        else => {
+            log.info("ffmpeg {s}: no help for {s}, {t}", .{ program, topic, e });
+            return &.{};
+        },
+    };
 }
 
 fn runText(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: i64, stop: *const std.atomic.Value(bool)) ![]u8 {

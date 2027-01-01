@@ -288,8 +288,9 @@ test "poll probes the program of the newest hello and puts the result in the dev
     try std.testing.expect(!contains(caps.encoders, "hevc_nvenc"));
     try std.testing.expect(!contains(caps.encoders, "h264_vaapi"));
     try std.testing.expect(!contains(caps.encoders, "h264_qsv"));
-    try std.testing.expectEqual(@as(usize, 1), caps.features.len);
+    try std.testing.expectEqual(@as(usize, 2), caps.features.len);
     try std.testing.expectEqualStrings("setts", caps.features[0]);
+    try std.testing.expectEqualStrings("drop", caps.features[1]);
     p.poll(io, 1, &hub);
     try std.testing.expect(p.thread == null);
 }

@@ -132,6 +132,9 @@ pub const queue_max_bytes: usize = 64 * 1024 * 1024;
 /// Devices file Tachytome reads.
 pub const devices_name = "devices.json";
 
+/// The devices file is not trusted past this size.
+pub const devices_max_bytes: usize = 4 * 1024 * 1024;
+
 /// Version written to `devices.json`.
 pub const devices_version: u32 = 1;
 

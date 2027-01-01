@@ -92,6 +92,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     var hub = Hub.init(init.gpa, options.exit_when_idle);
     defer hub.deinit();
     try loadQueue(io, dir, &hub);
+    recallDevices(io, init.gpa, dir, &hub);
     job_file.sweep(io, jobs_dir, &hub.queue);
     const path_env = init.environ_map.get("PATH") orelse init.environ_map.get("Path");
     var prober = Prober.init(init.gpa, path_env);
@@ -235,6 +236,16 @@ fn readList(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub) void {
     if (!is_new) return;
     hub.devices_dirty = true;
     hub.list_changed = true;
+}
+
+/// Takes what the devices could do from the last daemon's `devices.json`, this one will replace it.
+fn recallDevices(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, hub: *Hub) void {
+    const text = dir.readFileAlloc(io, constants.devices_name, gpa, .limited(constants.devices_max_bytes)) catch |e| {
+        if (e != error.FileNotFound) log.warn("cannot read {s}: {t}", .{ constants.devices_name, e });
+        return;
+    };
+    defer gpa.free(text);
+    hub.devices.recall(gpa, text) catch |e| log.warn("cannot use the old {s}: {t}", .{ constants.devices_name, e });
 }
 
 fn publish(gpa: std.mem.Allocator, hub: *const Hub, parts: Parts) void {

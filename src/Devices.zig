@@ -113,6 +113,8 @@ local: Capabilities = .{},
 local_is_default: bool = true,
 /// What the `ffmpeg` in `PATH` can do while `local` is another program.
 default_caps: Capabilities = .{},
+/// From before the restart, until there is a list, see `recall`.
+earlier: ?std.json.Parsed(Saved) = null,
 
 /// Frees the stored list.
 pub fn deinit(d: *Devices, gpa: Allocator) void {
@@ -121,6 +123,7 @@ pub fn deinit(d: *Devices, gpa: Allocator) void {
     gpa.free(d.remotes);
     d.local.deinit(gpa);
     d.default_caps.deinit(gpa);
+    if (d.earlier) |earlier| earlier.deinit();
     d.* = undefined;
 }
 
@@ -258,7 +261,39 @@ pub fn set(d: *Devices, gpa: Allocator, next: Config) Allocator.Error!bool {
     d.memory.promote(gpa).deinit();
     d.memory = arena.state;
     d.config = config;
+    if (list.len > 0) try d.useEarlier(gpa);
     return true;
+}
+
+/// The part of a `devices.json` that outlives the daemon.
+const Saved = struct {
+    devices: []const struct {
+        name: []const u8,
+        ffmpeg: ?[]const u8 = null,
+        encoders: []const []const u8 = &.{},
+        features: []const []const u8 = &.{},
+    } = &.{},
+};
+
+/// Takes what the devices could do from `text`, a `devices.json` of an earlier daemon. The first list gets it, for
+/// devices that didn't connect yet. `local` is left out, it is probed anyway.
+pub fn recall(d: *Devices, gpa: Allocator, text: []const u8) !void {
+    const earlier = try std.json.parseFromSlice(Saved, gpa, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    if (d.earlier) |old| old.deinit();
+    d.earlier = earlier;
+}
+
+fn useEarlier(d: *Devices, gpa: Allocator) Allocator.Error!void {
+    const earlier = d.earlier orelse return;
+    d.earlier = null;
+    defer earlier.deinit();
+    for (earlier.value.devices) |saved| {
+        if (saved.ffmpeg == null or std.mem.eql(u8, saved.name, constants.local_device_name)) continue;
+        const remote = &d.remotes[d.indexOf(saved.name) orelse continue];
+        if (remote.caps.ffmpeg != null) continue;
+        const known: Capabilities = .{ .ffmpeg = saved.ffmpeg, .encoders = saved.encoders, .features = saved.features };
+        _ = replaceCaps(gpa, &remote.caps, try known.clone(gpa));
+    }
 }
 
 /// What `local` does besides the jobs of the queue.
@@ -359,6 +394,33 @@ test "local is idle, the others unpaired, and a device that is off says off" {
         "{\"name\":\"phone\",\"addresses\":[\"192.168.1.5\"],\"address\":null,\"paired\":false,\"state\":\"unpaired\"" ++ tail ++ "," ++
         "{\"name\":\"nas\",\"addresses\":[\"nas:5000\",\"100.64.0.9\"],\"address\":null,\"paired\":false,\"state\":\"off\"" ++ tail ++ "]}\n";
     try std.testing.expectEqualStrings(expected, text);
+}
+
+test "a device that is offline after a restart can still do what it could before" {
+    const gpa = std.testing.allocator;
+    const list = [_]Entry{
+        .{ .name = "local", .addresses = &.{}, .on = true },
+        .{ .name = "phone", .addresses = &.{"a"}, .on = true },
+        .{ .name = "nas", .addresses = &.{"b"}, .on = false },
+    };
+    var before: Devices = .{};
+    defer before.deinit(gpa);
+    _ = try before.set(gpa, .{ .list = &list });
+    _ = before.setLocal(gpa, try localCaps(gpa, two_encoders));
+    _ = before.apply(gpa, "phone", .{ .state = .idle, .caps = try localCaps(gpa, two_encoders) });
+    const text = try before.render(gpa, &.{}, .{});
+    defer gpa.free(text);
+
+    var d: Devices = .{};
+    defer d.deinit(gpa);
+    try d.recall(gpa, text);
+    _ = try d.set(gpa, .{ .grace_s = 5 });
+    _ = try d.set(gpa, .{ .list = &list });
+    try std.testing.expect(d.remotes[1].caps.eql(before.remotes[1].caps));
+    try std.testing.expectEqual(RemoteState.offline, d.remotes[1].state);
+    try std.testing.expectEqual(@as(?[]const u8, null), d.remotes[2].caps.ffmpeg);
+    try std.testing.expectEqual(@as(?[]const u8, null), d.local.ffmpeg);
+    try std.testing.expect(std.meta.isError(d.recall(gpa, "{\"devices\":")));
 }
 
 test "set stores a copy, replaces the old list and reports whether it changed" {

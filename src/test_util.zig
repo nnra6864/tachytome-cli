@@ -25,6 +25,8 @@ const fake_ffmpeg_script =
     \\*-version*) cat "$d/version.txt";;
     \\*-encoders*) cat "$d/encoders.txt";;
     \\*-bsfs*) cat "$d/bsfs.txt";;
+    \\*bsf=noise*) echo "  -drop  <string>";;
+    \\*bsf=setts*) echo "  -duration  <string>";;
     \\*h264_nvenc*) exit 0;;
     \\*) exit 1;;
     \\esac
@@ -32,7 +34,7 @@ const fake_ffmpeg_script =
 ;
 
 /// Writes a shell script named `ffmpeg` into `dir` that answers like ffmpeg 7.1: the sample outputs for
-/// `-version`, `-encoders` and `-bsfs`, and a hardware self test that only `h264_nvenc` passes.
+/// `-version`, `-encoders` and `-bsfs`, the options a cut-out needs, and a hardware self test that only `h264_nvenc` passes.
 /// Returns its absolute path, the caller frees it. Only for POSIX systems.
 pub fn fakeFfmpeg(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]u8 {
     try dir.writeFile(io, .{ .sub_path = "version.txt", .data = @embedFile("testdata/ffmpeg_7_1_version.txt") });

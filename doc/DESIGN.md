@@ -167,7 +167,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `args`     | The ffmpeg command, `args[1]` the program, `{input}`, `{output}` and `{headers}` where those go.                                                           |
 | `input`    | `{path}`, or `{url, headers}`, headers as `"Name: value"` strings, joined with CRLF into `{headers}`. They stay in memory, never in `queue.json` or a log. |
 | `temp`     | Host path the output is written to, Tachytome renames it when finishing.                                                                                   |
-| `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, ...) `args` rely on.                                                                      |
+| `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, `drop`) `args` rely on.                                                                      |
 | `device`   | Pinned device name, or missing for any.                                                                                                                    |
 | `can_cut`  | True when a client can make a smaller input of just the cut, see Cutting. Missing is false.                                                                |
 | `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                                                                           |
@@ -220,7 +220,7 @@ A failed job leaves no temp output.
 - `local` has no addresses.
 - `unpaired` is a device with no key here, or one that no longer has ours. `paired` only says whether a key is stored here.
 - A device's key is looked up by its `name` in the list, so that has to be the name it paired under, or got by `rename`.
-- `ffmpeg`, `encoders` and `features` stay while a device is offline or off, until the daemon restarts.
+- `ffmpeg`, `encoders` and `features` stay while a device is offline or off. After a restart a device that is still in the list has those of the last `devices.json` until it connects, `local` is probed again.
 - `last_seen` alone doesn't rewrite the file, it is as fresh as the entry's last other change.
 
 ### guests.json
@@ -345,7 +345,8 @@ It's made when a device takes the job, so nothing waits for a cut `local` won't 
 
 ## Capabilities
 
-At start, and when the ffmpeg program's mtime changes, the daemon runs `ffmpeg -hide_banner -version`, `-encoders` and `-bsfs`.
+At start, and when the ffmpeg program's mtime changes, the daemon runs `ffmpeg -hide_banner -version`, `-encoders`, `-bsfs`, `-h bsf=noise` and `-h bsf=setts`.
+The features are `setts`, for an ffmpeg that has that filter, and `drop`, for cut-outs: `noise` has the option `drop` and `setts` has `duration`, since FFmpeg 5.0. Daemons up to 0.0.7 don't report `drop`, so their device gets no cut-outs until it's updated.
 Hardware encoders (`*_nvenc`, `*_qsv`, `*_vaapi`, `*_amf`, `*_videotoolbox`, `*_mediacodec`) are listed even without the hardware, so each one is tested with a one frame encode of `-f lavfi -i color=s=256x256` to `-f null -`, and only those that pass are reported.
 `local` uses the program from `hello`, devices use `ffmpeg` from their `PATH`.
 A device reports these to its host on connect and when they change.
