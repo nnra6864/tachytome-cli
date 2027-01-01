@@ -32,7 +32,7 @@ pub fn run(gpa: Allocator, io: Io, argv: []const []const u8, limits: Limits, sto
         .pgid = if (builtin.os.tag == .windows) null else 0,
     });
     defer child.kill(io);
-    errdefer if (child.id != null) os_process.act(&child, .kill) catch |e| log.warn("cannot kill {s}: {t}", .{ argv[0], e });
+    errdefer if (child.id != null) killAll(&child) catch |e| log.warn("cannot kill {s}: {t}", .{ argv[0], e });
     var buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var multi: Io.File.MultiReader = undefined;
     multi.init(gpa, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
@@ -57,6 +57,25 @@ pub fn run(gpa: Allocator, io: Io, argv: []const []const u8, limits: Limits, sto
     const stdout = try multi.toOwnedSlice(0);
     errdefer gpa.free(stdout);
     return .{ .term = term, .stdout = stdout, .stderr = try multi.toOwnedSlice(1) };
+}
+
+/// Also what it started itself, like the ffmpeg of yt-dlp. Windows only ends the command.
+fn killAll(child: *const std.process.Child) !void {
+    if (builtin.os.tag == .windows) return os_process.act(child, .kill);
+    try std.posix.kill(-child.id.?, .KILL);
+}
+
+test "a stop kills what a command started too" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var stop: std.atomic.Value(bool) = .init(false);
+    try std.testing.expectError(error.Timeout, run(std.testing.allocator, io, &.{ "sh", "-c", "(sleep 2; echo > \"$1/late\") & wait", "sh", path }, .{ .timeout_s = 1 }, &stop));
+    try io.sleep(.fromMilliseconds(1500), .awake);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "late", .{}));
 }
 
 test "a stop kills a command that hangs instead of waiting for its timeout" {

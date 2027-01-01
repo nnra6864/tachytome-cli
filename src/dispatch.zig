@@ -72,7 +72,7 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
     for (plan.starts) |start| {
         if (targets[start.slot]) |link| {
             const job = &hub.queue.jobs.items[start.job];
-            if (job.needsCut() and hub.clients.alive.items.len > 0) {
+            if (job.needsCut()) {
                 try waitForCut(io, hub, link.name, jobs_dir, job);
             } else {
                 give(io, hub, link, jobs_dir, job, config.grace_s);
@@ -83,12 +83,10 @@ fn pass(arena: Allocator, io: Io, hub: *Hub, local: *Local, links: ?*Links, jobs
     }
 }
 
-/// Keeps the device `name` for the job while a client makes its cut, `errands` goes on from there.
+/// Keeps the device `name` for the job while `Cutter` makes its cut, `errands` goes on from there.
 fn waitForCut(io: Io, hub: *Hub, name: []const u8, jobs_dir: Io.Dir, job: *Job) Allocator.Error!void {
     try job.setRunningOn(hub.gpa, name);
     job.state = .cutting;
-    job.claimed = null;
-    job.uncut_ms = null;
     job.out_of_reach_ms = null;
     hub.queue_dirty = true;
     hub.devices_dirty = true;

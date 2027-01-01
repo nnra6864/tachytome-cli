@@ -106,6 +106,7 @@ test {
     std.testing.refAllDecls(@import("constants.zig"));
     std.testing.refAllDecls(@import("CPace.zig"));
     std.testing.refAllDecls(@import("Cuts.zig"));
+    std.testing.refAllDecls(@import("Cutter.zig"));
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("deadline.zig"));
     std.testing.refAllDecls(@import("device_command.zig"));
@@ -143,6 +144,7 @@ test {
     std.testing.refAllDecls(@import("LogTail.zig"));
     std.testing.refAllDecls(@import("Lua.zig"));
     std.testing.refAllDecls(@import("Machine.zig"));
+    std.testing.refAllDecls(@import("made_files.zig"));
     std.testing.refAllDecls(@import("Noise.zig"));
     std.testing.refAllDecls(@import("options.zig"));
     std.testing.refAllDecls(@import("os_process.zig"));

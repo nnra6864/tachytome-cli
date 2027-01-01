@@ -104,6 +104,8 @@ Everything is under Tachytome's state dir (`platform.get_state_dir()` in Tachyto
 | `daemon/queue.json`     | daemon | Every job in order with its state, rewritten on change. Survives restarts.                                            |
 | `daemon/jobs/<id>.json` | daemon | A running job's live status, rewritten on change.                                                                     |
 | `daemon/making/*.json`  | daemon | `make` requests whose job isn't in the queue yet, see Making.                                                         |
+| `daemon/joins/`         | daemon | Files it joined, and a `.json` with what each was made from, see Joining.                                             |
+| `daemon/downloads/`     | daemon | The parts of pages it downloaded, with a `.json` each, see Downloading.                                               |
 | `daemon/answers/*.json` | daemon | What became of them, deleted after 10 minutes.                                                                        |
 | `daemon/devices.json`   | daemon | One entry per device in the list, `local` included, rewritten on change.                                              |
 | `daemon/guests.json`    | daemon | The renders hosts gave this machine, for the panel, see guests.json.                                                  |
@@ -142,6 +144,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `hello`                       | `ffmpeg`                                                | A client started, `ffmpeg` is the program it builds commands for.                |
 | `submit`                      | a Job, `at` (index, end if missing)                     | Queues a job.                                                                    |
 | `make`                        | `id`, `at`, `file`, ..., see Making                     | Makes a job out of a file, marks and options and queues it.                      |
+| `join`                        | `id`, `files`, `auto`, see Joining                      | Joins files into one.                                                            |
 | `replace`                     | a Job                                                   | Swaps a job for an edited one with the same `id`, restarting it if it runs.      |
 | `settings`                    | `id`, `settings`, `writes`, `finish`                    | Swaps only `settings`, and the other two if given, a running job keeps going.    |
 | `keep`                        | `path`                                                  | That source isn't trashed after all, see Finishing.                              |
@@ -155,8 +158,6 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `retry`                       | `id`                                                    | A `failed` job goes back to the end of the queue, one with `move` is only moved. |
 | `claim`                       | `id`                                                    | This client finishes a `done` job without `finish`, see Finishing.               |
 | `ack`                         | `id`                                                    | The client finished the job or showed a finished one, it's dropped.              |
-| `cut_claim`                   | `id`, `path`                                            | This client makes the cut of a `cutting` job, see Cutting.                       |
-| `cut`                         | `id`, `path`, `ok`, `reason`                            | That cut is finished, or can't be made, the log says the optional `reason`.      |
 | `devices`                     | `list: [{name, addresses, on}]`, `grace`, `unreachable` | Tachytome's device list, in order, `local` included.                             |
 | `pair`                        | `address`, `code`                                       | Pairs with the device at `address`.                                              |
 | `pair_code`                   |                                                         | Opens pairing on this machine for 2 minutes, see Pairing.                        |
@@ -184,7 +185,7 @@ Every request has `type`, `version` (1) and `client`. Lua creates `clients/<clie
 | `temp`     | Host path the output is written to, next to the final one, so finishing only renames it.                                                                   |
 | `needs`    | `{encoder, features}`: the ffmpeg encoder and features (`setts`, `drop`) `args` rely on.                                                                   |
 | `device`   | Pinned device name, or missing for any.                                                                                                                    |
-| `can_cut`  | True when a client can make a smaller input of just the cut, see Cutting. Missing is false.                                                                |
+| `cut_ext`  | The extension of a smaller input with just the cut, `settings` has what making it needs, see Cutting. Missing when there is none.                          |
 | `settings` | Tachytome's own data for the job, opaque to the daemon, kept and returned as is.                                                                           |
 | `reads`    | Its source, missing for a URL. Only compared byte by byte, so Tachytome sends one spelling per file.                                                       |
 | `writes`   | The final output, same spelling, see Shared files.                                                                                                         |
@@ -194,13 +195,13 @@ A job with URL headers can't survive a daemon restart, it comes back `failed` wi
 
 ### queue.json
 
-`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `held_by` (pid of the client that holds it or null), `claimed` (pid or null, who finishes it or makes its cut), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, `cut`: `{path, ready}` once a client makes one, and `finished`: `{output_size, render_s}` once the daemon finished it.
+`version`, `paused`, `jobs`: each a Job without headers plus `state`, `held`, `held_by` (pid of the client that holds it or null), `claimed` (pid or null, who finishes it), `running_on` (device name or null, a job another device rendered keeps it once `done`), `pid` (its ffmpeg while it runs locally), `error`, `had_headers`, `cut`: `{path, ready}` once a client makes one, and `finished`: `{output_size, render_s}` once the daemon finished it.
 A `queue.json` that can't be read is kept as `queue.json.bad` and the daemon starts empty. If only some of its jobs can't be read, a copy is kept there and the others load. If it can't be kept either, the daemon doesn't start.
 
 | `state`       | Means                                                              |
 |---------------|--------------------------------------------------------------------|
 | `waiting`     | In line.                                                           |
-| `cutting`     | A device has it, a client makes the cut to send it.                |
+| `cutting`     | A device has it, the daemon makes the cut to send it.              |
 | `uploading`   | Sending the input to a device.                                     |
 | `rendering`   | ffmpeg runs.                                                       |
 | `paused`      | ffmpeg is paused.                                                  |
@@ -375,7 +376,7 @@ One that changed or is gone is dropped. One whose folder is gone waits, its driv
 | `at`                   | Where in the queue, as in `submit`.                                                                      |
 | `file`                 | A path or URL. A relative path starts at `cwd`.                                                          |
 | `mark_in`, `mark_out`  | In seconds, missing is the start or the end.                                                             |
-| `cut_outs`             | `[[from, to], ...]`, parts to leave out.                                                                 |
+| `cut_outs`             | `[{"from", "to"}, ...]` in seconds, parts to leave out.                                                  |
 | `presets`              | Names of presets to load, later ones win.                                                                |
 | `options`              | `{key: value}`, any option of Tachytome, wins over presets and configs.                                  |
 | `output`               | The name or path to write to, missing is what `filename_template` makes.                                 |
@@ -401,6 +402,8 @@ Else `{"ok": false, "code", "text"}`, `text` in the language of the `language` o
 | `losses`            | The container drops what `lines` says, ask and send it with `accept_losses`.            |
 | `exists`            | The output is there or a queued render writes it, ask and send it with `overwrite`.     |
 | `headers`           | A restart lost the headers of the URL, send it again.                                   |
+| `ytdlp`             | The file is a page and yt-dlp is missing.                                               |
+| `download`          | yt-dlp couldn't download it, `text` has its error.                                      |
 | `error`             | Something broke, the log says more.                                                     |
 
 - Up to 4 are made at once, each on its own thread with a fresh Lua. `cancel` with the `id` ends one, it gets no answer.
@@ -410,20 +413,36 @@ Else `{"ok": false, "code", "text"}`, `text` in the language of the `language` o
 
 Tachytome's files are in the binary, `lua/tachytome/` is a copy `./sync-lua.sh <tachytome>` makes. `lua/host.lua` gives them the few functions of mpv they use.
 
+### Joining
+
+`join` with `id` and `files` makes one file out of several, without rendering. `auto` takes the first file and those of the others that overlap with it.
+The answer is `{"ok": true, "file", "seams", "files"}`: where it is, the seconds where the next clip starts, and the files in it, in order. Else it's like the one of `make`, with `file` for one that can't be read and `join` for anything else.
+
+- What two files that follow each other both have is only in there once.
+- `make` with that `file` is a render of the clips: it's named like the first one, and they are trashed and counted, not the joined file.
+- It's deleted once it's older than 10 minutes and nothing needs it, see Finishing. A player that shows it says so in its `clients/<n>`.
+
+### Downloading
+
+A `file` of `make` that's a URL ffprobe can't open is a page, and so is `ytdl://...`. yt-dlp downloads the part between the marks, with a few seconds around it, and the render reads that.
+
+- Meanwhile the answer has no `ok`, but `"state": "downloading"`, `progress`, a block of ffmpeg's `-progress` as in `jobs/<id>.json`, and `duration`, the seconds it gets, 0 when that isn't known.
+- The marks stay those of the page, in the request and in the answer. Without `mark_out` it's downloaded to the end.
+- The title is the one of the page, unless the request has a `title`.
+- The same part of the same page isn't downloaded again while it's there, e.g. to send a `make` again after `exists`. It's deleted like a joined file.
+
 ## Cutting
 
-Local renders read the source, a device only needs the part the render reads. Tachytome cuts that out, with stream copy and every timestamp kept, so `args` work on it unchanged.
-It's made when a device takes the job, so nothing waits for a cut `local` won't use, and only jobs being sent take up disk space.
+Local renders read the source, a device only needs the part the render reads. The daemon cuts that out with Tachytome's `src/extract.lua`, with stream copy and every timestamp kept, so `args` work on it unchanged.
+It's made when a device takes the job, so nothing waits for a cut `local` won't use, and only jobs being sent take up disk space. No player has to be open.
 
-1. A device takes a job with `can_cut`, the job gets `cutting` and keeps the device busy.
-2. The owner sends `cut_claim` with the path it will write to if it's alive, otherwise the first client to see it. It starts once `claimed` is its pid.
-3. `cut` with `ok` sends that file. Without `ok` the whole input is sent, e.g. for a source that can't be cut exactly.
+1. A device takes a job with `cut_ext`, the job gets `cutting` and keeps the device busy.
+2. The daemon writes the cut next to `temp`, as `<temp>_cut<n>` with that extension, and sends it.
+3. The whole input is sent when it can't be cut exactly, the log says why.
 
-- With no client alive, or none that claims it in 20 s, the whole input is sent.
-- A claim whose client goes away is released, another one can claim it with another path.
-- The daemon owns the file from the claim on. It deletes it once the job is done, failed, cancelled, replaced or has another one, and an unfinished one when the job goes back in line. A client that sees its claim gone stops cutting.
+- The cut is deleted once the job is done, failed, cancelled, replaced or has another one, and an unfinished one when the job goes back in line.
 - A finished one is kept while the job goes back in line, the next device gets it too.
-- A client sends a path once, so the cut of an edited job is never mixed up with the one before.
+- Every cut has a number of its own, so the one of an edited job is never mixed up with the one before.
 
 ## Restarts
 
@@ -636,7 +655,7 @@ A device whose host is gone for `grace` drops an unfinished upload or a paused j
 
 ## Jobs on devices
 
-1. The input is the cut a client made, see Cutting, or the whole file. A URL input is sent as the URL and its headers, and the device fetches it itself.
+1. The input is the cut, see Cutting, or the whole file. A URL input is sent as the URL and its headers, and the device fetches it itself.
 2. Upload in 1 MiB chunks, one has to get through in 15 s. On reconnect the device says how many bytes it has and the host resumes there. The device checks the BLAKE3 hash of the whole file before starting.
 3. The device fills `{input}` and `{output}` with paths inside `work/<id>/`. Arguments with other absolute paths, `..` or a URL other than the input are refused, except as the text after `-metadata`, `-referer` and `-user_agent`. The host checks the same and keeps such a job on `local`. The program is the device's `ffmpeg`, and it runs inside `work/<id>/`. Job ids are up to 48 letters, digits, `-` and `_`. Pairing a device trusts it to run ffmpeg as its user, nothing more.
 4. ffmpeg runs with `-progress pipe:1`, the device forwards each block.

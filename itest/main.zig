@@ -121,6 +121,65 @@ test "a file and its marks are made into a render" {
     try h.stop();
 }
 
+test "files are joined, and a render of them leaves out what's cut out" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const one = try h.makeInput("one.mkv");
+    defer h.gpa.free(one);
+    const two = try h.makeInputWith("two.mkv", "hflip");
+    defer h.gpa.free(two);
+    const files = try std.fmt.allocPrint(h.gpa, "\"id\":\"j1\",\"files\":[\"{s}\",\"{s}\"]", .{ one, two });
+    defer h.gpa.free(files);
+    try h.send("join", files);
+    const answer = try h.waitAnswer("j1");
+    defer h.gpa.free(answer);
+    try expectPart(answer, "\"ok\":true");
+    const joined = try std.fmt.allocPrint(h.gpa, "{s}/joins/j1.mkv", .{h.daemon_dir});
+    defer h.gpa.free(joined);
+    try expectPart(answer, joined);
+    try std.testing.expectEqual(2 * frames, try h.countFrames(joined));
+
+    const output = try h.path("made.mkv");
+    defer h.gpa.free(output);
+    try h.make("m1", joined, output, ",\"cut_outs\":[{\"from\":0.5,\"to\":1.5}]");
+    const made = try h.waitAnswer("m1");
+    defer h.gpa.free(made);
+    try expectPart(made, "\"ok\":true");
+    try h.waitFinished("m1");
+    try std.testing.expectEqual(frames, try h.countFrames(output));
+    try h.stop();
+}
+
+test "a page is downloaded and rendered, the answer says how far it is, a cancelled one is given up" {
+    var h = try Harness.start();
+    defer h.deinit();
+    const clip = try h.makeInputSecs("clip.mkv", 2);
+    defer h.gpa.free(clip);
+    try h.fakeYtdlp(clip);
+    const output = try h.path("made.mkv");
+    defer h.gpa.free(output);
+    const marks = ",\"mark_in\":1.5,\"mark_out\":2.5";
+    try h.make("m1", "https://site.invalid/watch?v=1", output, marks);
+    const underway = try h.waitAnswer("m1");
+    defer h.gpa.free(underway);
+    try expectPart(underway, "\"state\":\"downloading\"");
+    try h.waitFile(output, true);
+    try h.waitFinished("m1");
+    const answer = try h.waitAnswer("m1");
+    defer h.gpa.free(answer);
+    try expectPart(answer, "\"ok\":true");
+    try std.testing.expectEqual(frames, try h.countFrames(output));
+
+    try h.make("m2", "https://site.invalid/watch?v=2", output, marks);
+    h.gpa.free(try h.waitAnswer("m2"));
+    try h.send("cancel", "\"id\":\"m2\"");
+    const gone = try h.path("state/tachytome/daemon/answers/m2.json");
+    defer h.gpa.free(gone);
+    try h.waitFile(gone, false);
+    try h.waitFor("m2", .gone);
+    try h.stop();
+}
+
 test "a render that is being made survives a crash" {
     var h = try Harness.start();
     defer h.deinit();
@@ -646,7 +705,7 @@ fn expectDeleted(h: *Harness, file: []const u8) !void {
     return error.StillThere;
 }
 
-test "a device gets the cut a client made instead of the whole input, and it's deleted after" {
+test "a device gets only the part a render reads, with no player open, and the cut is deleted after" {
     var lab = try Lab.init(60, false);
     defer lab.deinit();
     const h = &lab.host;
@@ -654,23 +713,18 @@ test "a device gets the cut a client made instead of the whole input, and it's d
     defer h.gpa.free(input);
     const temp = try h.path("out.mkv");
     defer h.gpa.free(temp);
-    const cut = try h.path("cut.mkv");
+    const cut = try h.path("out_cut1.mkv");
     defer h.gpa.free(cut);
-    try h.touchClient();
-    try h.sleep(1500);
-    try h.submitCuttable("c1", &copy_args, input, temp);
-    try h.waitFor("c1", .{ .state = "cutting" });
-    try lab.expectOn("c1", lab.name);
-    try h.claimCut("c1", cut);
-    h.gpa.free(try h.makeInputSecs("cut.mkv", 1));
-    try h.sendCut("c1", cut, true);
+    try h.submitCuttable("c1", &copy_args, input, temp, "matroska,webm");
     try h.waitFor("c1", .{ .state = "done" });
+    try lab.expectOn("c1", lab.name);
     try std.testing.expectEqual(frames, try h.countFrames(temp));
+    try h.waitLogged(cut);
     try expectDeleted(h, cut);
     try h.expectExists(input);
 }
 
-test "a device gets the whole input when no client is there or the cut can't be made, a cancelled job deletes its cut" {
+test "a device gets the whole input when its cut can't be made" {
     var lab = try Lab.init(60, false);
     defer lab.deinit();
     const h = &lab.host;
@@ -679,33 +733,10 @@ test "a device gets the whole input when no client is there or the cut can't be 
     defer h.gpa.free(input);
     const temp = try h.path("out.mkv");
     defer h.gpa.free(temp);
-    const cut = try h.path("cut.mkv");
-    defer h.gpa.free(cut);
-    try h.submitCuttable("c1", &copy_args, input, temp);
+    try h.submitCuttable("c1", &copy_args, input, temp, "avi");
+    try h.waitLogged("job c1: its cut can't be made (extract_container");
     try h.waitFor("c1", .{ .state = "done" });
     try std.testing.expectEqual(secs * frames, try h.countFrames(temp));
-
-    try h.touchClient();
-    try h.sleep(1500);
-    const second = try h.path("out2.mkv");
-    defer h.gpa.free(second);
-    try h.submitCuttable("c2", &copy_args, input, second);
-    try h.waitFor("c2", .{ .state = "cutting" });
-    try h.claimCut("c2", cut);
-    try h.sendCut("c2", cut, false);
-    try h.waitLogged("job c2: its cut can't be made");
-    try h.waitFor("c2", .{ .state = "done" });
-    try std.testing.expectEqual(secs * frames, try h.countFrames(second));
-
-    try h.touchClient();
-    try h.sleep(1500);
-    try h.submitCuttable("c3", &copy_args, input, second);
-    try h.waitFor("c3", .{ .state = "cutting" });
-    try h.claimCut("c3", cut);
-    h.gpa.free(try h.makeInputSecs("cut.mkv", 1));
-    try h.send("cancel", "\"id\":\"c3\"");
-    try h.waitFor("c3", .gone);
-    try expectDeleted(h, cut);
     try h.waitDevice("idle", true);
 }
 

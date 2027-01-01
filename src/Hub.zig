@@ -98,14 +98,14 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
             break :blk false;
         },
         .submit => |s| try q.submit(gpa, &s.job, s.at),
-        .make => |make| blk: {
+        .make, .join => |task| blk: {
             // Handled before a crash, which only its file outlived.
-            if (q.find(make.id) != null) {
-                log.warn("make: job {s} is already queued", .{make.id});
+            if (q.find(task.id) != null) {
+                log.warn("job {s} is already queued", .{task.id});
             } else if (hub.engine) |engine| {
-                try engine.add(make);
+                try engine.add(task);
             } else {
-                log.info("make needs the running daemon", .{});
+                log.info("{t} needs the running daemon", .{req.body});
             }
             break :blk false;
         },
@@ -142,12 +142,6 @@ pub fn handle(hub: *Hub, req: *const request.Request) Allocator.Error!void {
         .retry => |id| q.retry(id),
         .claim => |id| q.claim(client, id),
         .ack => |id| q.ack(gpa, client, id),
-        .cut_claim => |c| try q.claimCut(gpa, client, c.id, c.path),
-        .cut => |c| blk: {
-            const is_known = q.finishCut(client, c.id, c.path, c.ok);
-            if (is_known and !c.ok) log.warn("job {s}: its cut can't be made ({s}), sending the whole input", .{ c.id, c.reason orelse "no reason given" });
-            break :blk is_known;
-        },
         .devices => |config| blk: {
             if (try hub.devices.set(gpa, config)) {
                 hub.devices_dirty = true;

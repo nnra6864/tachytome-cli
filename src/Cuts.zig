@@ -1,4 +1,4 @@
-//! The cuts clients made for jobs. The daemon deletes one when its job is over, gone or needs another one.
+//! The cuts made for jobs. The daemon deletes one when its job is over, gone or needs another one.
 
 const std = @import("std");
 const log = @import("log.zig");
@@ -67,7 +67,7 @@ test "a cut is deleted once its job is done, cancelled or lost it, and the input
     var q: Queue = .{};
     defer q.deinit(gpa);
     for ([_][]const u8{ "done", "gone", "lost", "kept" }) |id| {
-        const text = try std.fmt.allocPrint(gpa, "{{\"id\":\"{s}\",\"owner\":1,\"args\":[],\"input\":{{\"path\":\"{s}/in\"}},\"temp\":\"t\",\"can_cut\":true}}", .{ id, dir });
+        const text = try std.fmt.allocPrint(gpa, "{{\"id\":\"{s}\",\"owner\":1,\"args\":[],\"input\":{{\"path\":\"{s}/in\"}},\"temp\":\"t\",\"settings\":{{}},\"cut_ext\":\".mkv\"}}", .{ id, dir });
         defer gpa.free(text);
         var job = try @import("test_util.zig").job(gpa, text);
         defer job.deinit(gpa);

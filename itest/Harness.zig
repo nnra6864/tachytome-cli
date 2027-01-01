@@ -55,8 +55,8 @@ client: u32,
 port: ?u16 = null,
 kind: Kind = .daemon_hello,
 sequence: u32 = 0,
-/// Whether the next job sent can be cut, see `submitCuttable`.
-can_cut: bool = false,
+/// The container the next job sent says its input has, see `submitCuttable`.
+cut_from: ?[]const u8 = null,
 /// What the daemon does with the next job sent once it's rendered, see `submitFinished`.
 finish: ?Finish = null,
 stopped: bool = false,
@@ -139,6 +139,10 @@ fn spawnDaemon(h: *Harness, state_home: []const u8) !std.process.Child {
     var env = try std.testing.environ.createMap(h.gpa);
     defer env.deinit();
     try env.put("XDG_STATE_HOME", state_home);
+    // For programs of a test, see `fakeYtdlp`.
+    const search = try std.fmt.allocPrint(h.gpa, "{s}/bin:{s}", .{ h.root, env.get("PATH") orelse "" });
+    defer h.gpa.free(search);
+    try env.put("PATH", search);
     var port_buf: [8]u8 = undefined;
     if (h.port) |port| try env.put("TACHYTOME_PORT", try std.fmt.bufPrint(&port_buf, "{d}", .{port}));
     if (h.kind == .pair_command or h.kind == .terminal or h.kind == .pair_terminal) {
@@ -362,9 +366,39 @@ pub fn makeInput(h: *Harness, name: []const u8) ![]u8 {
 
 /// Like `makeInput`, `secs` long at 10 fps.
 pub fn makeInputSecs(h: *Harness, name: []const u8, secs: u32) ![]u8 {
+    return h.makeClip(name, secs, "null");
+}
+
+/// Like `makeInput`, with the picture of `makeInput` changed by `filter`.
+pub fn makeInputWith(h: *Harness, name: []const u8, filter: []const u8) ![]u8 {
+    return h.makeClip(name, sec_per_clip, filter);
+}
+
+/// Gives the daemon a `yt-dlp` that takes 3 s to "download" `clip`, as the part of a page that starts at 1 s.
+pub fn fakeYtdlp(h: *Harness, clip: []const u8) !void {
+    const file = try h.path("bin/yt-dlp");
+    defer h.gpa.free(file);
+    const text = try std.fmt.allocPrint(h.gpa,
+        \\#!/bin/sh
+        \\while [ $# -gt 0 ]; do case "$1" in -o) out=$2;; --downloader-args) args=$2;; esac; shift; done
+        \\printf 'out_time_us=500000\nprogress=continue\n' > "$(echo "$args" | sed 's/.*-progress "\(.*\)"/\1/')"
+        \\sleep 3
+        \\file="${{out%.%(ext)s}}.mkv"
+        \\ffmpeg -v error -y -i "{s}" -c copy -output_ts_offset 1 "$file"
+        \\echo "A Page"
+        \\echo "$file"
+        \\
+    , .{clip});
+    defer h.gpa.free(text);
+    try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(file).?);
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = file, .data = text });
+    try h.run(&.{ "chmod", "+x", file });
+}
+
+fn makeClip(h: *Harness, name: []const u8, secs: u32, filter: []const u8) ![]u8 {
     const file = try h.path(name);
     errdefer h.gpa.free(file);
-    const source = try std.fmt.allocPrint(h.gpa, "testsrc=size=160x90:rate={d}:duration={d}", .{ clip_fps, secs });
+    const source = try std.fmt.allocPrint(h.gpa, "testsrc=size=160x90:rate={d}:duration={d},{s}", .{ clip_fps, secs, filter });
     defer h.gpa.free(source);
     try h.run(&.{ "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", source, "-c:v", "libx264", "-preset", "ultrafast", file });
     return file;
@@ -429,10 +463,10 @@ pub fn replace(h: *Harness, id: []const u8, args: []const []const u8, input: []c
     try h.sendJob("replace", id, args, input, temp, null);
 }
 
-/// Like `submit`, for a job whose cut this client makes when a device takes it.
-pub fn submitCuttable(h: *Harness, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8) !void {
-    h.can_cut = true;
-    defer h.can_cut = false;
+/// Like `submit`, for a job that only needs the first second of its input, whose container is `format` as ffprobe calls it.
+pub fn submitCuttable(h: *Harness, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8, format: []const u8) !void {
+    h.cut_from = format;
+    defer h.cut_from = null;
     try h.sendJob("submit", id, args, input, temp, null);
 }
 
@@ -494,21 +528,6 @@ pub fn useFile(h: *Harness, key: []const u8) !void {
     try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = sub, .data = text });
 }
 
-/// Claims the cut of job `id` at `cut`, waits until the daemon agrees.
-pub fn claimCut(h: *Harness, id: []const u8, cut: []const u8) !void {
-    const fields = try std.fmt.allocPrint(h.gpa, "\"id\":\"{s}\",\"path\":\"{s}\"", .{ id, cut });
-    defer h.gpa.free(fields);
-    try h.send("cut_claim", fields);
-    try h.waitFor(id, .{ .claimed_by = h.client });
-}
-
-/// Says that the cut of job `id` at `cut` is there, or can't be made.
-pub fn sendCut(h: *Harness, id: []const u8, cut: []const u8, ok: bool) !void {
-    const fields = try std.fmt.allocPrint(h.gpa, "\"id\":\"{s}\",\"path\":\"{s}\",\"ok\":{}", .{ id, cut, ok });
-    defer h.gpa.free(fields);
-    try h.send("cut", fields);
-}
-
 fn sendJob(h: *Harness, kind: []const u8, id: []const u8, args: []const []const u8, input: []const u8, temp: []const u8, encoder: ?[]const u8) !void {
     const job = .{
         .type = kind,
@@ -520,7 +539,14 @@ fn sendJob(h: *Harness, kind: []const u8, id: []const u8, args: []const []const 
         .input = .{ .path = input },
         .temp = temp,
         .needs = if (encoder) |name| .{ .encoder = name } else null,
-        .can_cut = h.can_cut,
+        .cut_ext = if (h.cut_from != null) ".mkv" else null,
+        .settings = if (h.cut_from) |format| .{ .input_file = input, .extract = .{
+            .format = format,
+            .start = 0,
+            .reads_from = 0,
+            .reads_to = 0,
+            .streams = &.{.{ .type = "video", .time_base = "1/1000" }},
+        } } else null,
         .finish = h.finish,
     };
     const body = try std.json.Stringify.valueAlloc(h.gpa, job, .{ .emit_null_optional_fields = false });

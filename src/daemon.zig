@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const atomic_file = @import("atomic_file.zig");
 const cli = @import("cli.zig");
 const constants = @import("constants.zig");
+const Cutter = @import("Cutter.zig");
 const Cuts = @import("Cuts.zig");
 const dispatch = @import("dispatch.zig");
 const device_list = @import("device_list.zig");
@@ -19,6 +20,7 @@ const inbox = @import("inbox.zig");
 const job_file = @import("job_file.zig");
 const Links = @import("Links.zig");
 const Local = @import("Local.zig");
+const made_files = @import("made_files.zig");
 const log = @import("log.zig");
 const option_file = @import("options.zig");
 const own_name = @import("own_name.zig");
@@ -47,6 +49,9 @@ const Parts = struct {
     guests: *Guests,
     finisher: *Finisher,
     engine: *Engine,
+    cutter: *Cutter,
+    /// The path of `daemon/`.
+    daemon_path: []const u8,
     /// In hex.
     own_id: []const u8,
 };
@@ -86,6 +91,7 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
     try dir.createDirPath(io, constants.jobs_dir_name);
     try dir.createDirPath(io, constants.making_dir_name);
     try dir.createDirPath(io, constants.answers_dir_name);
+    for (constants.made_dir_names) |name| try dir.createDirPath(io, name);
     var in_dir = try dir.openDir(io, constants.in_dir_name, .{ .iterate = true });
     defer in_dir.close(io);
     var clients_dir = try dir.openDir(io, constants.clients_dir_name, .{ .iterate = true });
@@ -155,6 +161,8 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
         .making = making_dir,
         .answers = answers_dir,
     };
+    var cutter: Cutter = .init(init.gpa);
+    defer cutter.deinit();
     var engine: Engine = .init(init.gpa);
     defer engine.deinit();
     engine.load(io, dirs.forEngine(), &hub.queue);
@@ -169,6 +177,8 @@ pub fn run(init: std.process.Init, options: cli.DaemonOptions) !u8 {
         .guests = &guests,
         .finisher = &finisher,
         .engine = &engine,
+        .cutter = &cutter,
+        .daemon_path = daemon_path,
         .own_id = &own_id,
     });
     removePairingFile(io, dir);
@@ -206,6 +216,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
     defer cuts.deinit(gpa);
     var guest_list: GuestList = .{};
     var first = true;
+    var last_sweep_ms: ?i64 = null;
     while (!signals.stopRequested()) {
         const now_ms = Io.Clock.awake.now(io).toMilliseconds();
         const doing: status.Doing = .{ .is_rendering = hub.isRendering(), .has_guest = hub.hasGuest(), .pause = hub.pause, .is_queue_paused = hub.queue.paused };
@@ -231,6 +242,7 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         parts.local.poll(io, hub, dirs.jobs);
         parts.prober.poll(io, now_ms, hub);
         pollDevices(io, dirs.daemon, now_ms, hub, parts);
+        parts.cutter.poll(io, hub);
         errands.poll(io, hub, parts.links, dirs.jobs, now_ms);
         farm.poll(io, hub, parts.local, parts.links, parts.own_id);
         dispatch.run(io, hub, parts.local, parts.links, dirs.jobs, now_ms);
@@ -242,7 +254,13 @@ fn mainLoop(io: Io, gpa: std.mem.Allocator, dirs: Dirs, hub: *Hub, parts: Parts)
         if (hub.queue_dirty) job_file.sweep(io, dirs.jobs, &hub.queue);
         if (first or hub.queue_dirty) cuts.sweep(gpa, io, &hub.queue) catch |e| log.err("cannot follow the cuts: {t}", .{e});
         saveChanged(io, dirs.daemon, hub);
-        parts.engine.settle(io, dirs.forEngine(), now_ms);
+        parts.engine.settle(io, dirs.forEngine());
+        parts.engine.tell(io, dirs.forEngine(), now_ms);
+        if (last_sweep_ms == null or now_ms - last_sweep_ms.? >= constants.answers_sweep_ms) {
+            last_sweep_ms = now_ms;
+            Engine.sweepAnswers(io, dirs.answers);
+            for (constants.made_dir_names) |name| made_files.sweep(gpa, io, hub, .{ .state = dirs.state, .clients = dirs.clients, .daemon = dirs.daemon }, parts.daemon_path, name);
+        }
         guest_list.poll(io, gpa, dirs.daemon, parts.guests, now_ms);
         if (hub.stop_pid) |stop_pid| {
             hub.stop_pid = null;

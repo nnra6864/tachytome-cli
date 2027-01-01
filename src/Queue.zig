@@ -188,7 +188,6 @@ pub fn requeueFront(q: *Queue, index: usize) usize {
     var job = q.jobs.orderedRemove(index);
     job.state = .waiting;
     job.forgetRun();
-    job.uncut_ms = null;
     job.claimed = null;
     if (job.needsCut()) job.cut = null;
     const front = if (job.isGuest()) q.ownCount() else 0;
@@ -256,37 +255,17 @@ pub fn claim(q: *Queue, client: u32, id: []const u8) bool {
     return true;
 }
 
-/// `client` makes the cut of a `cutting` job that nobody makes yet, at `path`.
-pub fn claimCut(q: *Queue, gpa: Allocator, client: u32, id: []const u8, path: []const u8) Error!bool {
-    const index = q.find(id) orelse return missing("cut_claim", id);
-    const job = &q.jobs.items[index];
-    if (job.state != .cutting or !job.needsCut() or job.claimed != null) {
-        log.info("cut_claim: job {s} needs no cut", .{id});
-        return false;
-    }
-    try job.startCut(gpa, path);
-    job.claimed = client;
-    return true;
+/// Whether the job waits for the cut at `path`, which tells the cut of an edited job from the one before.
+pub fn waitsForCut(q: *const Queue, id: []const u8, path: []const u8) bool {
+    const job = &q.jobs.items[q.find(id) orelse return false];
+    const cut = job.cut orelse return false;
+    return job.state == .cutting and !cut.ready and std.mem.eql(u8, cut.path, path);
 }
 
-/// The cut `client` made at `path` is there, or with `ok` false can't be made, then the whole input is sent.
-pub fn finishCut(q: *Queue, client: u32, id: []const u8, path: []const u8, ok: bool) bool {
-    const index = q.find(id) orelse return missing("cut", id);
-    const job = &q.jobs.items[index];
-    const cut = if (job.cut) |*cut| cut else null;
-    // The path tells the cut of an edited job from the one before.
-    if (job.state != .cutting or job.claimed != client or cut == null or !std.mem.eql(u8, cut.?.path, path)) {
-        log.info("cut: job {s} doesn't wait for {s}", .{ id, path });
-        return false;
-    }
-    job.claimed = null;
-    if (ok) {
-        cut.?.ready = true;
-    } else {
-        job.can_cut = false;
-        job.cut = null;
-    }
-    return true;
+/// The cut a job waits for is there, or with `is_made` false can't be made, then the whole input is sent.
+pub fn finishCut(q: *Queue, id: []const u8, is_made: bool) void {
+    const job = &q.jobs.items[q.find(id) orelse return];
+    if (is_made) job.cut.?.ready = true else job.refuseCut();
 }
 
 /// Drops a job that `client` has claimed, or one the daemon finished.
@@ -308,7 +287,6 @@ pub fn releaseClaims(q: *Queue, alive: []const u32) bool {
         if (std.mem.indexOfScalar(u32, alive, claimer) != null) continue;
         log.info("job {s}: client {d} is gone, claim released", .{ job.id, claimer });
         job.claimed = null;
-        if (job.state == .cutting) job.cut = null;
         changed = true;
     }
     return changed;
@@ -904,24 +882,20 @@ test "a restart leaves a job alone that another device has, though its headers a
 
 fn cuttingQueue(gpa: Allocator) !Queue {
     return parse(gpa,
-        \\{"version":1,"jobs":[{"id":"a","owner":7,"args":[],"input":{"path":"/v/a.mkv"},"temp":"t","can_cut":true,"state":"cutting","running_on":"phone"}]}
+        \\{"version":1,"jobs":[{"id":"a","owner":7,"args":[],"input":{"path":"/v/a.mkv"},"temp":"t","settings":{},"cut_ext":".mkv","state":"cutting","running_on":"phone"}]}
     );
 }
 
-test "one client makes a cut, which is sent once it's there and stays when the job goes back in line" {
+test "a cut is sent once it's there and stays when the job goes back in line" {
     const gpa = std.testing.allocator;
     var q = try cuttingQueue(gpa);
     defer q.deinit(gpa);
     const job = &q.jobs.items[0];
-    try std.testing.expect(!q.finishCut(7, "a", "/t/cut.mkv", true));
-    try std.testing.expect(try q.claimCut(gpa, 7, "a", "/t/cut.mkv"));
-    try std.testing.expect(!try q.claimCut(gpa, 8, "a", "/t/other.mkv"));
+    try job.startCut(gpa, "/t/cut.mkv");
+    try std.testing.expect(job.needsCut() and q.waitsForCut("a", "/t/cut.mkv") and !q.waitsForCut("a", "/t/old.mkv"));
     try std.testing.expectEqualStrings("/v/a.mkv", job.fileToSend().?);
-    try std.testing.expect(!q.finishCut(8, "a", "/t/cut.mkv", true));
-    try std.testing.expect(!q.finishCut(7, "a", "/t/old.mkv", true));
-    try std.testing.expect(q.finishCut(7, "a", "/t/cut.mkv", true));
-    try std.testing.expect(!job.needsCut());
-    try std.testing.expectEqual(null, job.claimed);
+    q.finishCut("a", true);
+    try std.testing.expect(!job.needsCut() and !q.waitsForCut("a", "/t/cut.mkv"));
     _ = q.requeueFront(0);
     try std.testing.expectEqualStrings("/t/cut.mkv", job.fileToSend().?);
     const text = try q.render(gpa);
@@ -931,17 +905,13 @@ test "one client makes a cut, which is sent once it's there and stays when the j
     try std.testing.expectEqualStrings("/t/cut.mkv", back.jobs.items[0].fileToSend().?);
 }
 
-test "a cut that can't be made sends the whole input, one whose client is gone can be made again" {
+test "a cut that can't be made sends the whole input" {
     const gpa = std.testing.allocator;
     var q = try cuttingQueue(gpa);
     defer q.deinit(gpa);
     const job = &q.jobs.items[0];
-    try std.testing.expect(try q.claimCut(gpa, 7, "a", "/t/cut.mkv"));
-    try std.testing.expect(q.releaseClaims(&.{8}));
-    try std.testing.expect(job.cut == null);
-    try std.testing.expect(!q.finishCut(7, "a", "/t/cut.mkv", true));
-    try std.testing.expect(try q.claimCut(gpa, 8, "a", "/t/cut2.mkv"));
-    try std.testing.expect(q.finishCut(8, "a", "/t/cut2.mkv", false));
+    try job.startCut(gpa, "/t/cut.mkv");
+    q.finishCut("a", false);
     try std.testing.expect(!job.needsCut());
     try std.testing.expectEqualStrings("/v/a.mkv", job.fileToSend().?);
 }
@@ -950,16 +920,16 @@ test "a cut that isn't finished is forgotten when the job goes back in line or i
     const gpa = std.testing.allocator;
     var q = try cuttingQueue(gpa);
     defer q.deinit(gpa);
-    try std.testing.expect(try q.claimCut(gpa, 7, "a", "/t/cut.mkv"));
+    try q.jobs.items[0].startCut(gpa, "/t/cut.mkv");
     _ = q.requeueFront(0);
-    try std.testing.expect(q.jobs.items[0].cut == null and q.jobs.items[0].claimed == null and q.jobs.items[0].needsCut());
+    try std.testing.expect(q.jobs.items[0].cut == null and q.jobs.items[0].needsCut());
     q.jobs.items[0].state = .cutting;
-    try std.testing.expect(try q.claimCut(gpa, 7, "a", "/t/cut.mkv"));
+    try q.jobs.items[0].startCut(gpa, "/t/cut.mkv");
     var buf: [256]u8 = undefined;
     var next = try test_util.job(gpa, test_util.jobText(&buf, "a"));
     defer next.deinit(gpa);
     try std.testing.expect(try q.replace(gpa, &next));
-    try std.testing.expect(!q.finishCut(7, "a", "/t/cut.mkv", true));
+    try std.testing.expect(!q.waitsForCut("a", "/t/cut.mkv"));
 }
 
 test "a job the daemon finishes can't be claimed, blocks others until it's moved and anybody can ack it" {

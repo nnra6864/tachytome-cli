@@ -164,6 +164,7 @@ end
 function mp.get_property_number(name, default) return tonumber(props[name]) or default end
 
 function mp.set_property_native(name, val)
+    if name == "user-data/tachytome/download" then native.watch(val.file, val.duration or 0) end
     props[name] = val
     return true
 end

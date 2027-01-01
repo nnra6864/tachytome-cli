@@ -98,24 +98,13 @@ fn follow(io: Io, hub: *Hub, links: *Links, jobs_dir: Io.Dir, job: *Job, now_ms:
     return false;
 }
 
-/// Gives `link` the job once its cut is there or nobody makes one. False when it has to go back in line.
+/// Gives `link` the job once its cut is there or there won't be one. False when it has to go back in line.
 fn awaitCut(io: Io, hub: *Hub, link: *Link, jobs_dir: Io.Dir, job: *Job, now_ms: i64) bool {
     if (!link.isConnected()) return !isGone(hub, job, link.name, now_ms);
     job.out_of_reach_ms = null;
-    if (job.needsCut() and isCutComing(hub, job, now_ms)) return true;
+    if (job.needsCut()) return true;
     if (link.isFree()) dispatch.give(io, hub, link, jobs_dir, job, hub.devices.config.grace_s);
     return true;
-}
-
-fn isCutComing(hub: *const Hub, job: *Job, now_ms: i64) bool {
-    if (job.claimed != null) {
-        job.uncut_ms = null;
-        return true;
-    }
-    if (job.uncut_ms == null) job.uncut_ms = now_ms;
-    if (hub.clients.alive.items.len > 0 and now_ms - job.uncut_ms.? < constants.cut_claim_wait_ms) return true;
-    log.info("job {s}: no client makes its cut, sending the whole input", .{job.id});
-    return false;
 }
 
 /// What an errand has to say about its job.

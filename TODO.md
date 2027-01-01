@@ -110,9 +110,9 @@ In this order, each is its own step. `doc/DESIGN.md` changes with each, Tachytom
 - [x] Finishing renders: moving the output, trashing the source, counting the stats.
 - [x] A small Lua inside the daemon runs Tachytome's own files, so nothing is written twice. A test builds the same ffmpeg command in both.
 - [x] A request with a file, marks and options, the daemon makes the job. Options, presets and effects come from Tachytome's configs.
-- [ ] Cutting what's sent to devices, with no player open.
-- [ ] Cut-outs and joining.
-- [ ] Downloads.
+- [x] Cutting what's sent to devices, with no player open.
+- [x] Cut-outs and joining.
+- [x] Downloads.
 - [ ] The text a UI needs: names, descriptions and values of options, estimates, why something can't be rendered.
 - [ ] `tachytome render` and a page in the wiki on making your own UI.
 

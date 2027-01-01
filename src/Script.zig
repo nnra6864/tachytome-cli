@@ -19,6 +19,7 @@ gpa: Allocator,
 io: Io,
 /// Set by whoever wants it to end early.
 stop: *const std.atomic.Value(bool),
+owner: ?*Run,
 commands: std.ArrayList(*Command) = .empty,
 last_id: u32 = 0,
 mutex: Io.Mutex = .init,
@@ -59,10 +60,65 @@ const Command = struct {
     }
 };
 
+/// Where the ffmpeg of a download writes its `-progress`, and how many seconds it gets, 0 when that isn't known.
+pub const Download = struct {
+    progress_path: []const u8,
+    duration: f64,
+};
+
+/// One on a thread of its own. It must not move while it runs.
+pub const Run = struct {
+    thread: ?std.Thread = null,
+    stop: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    /// Only once `isDone`.
+    answer: anyerror![]u8 = error.Unexpected,
+    /// Only once `is_watching`.
+    download: Download = undefined,
+    is_watching: std.atomic.Value(bool) = .init(false),
+
+    /// Starts it. `request` has to stay until `deinit`.
+    pub fn start(r: *Run, gpa: Allocator, io: Io, request: []const u8) std.Thread.SpawnError!void {
+        r.thread = try std.Thread.spawn(.{}, work, .{ r, gpa, io, request });
+    }
+
+    /// Whether it ended, never for one that didn't start.
+    pub fn isDone(r: *const Run) bool {
+        return r.done.load(.acquire);
+    }
+
+    /// Ends it early, a moment later it is done.
+    pub fn requestStop(r: *Run) void {
+        r.stop.store(true, .monotonic);
+    }
+
+    /// Waits for it and frees its answer.
+    pub fn deinit(r: *Run, gpa: Allocator) void {
+        const thread = r.thread orelse return;
+        thread.join();
+        if (r.answer) |text| gpa.free(text) else |_| {}
+        if (r.is_watching.load(.acquire)) gpa.free(r.download.progress_path);
+    }
+
+    /// The download it waits for, null when there is none.
+    pub fn currentDownload(r: *const Run) ?Download {
+        return if (r.is_watching.load(.acquire)) r.download else null;
+    }
+
+    fn work(r: *Run, gpa: Allocator, io: Io, request: []const u8) void {
+        r.answer = Script.runFor(r, gpa, io, request, &r.stop);
+        r.done.store(true, .release);
+    }
+};
+
 /// Gives `request`, JSON text, to Lua and returns the JSON text of its answer, which the caller frees.
 /// `stop` ends it with `error.Stopped`, and kills what it started.
 pub fn run(gpa: Allocator, io: Io, request: []const u8, stop: *const std.atomic.Value(bool)) ![]u8 {
-    var script: Script = .{ .gpa = gpa, .io = io, .stop = stop };
+    return runFor(null, gpa, io, request, stop);
+}
+
+fn runFor(owner: ?*Run, gpa: Allocator, io: Io, request: []const u8, stop: *const std.atomic.Value(bool)) ![]u8 {
+    var script: Script = .{ .gpa = gpa, .io = io, .stop = stop, .owner = owner };
     defer script.deinit();
     const lua = try Lua.State.open();
     defer lua.close();
@@ -94,6 +150,7 @@ fn pushFunctions(script: *Script, lua: *Lua.State) void {
         .{ "start", startCommand },
         .{ "wait", waitCommand },
         .{ "kill", killCommand },
+        .{ "watch", watch },
         .{ "stat", stat },
         .{ "list", list },
         .{ "file", file },
@@ -192,6 +249,17 @@ fn killCommand(lua: *Lua.State) callconv(.c) c_int {
     for (script.commands.items) |command| {
         if (@as(f64, @floatFromInt(command.id)) == id) command.stop.store(true, .monotonic);
     }
+    return 0;
+}
+
+/// `watch(path, duration)`: a download that writes its progress to `path`. Only the first one counts.
+fn watch(lua: *Lua.State) callconv(.c) c_int {
+    const script = lua.contextOf(Script);
+    const owner = script.owner orelse return 0;
+    if (owner.is_watching.load(.monotonic)) return 0;
+    const path = script.gpa.dupe(u8, lua.string(1) orelse return 0) catch return 0;
+    owner.download = .{ .progress_path = path, .duration = lua.number(2) };
+    owner.is_watching.store(true, .release);
     return 0;
 }
 
@@ -319,16 +387,16 @@ const TestRun = struct {
 };
 
 test "Tachytome's Lua answers, in the language asked for" {
-    var english = try TestRun.ask("{\"type\":\"make\",\"config\":\"/nonexistent\",\"file\":\"/nonexistent/a.mkv\",\"options\":{\"language\":\"en\",\"nope\":1}}");
+    var english = try TestRun.ask("{\"type\":\"make\",\"id\":\"a\",\"config\":\"/nonexistent\",\"file\":\"/nonexistent/a.mkv\",\"options\":{\"language\":\"en\",\"nope\":1}}");
     defer english.deinit();
     try std.testing.expectEqualStrings("option", english.field("code"));
     try std.testing.expectEqualStrings("Unknown option 'nope'", english.field("text"));
-    var serbian = try TestRun.ask("{\"type\":\"make\",\"config\":\"/nonexistent\",\"file\":\"/nonexistent/a.mkv\",\"options\":{\"language\":\"sr-Latn\",\"nope\":1}}");
+    var serbian = try TestRun.ask("{\"type\":\"make\",\"id\":\"a\",\"config\":\"/nonexistent\",\"file\":\"/nonexistent/a.mkv\",\"options\":{\"language\":\"sr-Latn\",\"nope\":1}}");
     defer serbian.deinit();
     try std.testing.expectEqualStrings("Nepoznata opcija 'nope'", serbian.field("text"));
 }
 
 test "a run that is stopped ends right away" {
     var stop: std.atomic.Value(bool) = .init(true);
-    try std.testing.expectError(error.Stopped, run(std.testing.allocator, std.testing.io, "{\"type\":\"make\",\"config\":\"/nonexistent\",\"file\":\"/nonexistent/a.mkv\"}", &stop));
+    try std.testing.expectError(error.Stopped, run(std.testing.allocator, std.testing.io, "{\"type\":\"make\",\"id\":\"a\",\"config\":\"/nonexistent\",\"file\":\"/nonexistent/a.mkv\"}", &stop));
 }

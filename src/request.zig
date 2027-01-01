@@ -16,6 +16,7 @@ pub const Type = enum {
     hello,
     submit,
     make,
+    join,
     replace,
     settings,
     keep,
@@ -32,8 +33,6 @@ pub const Type = enum {
     retry,
     claim,
     ack,
-    cut_claim,
-    cut,
     devices,
     pair,
     pair_code,
@@ -57,10 +56,11 @@ pub const Submit = struct {
     at: ?usize,
 };
 
-/// A job for the daemon to make.
-pub const Make = struct {
+/// Something for `Engine`: a job to make, files to join.
+pub const Task = struct {
     id: []const u8,
-    file: []const u8,
+    /// The file it's about, if there is one.
+    file: ?[]const u8,
     at: ?usize,
     /// The whole request as JSON text, Tachytome's Lua reads the rest.
     text: []const u8,
@@ -82,21 +82,6 @@ pub const Settings = struct {
     text: []const u8,
     writes: ?[]const u8,
     finish: ?[]const u8 = null,
-};
-
-/// The client makes the cut of a job at `path`.
-pub const CutClaim = struct {
-    id: []const u8,
-    path: []const u8,
-};
-
-/// The cut at `path` is finished, or couldn't be made.
-pub const Cut = struct {
-    id: []const u8,
-    path: []const u8,
-    ok: bool,
-    /// Why it couldn't be made, only for the log.
-    reason: ?[]const u8 = null,
 };
 
 /// Pairing with the device at `address`.
@@ -121,7 +106,8 @@ pub const Rename = struct {
 pub const Body = union(Type) {
     hello: []const u8,
     submit: Submit,
-    make: Make,
+    make: Task,
+    join: Task,
     replace: Job,
     settings: Settings,
     /// The path of a source that isn't trashed after all.
@@ -140,8 +126,6 @@ pub const Body = union(Type) {
     retry: []const u8,
     claim: []const u8,
     ack: []const u8,
-    cut_claim: CutClaim,
-    cut: Cut,
     devices: Devices.Config,
     pair: Pair,
     pair_code,
@@ -210,7 +194,11 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
             .job = try Job.fromObject(arena, obj, diag),
             .at = try fields.optionalInt(usize, obj, "at", diag),
         } },
-        .make => .{ .make = try parseMake(arena, obj, diag) },
+        .make => blk: {
+            const task = try parseTask(arena, obj, diag);
+            break :blk if (task.file != null) .{ .make = task } else fields.fail(diag, "file", error.MissingField);
+        },
+        .join => .{ .join = try parseTask(arena, obj, diag) },
         .replace => .{ .replace = try Job.fromObject(arena, obj, diag) },
         .settings => .{ .settings = .{
             .id = try fields.string(obj, "id", diag),
@@ -235,16 +223,6 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
         .retry => .{ .retry = try fields.string(obj, "id", diag) },
         .claim => .{ .claim = try fields.string(obj, "id", diag) },
         .ack => .{ .ack = try fields.string(obj, "id", diag) },
-        .cut_claim => .{ .cut_claim = .{
-            .id = try fields.string(obj, "id", diag),
-            .path = try fields.string(obj, "path", diag),
-        } },
-        .cut => .{ .cut = .{
-            .id = try fields.string(obj, "id", diag),
-            .path = try fields.string(obj, "path", diag),
-            .ok = try fields.boolean(obj, "ok", diag),
-            .reason = try fields.optionalString(obj, "reason", diag),
-        } },
         .devices => .{ .devices = try parseDevices(arena, obj, diag) },
         .pair => .{ .pair = .{
             .address = try fields.string(obj, "address", diag),
@@ -272,7 +250,7 @@ fn parseBody(arena: Allocator, kind: Type, obj: ObjectMap, diag: *fields.Diagnos
     };
 }
 
-fn parseMake(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Make {
+fn parseTask(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!Task {
     const text = try std.json.Stringify.valueAlloc(arena, Value{ .object = obj }, .{});
     var saved = text;
     if (fields.optional(obj, "headers")) |_| {
@@ -283,7 +261,7 @@ fn parseMake(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fields.
     }
     return .{
         .id = try fileId(obj, diag),
-        .file = try fields.string(obj, "file", diag),
+        .file = try fields.optionalString(obj, "file", diag),
         .at = try fields.optionalInt(usize, obj, "at", diag),
         .text = text,
         .saved = saved,
@@ -402,18 +380,6 @@ test "move carries an id and an index" {
     defer req.deinit();
     try std.testing.expectEqualStrings("abc", req.body.move.id);
     try std.testing.expectEqual(@as(usize, 4), req.body.move.at);
-}
-
-test "cut requests carry an id, a path and whether it worked" {
-    var claim = try expectParsed("{\"type\":\"cut_claim\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"/t/c.mkv\"}");
-    defer claim.deinit();
-    try std.testing.expectEqualStrings("/t/c.mkv", claim.body.cut_claim.path);
-    var cut = try expectParsed("{\"type\":\"cut\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"/t/c.mkv\",\"ok\":false,\"reason\":\"tags\"}");
-    defer cut.deinit();
-    try std.testing.expectEqualStrings("abc", cut.body.cut.id);
-    try std.testing.expect(!cut.body.cut.ok);
-    try std.testing.expectEqualStrings("tags", cut.body.cut.reason.?);
-    try expectFailure(error.MissingField, "ok", "{\"type\":\"cut\",\"version\":1,\"client\":3,\"id\":\"abc\",\"path\":\"p\"}");
 }
 
 test "requests with no fields" {

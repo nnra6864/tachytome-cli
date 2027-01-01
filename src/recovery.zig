@@ -65,7 +65,7 @@ pub fn recover(q: *Queue, system: anytype) bool {
 }
 
 fn leftHere(job: *const Job) bool {
-    // The client may be gone too, and no device has any of it yet.
+    // No device has any of it yet.
     if (job.state == .cutting) return true;
     if (job.state != .rendering and job.state != .paused) return false;
     const device = job.running_on orelse return false;
@@ -145,7 +145,7 @@ test "a job left cutting goes back in line and its unfinished cut is deleted" {
     const gpa = std.testing.allocator;
     var q = try Queue.parse(gpa,
         \\{"version":1,"jobs":[
-        \\{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"/t/a","can_cut":true,"cut":{"path":"/t/c","ready":false},"claimed":4,"state":"cutting","running_on":"phone"}]}
+        \\{"id":"a","owner":1,"args":[],"input":{"path":"p"},"temp":"/t/a","settings":{},"cut_ext":".mkv","cut":{"path":"/t/c","ready":false},"claimed":4,"state":"cutting","running_on":"phone"}]}
     );
     defer q.deinit(gpa);
     var system: FakeSystem = .{ .running = &.{} };

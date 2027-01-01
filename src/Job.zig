@@ -6,6 +6,7 @@ const constants = @import("constants.zig");
 const fields = @import("fields.zig");
 const Finish = @import("Finish.zig");
 const test_util = @import("test_util.zig");
+const wire = @import("wire.zig");
 
 const Job = @This();
 const Allocator = std.mem.Allocator;
@@ -62,8 +63,8 @@ finished: ?Finished = null,
 guest_of: ?[]const u8 = null,
 /// Ids of that host and the farms it came through before, the first is where it was queued.
 via: []const []const u8 = &.{},
-/// A client can make a `cut` when a device takes it.
-can_cut: bool = false,
+/// The extension of the cut a device gets instead of the whole input. Null when there can't be one.
+cut_ext: ?[]const u8 = null,
 cut: ?Cut = null,
 state: State = .waiting,
 /// Pid of the client that keeps it from starting while it edits it.
@@ -75,8 +76,6 @@ pid: ?u32 = null,
 error_text: ?[]const u8 = null,
 /// Since when the device it is on, or every device that could take it, is out of reach. Not saved.
 out_of_reach_ms: ?i64 = null,
-/// Since when no client makes the cut it needs. Not saved.
-uncut_ms: ?i64 = null,
 /// When it started and stopped rendering. Not saved.
 started_ms: ?i64 = null,
 ended_ms: ?i64 = null,
@@ -97,9 +96,14 @@ pub fn fromObject(arena: Allocator, obj: ObjectMap, diag: *fields.Diagnostic) fi
         .settings = try readRaw(arena, obj, "settings"),
         .reads = try fields.optionalString(obj, "reads", diag),
         .writes = try fields.optionalString(obj, "writes", diag),
-        .can_cut = try fields.optionalBoolean(obj, "can_cut", diag) orelse false,
+        .cut_ext = try readCutExt(obj, diag),
         .finish = try readFinish(arena, obj, diag),
     };
+}
+
+fn readCutExt(obj: ObjectMap, diag: *fields.Diagnostic) fields.Error!?[]const u8 {
+    const ext = try fields.optionalString(obj, "cut_ext", diag) orelse return null;
+    return if (wire.validExtension(ext)) ext else fields.fail(diag, "cut_ext", error.WrongType);
 }
 
 /// The `finish` of a request as text. One that can't be used is refused here, so it never fails later.
@@ -161,6 +165,7 @@ pub fn clone(src: *const Job, gpa: Allocator) Allocator.Error!Job {
     job.reads = try dupeOptional(a, src.reads);
     job.writes = try dupeOptional(a, src.writes);
     job.finish = try dupeOptional(a, src.finish);
+    job.cut_ext = try dupeOptional(a, src.cut_ext);
     job.running_on = try dupeOptional(a, src.running_on);
     job.error_text = try dupeOptional(a, src.error_text);
     job.guest_of = try dupeOptional(a, src.guest_of);
@@ -232,16 +237,22 @@ pub fn fileToSend(job: *const Job) ?[]const u8 {
     };
 }
 
-/// Whether a client should make a cut before another device gets it.
+/// Whether a cut has to be made before another device gets it.
 pub fn needsCut(job: *const Job) bool {
-    return job.can_cut and job.input == .path and !(job.cut != null and job.cut.?.ready);
+    return job.cut_ext != null and job.settings != null and job.input == .path and !(job.cut != null and job.cut.?.ready);
 }
 
-/// A client writes a cut to a copy of `path`, on a job made by `clone`.
+/// A cut is written to a copy of `path`, on a job made by `clone`.
 pub fn startCut(job: *Job, gpa: Allocator, path: []const u8) Allocator.Error!void {
     var arena = job.memory.promote(gpa);
     defer job.memory = arena.state;
     job.cut = .{ .path = try arena.allocator().dupe(u8, path), .ready = false };
+}
+
+/// There can't be a cut, so the whole input is sent.
+pub fn refuseCut(job: *Job) void {
+    job.cut_ext = null;
+    job.cut = null;
 }
 
 /// Sets `running_on` to a copy of `name`, on a job made by `clone`.
@@ -331,9 +342,9 @@ pub fn write(job: *const Job, jw: *Stringify) Stringify.Error!void {
         try jw.objectField("writes");
         try jw.write(path);
     }
-    if (job.can_cut) {
-        try jw.objectField("can_cut");
-        try jw.write(true);
+    if (job.cut_ext) |ext| {
+        try jw.objectField("cut_ext");
+        try jw.write(ext);
     }
     if (job.finish) |finish| try writeRawField(jw, "finish", finish);
     if (job.finished) |finished| {
